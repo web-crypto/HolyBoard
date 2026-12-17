@@ -59,18 +59,20 @@ const BONFIRE_POS = new THREE.Vector3(-0.92, 0, -4.65);
  */
 export function getCottageTerrainHeight(x: number, z: number): number {
   // Across-the-lake distant pine-covered rocky shoreline peninsula (ensures NO pines ever stand in water!)
-  const northIsland = z < -14.5 ? Math.min(1, (-14.5 - z) / 8.5) : 0;
-  const eastIsland = x > 14.5 ? Math.min(1, (x - 14.5) / 8.5) : 0;
+  const northIsland = z < -13.6 ? Math.min(1, (-13.6 - z) / 8.2) : 0;
+  const eastIsland = x > 13.6 ? Math.min(1, (x - 13.6) / 8.2) : 0;
   const farShore = Math.max(northIsland, eastIsland);
   if (farShore > 0) {
+    // Smooth eased shoreline shelf rising organically into rocky wooded Canadian Shield hills
+    const smoothRise = farShore * farShore * (3.0 - 2.0 * farShore);
     const hill =
-      Math.sin(x * 0.16 + 0.5) * 0.7 +
-      Math.cos(z * 0.14 - 0.8) * 0.6 +
-      Math.sin((x + z) * 0.08) * 0.5;
-    return -0.65 + farShore * (2.6 + Math.max(0, hill));
+      Math.sin(x * 0.16 + 0.5) * 0.65 +
+      Math.cos(z * 0.14 - 0.8) * 0.55 +
+      Math.sin((x + z) * 0.09) * 0.45;
+    return -0.42 + smoothRise * (2.65 + Math.max(0, hill));
   }
 
-  // Playable sandy beach peninsula sloping gently into the reflective lake on +X > 2.0 and -Z < -5.2
+  // Playable sandy beach peninsula sloping gently into the reflective lake on +X > 2.05 and -Z < -5.35
   const rightDrop = x > 2.05 ? Math.min(1, (x - 2.05) / 4.8) : 0;
   const northDrop = z < -5.35 ? Math.min(1, (-5.35 - z) / 4.8) : 0;
   const waterDip = Math.max(rightDrop, northDrop);
@@ -109,10 +111,16 @@ export class EnvironmentManager {
   // Dynamic visual actors
   private animatedTrees: Tree[] = [];
   private stringBulbMat!: THREE.MeshStandardMaterial;
+  private stringBulbHaloMat!: THREE.SpriteMaterial;
+  private stringBulbHaloGroup = new THREE.Group();
   private firefliesPoints!: THREE.Points;
   private fireflyBasePositions!: Float32Array;
   private goldenDustPoints!: THREE.Points;
-  private nightStarsPoints!: THREE.Points;
+  private nightSkyGroup = new THREE.Group();
+  private heroStarsPoints!: THREE.Points;
+  private heroStarBaseColors!: Float32Array;
+  private sunnySkyDome!: THREE.Mesh;
+  private sunnySkyTime = { value: 0 };
 
   // Smoke & volumetric fire systems (billboard sprites — zero cones/spheres!)
   private bbqSmokeParticles: SmokeParticle[] = [];
@@ -124,6 +132,7 @@ export class EnvironmentManager {
 
   // Cottage water & canoe
   private lakeWater!: Water;
+  private lakeBonfireFlicker = { value: 1.0 };
   private canoeObj!: THREE.Object3D;
 
   private elapsed = 0;
@@ -212,6 +221,7 @@ export class EnvironmentManager {
     presetName: string,
     targetHeight: number,
     seed: number,
+    customize?: (tree: Tree) => void,
   ): Tree {
     const tree = new Tree();
     tree.loadPreset(presetName);
@@ -220,6 +230,7 @@ export class EnvironmentManager {
     if (tree.options.leaves.count > 12) {
       tree.options.leaves.count = Math.min(tree.options.leaves.count, 10);
     }
+    customize?.(tree);
     tree.generate();
 
     // Scale to realistic world meters & ground base cleanly at y = 0
@@ -237,6 +248,103 @@ export class EnvironmentManager {
       }
     });
     return tree;
+  }
+
+  /** Crisp pinpoint star sprite texture (pure razor-sharp star core, zero warm orange firefly halo). */
+  private createStarPointTexture(): THREE.CanvasTexture {
+    const size = 64;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d')!;
+    const g = ctx.createRadialGradient(32, 32, 0.5, 32, 32, 30);
+    g.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+    g.addColorStop(0.16, 'rgba(245, 250, 255, 0.92)');
+    g.addColorStop(0.36, 'rgba(185, 220, 255, 0.30)');
+    g.addColorStop(0.68, 'rgba(120, 175, 255, 0.05)');
+    g.addColorStop(1.0, 'rgba(80, 140, 255, 0.0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  /** Photorealistic waxing crescent moon texture with delicate lunar maria & soft moonbeam aura. */
+  private createCrescentMoonTexture(): THREE.CanvasTexture {
+    const size = 256;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d')!;
+    const cx = size / 2;
+    const cy = size / 2;
+    const r = 46;
+
+    // Soft atmospheric night moonbeam halo behind the crescent
+    const aura = ctx.createRadialGradient(cx, cy, r * 0.5, cx, cy, size * 0.48);
+    aura.addColorStop(0.0, 'rgba(185, 218, 255, 0.28)');
+    aura.addColorStop(0.35, 'rgba(140, 185, 245, 0.11)');
+    aura.addColorStop(0.7, 'rgba(95, 145, 220, 0.03)');
+    aura.addColorStop(1.0, 'rgba(60, 110, 190, 0.0)');
+    ctx.fillStyle = aura;
+    ctx.fillRect(0, 0, size, size);
+
+    // Draw razor-sharp waxing crescent on an offscreen layer using destination-out shadow mask
+    const moonLayer = document.createElement('canvas');
+    moonLayer.width = size;
+    moonLayer.height = size;
+    const mCtx = moonLayer.getContext('2d')!;
+
+    // Lit lunar disc with subtle warm-silver shading & faint maria patches
+    const discGrad = mCtx.createRadialGradient(cx + 12, cy - 10, 4, cx, cy, r);
+    discGrad.addColorStop(0.0, '#ffffff');
+    discGrad.addColorStop(0.7, '#e8f1ff');
+    discGrad.addColorStop(1.0, '#c8dcfa');
+    mCtx.fillStyle = discGrad;
+    mCtx.beginPath();
+    mCtx.arc(cx, cy, r, 0, Math.PI * 2);
+    mCtx.fill();
+
+    // Subtle lunar mare texture variation on the lit limb
+    mCtx.save();
+    mCtx.globalCompositeOperation = 'source-atop';
+    const maria: Array<[number, number, number, number]> = [
+      [cx + 18, cy - 12, 16, 0.10],
+      [cx + 26, cy + 8, 13, 0.09],
+      [cx + 10, cy + 22, 12, 0.08],
+      [cx + 22, cy - 26, 10, 0.07],
+    ];
+    for (const [mx, my, mr, ma] of maria) {
+      const mg = mCtx.createRadialGradient(mx, my, 1, mx, my, mr);
+      mg.addColorStop(0, `rgba(110, 130, 165, ${ma})`);
+      mg.addColorStop(1, 'rgba(110, 130, 165, 0)');
+      mCtx.fillStyle = mg;
+      mCtx.beginPath();
+      mCtx.arc(mx, my, mr, 0, Math.PI * 2);
+      mCtx.fill();
+    }
+    mCtx.restore();
+
+    // Carve the unlit shadow side cleanly to form an elegant tilted crescent sliver
+    mCtx.globalCompositeOperation = 'destination-out';
+    mCtx.beginPath();
+    mCtx.arc(cx - 17, cy - 6, r * 0.96, 0, Math.PI * 2);
+    mCtx.fill();
+
+    // Subtle earthshine glow on the dark side of the lunar sphere (authentic telescope detail!)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.98, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(110, 145, 200, 0.065)';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.drawImage(moonLayer, 0, 0);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
   }
 
   private cloneTreeArchetype(archetype: Tree, x: number, y: number, z: number, scaleJitter: number, rotY: number): THREE.Group {
@@ -483,7 +591,16 @@ export class EnvironmentManager {
       [new THREE.Vector3(5.2, 3.95, -5.6), new THREE.Vector3(5.2, 3.95, 5.6)],
     ];
 
-    const bulbGeo = new THREE.SphereGeometry(0.042, 10, 10);
+    const bulbGeo = new THREE.SphereGeometry(0.044, 10, 10);
+    this.stringBulbHaloMat = new THREE.SpriteMaterial({
+      map: this.assets.sprites.glowOrb,
+      color: 0xffb347,
+      transparent: true,
+      opacity: 0.65,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
     for (const [pA, pB] of spans) {
       const mid = pA.clone().lerp(pB, 0.5);
       mid.y -= 0.42;
@@ -497,8 +614,15 @@ export class EnvironmentManager {
         const bulb = new THREE.Mesh(bulbGeo, this.stringBulbMat);
         bulb.position.set(pt.x, pt.y - 0.055, pt.z);
         this.backyardGroup.add(bulb);
+
+        // Warm atmospheric Edison bulb glow halo (active in Night Glow & subtly in Golden Hour!)
+        const halo = new THREE.Sprite(this.stringBulbHaloMat);
+        halo.position.set(pt.x, pt.y - 0.055, pt.z);
+        halo.scale.set(0.32, 0.32, 1);
+        this.stringBulbHaloGroup.add(halo);
       }
     }
+    this.backyardGroup.add(this.stringBulbHaloGroup);
 
     for (const lz of [-2.4, 2.4]) {
       const ptLight = new THREE.PointLight(0xffb55a, 0, 13, 1.4);
@@ -508,35 +632,114 @@ export class EnvironmentManager {
     }
 
     // 6. Blender-Sculpted Backyard Hero Props (Picnic Table, Kettle BBQ, Red Cooler + Contact Shadows!)
+    // Framed inside portrait Title Orbit & FPV sightlines without ever intruding on court or players!
     const picnic = this.assets.models.picnicTable.clone(true);
-    picnic.position.set(4.5, 0, -1.2);
-    picnic.rotation.y = 0.14;
+    picnic.position.set(-3.65, 0, -2.85);
+    picnic.rotation.y = 0.28;
     this.backyardGroup.add(picnic);
-    this.addContactShadow(this.backyardGroup, 4.5, 0, -1.2, 2.4, 2.4, 0.52);
+    this.addContactShadow(this.backyardGroup, -3.65, 0, -2.85, 2.4, 2.4, 0.52);
 
     const bbq = this.assets.models.kettleBbq.clone(true);
-    bbq.position.set(4.1, 0, 2.1);
-    bbq.rotation.y = -0.65;
+    bbq.position.set(-1.12, 0, -4.58);
+    bbq.rotation.y = 0.65;
     this.backyardGroup.add(bbq);
-    this.addContactShadow(this.backyardGroup, 4.1, 0, 2.1, 0.95, 0.95, 0.55);
+    this.addContactShadow(this.backyardGroup, -1.12, 0, -4.58, 0.95, 0.95, 0.56);
 
-    // Realistic wispy semi-transparent BBQ smoke sprites (ZERO white spheres!)
+    // Realistic wispy semi-transparent charcoal BBQ smoke curling up against the fence & summer sky!
     this.spawnSmokeEmitter(
       this.backyardGroup,
-      new THREE.Vector3(4.15, 1.06, 2.1),
+      new THREE.Vector3(-1.08, 1.06, -4.56),
       this.bbqSmokeParticles,
-      7,
-      0.32,
-      1.1,
-      0.22,
+      11,
+      0.26,
+      1.3,
       0.34,
+      0.42,
     );
 
     const cooler = this.assets.models.cooler.clone(true);
-    cooler.position.set(-2.9, 0, 0.5);
+    cooler.position.set(-2.75, 0, 0.45);
     cooler.rotation.y = 0.42;
     this.backyardGroup.add(cooler);
-    this.addContactShadow(this.backyardGroup, -2.9, 0, 0.5, 0.95, 0.65, 0.52);
+    this.addContactShadow(this.backyardGroup, -2.75, 0, 0.45, 0.95, 0.65, 0.52);
+
+    // 6b. Crisp Vivid-Blue Summer Sky Atmosphere Overlay for Sunny BBQ (infuses vibrant azure down to the fence horizon!)
+    const sunnySkyMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: this.sunnySkyTime,
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        varying vec3 vWorldDir;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float valueNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 3; i++) {
+            v += a * valueNoise(p);
+            p = p * 2.05 + vec2(17.3, 9.2);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float elev = dir.y;
+          if (elev < -0.02) discard;
+
+          // Rich bright summer azure gradient (eliminates horizon silver-grey washout above cedar fence!)
+          float hT = clamp(elev, 0.0, 1.0);
+          vec3 horizonAzure = vec3(0.20, 0.58, 0.98);
+          vec3 midAzure = vec3(0.07, 0.36, 0.88);
+          vec3 zenithCobalt = vec3(0.03, 0.18, 0.62);
+          vec3 skyCol = mix(horizonAzure, midAzure, smoothstep(0.0, 0.28, hT));
+          skyCol = mix(skyCol, zenithCobalt, smoothstep(0.24, 0.78, hT));
+
+          // Subtle fair-weather drifting high summer cirrus/cumulus wisps above elev +10 deg
+          vec2 cloudUv = dir.xz / (elev + 0.24) * 0.72 + vec2(uTime * 0.0045, uTime * 0.002);
+          float cNoise = fbm(cloudUv * 1.45);
+          float cloudMask = smoothstep(0.57, 0.78, cNoise) * smoothstep(0.09, 0.22, elev) * (1.0 - smoothstep(0.55, 0.90, elev));
+          vec3 finalCol = mix(skyCol, vec3(0.95, 0.97, 1.0), cloudMask * 0.72);
+
+          // Blend smoothly over the real photographic Poly Haven qwantani_noon_puresky HDRI
+          float baseAlpha = mix(0.52, 0.24, smoothstep(0.04, 0.42, hT)) * smoothstep(-0.01, 0.04, elev);
+          float alpha = clamp(baseAlpha + cloudMask * 0.36, 0.0, 0.78);
+          gl_FragColor = vec4(finalCol, alpha);
+        }
+      `,
+      side: THREE.BackSide,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+    });
+    this.sunnySkyDome = new THREE.Mesh(new THREE.SphereGeometry(74, 32, 20), sunnySkyMat);
+    this.sunnySkyDome.renderOrder = -1;
+    this.backyardGroup.add(this.sunnySkyDome);
 
     // 7. Soft Round Glowing Night Fireflies & Sunlit Pollen Dust (using soft radial glowOrb sprite!)
     const fireflyCount = 75;
@@ -581,34 +784,115 @@ export class EnvironmentManager {
     this.goldenDustPoints = new THREE.Points(dustGeo, dustMat);
     this.backyardGroup.add(this.goldenDustPoints);
 
-    // Crisp overhead starry night sky dome points (visible in Night Glow above the fence & trees!)
-    const starCount = 420;
-    const starPos = new Float32Array(starCount * 3);
-    for (let i = 0; i < starCount; i++) {
-      const theta = Math.random() * Math.PI * 2;
-      const phi = 0.18 + Math.random() * (Math.PI * 0.38);
+    // Crisp multi-tier starry night sky + subtle luminous waxing crescent moon (visible in Night Glow!)
+    const starTex = this.createStarPointTexture();
+    const starPalette = [
+      new THREE.Color(0xd8ecff),
+      new THREE.Color(0xffffff),
+      new THREE.Color(0xb8d8ff),
+      new THREE.Color(0xfff1d6),
+    ];
+    let sSeed = 77319;
+    const sRand = () => {
+      sSeed = (sSeed * 16807) % 2147483647;
+      return (sSeed - 1) / 2147483646;
+    };
+
+    // Layer 1: 680 fine razor-sharp diamond-pinpoint background stars right down to the treeline!
+    const fineCount = 680;
+    const finePos = new Float32Array(fineCount * 3);
+    const fineCol = new Float32Array(fineCount * 3);
+    for (let i = 0; i < fineCount; i++) {
+      const theta = sRand() * Math.PI * 2;
+      const phi = 0.065 + Math.pow(sRand(), 0.78) * (Math.PI * 0.42);
       const r = 68;
-      starPos[i * 3] = Math.cos(theta) * Math.cos(phi) * r;
-      starPos[i * 3 + 1] = Math.sin(phi) * r;
-      starPos[i * 3 + 2] = Math.sin(theta) * Math.cos(phi) * r;
+      finePos[i * 3] = Math.cos(theta) * Math.cos(phi) * r;
+      finePos[i * 3 + 1] = Math.sin(phi) * r;
+      finePos[i * 3 + 2] = Math.sin(theta) * Math.cos(phi) * r;
+
+      const base = starPalette[i % starPalette.length];
+      const bright = 0.55 + sRand() * 0.65;
+      fineCol[i * 3] = base.r * bright;
+      fineCol[i * 3 + 1] = base.g * bright;
+      fineCol[i * 3 + 2] = base.b * bright;
     }
-    const starGeo = new THREE.BufferGeometry();
-    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-    this.nightStarsPoints = new THREE.Points(
-      starGeo,
+    const fineStarGeo = new THREE.BufferGeometry();
+    fineStarGeo.setAttribute('position', new THREE.BufferAttribute(finePos, 3));
+    fineStarGeo.setAttribute('color', new THREE.BufferAttribute(fineCol, 3));
+    const fineStars = new THREE.Points(
+      fineStarGeo,
       new THREE.PointsMaterial({
-        map: this.assets.sprites.glowOrb,
-        color: 0xe6f2ff,
-        size: 0.95,
+        map: starTex,
+        size: 0.62,
+        vertexColors: true,
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.96,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         fog: false,
         toneMapped: false,
       }),
     );
-    this.backyardGroup.add(this.nightStarsPoints);
+    this.nightSkyGroup.add(fineStars);
+
+    // Layer 2: 95 brighter gently twinkling hero stars!
+    const heroCount = 95;
+    const heroPos = new Float32Array(heroCount * 3);
+    const heroCol = new Float32Array(heroCount * 3);
+    this.heroStarBaseColors = new Float32Array(heroCount * 3);
+    for (let i = 0; i < heroCount; i++) {
+      const theta = sRand() * Math.PI * 2;
+      const phi = 0.08 + Math.pow(sRand(), 0.85) * (Math.PI * 0.36);
+      const r = 66.5;
+      heroPos[i * 3] = Math.cos(theta) * Math.cos(phi) * r;
+      heroPos[i * 3 + 1] = Math.sin(phi) * r;
+      heroPos[i * 3 + 2] = Math.sin(theta) * Math.cos(phi) * r;
+
+      const base = starPalette[i % starPalette.length];
+      const bright = 1.05 + sRand() * 0.45;
+      this.heroStarBaseColors[i * 3] = base.r * bright;
+      this.heroStarBaseColors[i * 3 + 1] = base.g * bright;
+      this.heroStarBaseColors[i * 3 + 2] = base.b * bright;
+      heroCol[i * 3] = this.heroStarBaseColors[i * 3];
+      heroCol[i * 3 + 1] = this.heroStarBaseColors[i * 3 + 1];
+      heroCol[i * 3 + 2] = this.heroStarBaseColors[i * 3 + 2];
+    }
+    const heroStarGeo = new THREE.BufferGeometry();
+    heroStarGeo.setAttribute('position', new THREE.BufferAttribute(heroPos, 3));
+    heroStarGeo.setAttribute('color', new THREE.BufferAttribute(heroCol, 3));
+    this.heroStarsPoints = new THREE.Points(
+      heroStarGeo,
+      new THREE.PointsMaterial({
+        map: starTex,
+        size: 1.18,
+        vertexColors: true,
+        transparent: true,
+        opacity: 1.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false,
+        toneMapped: false,
+      }),
+    );
+    this.nightSkyGroup.add(this.heroStarsPoints);
+
+    // Subtle luminous waxing crescent moon positioned in the open starry sky gap above the north fence!
+    const moonMat = new THREE.SpriteMaterial({
+      map: this.createCrescentMoonTexture(),
+      color: new THREE.Color(1.32, 1.40, 1.56), // subtle HDR pop for ethereal moonlight halo under AgX Bloom!
+      transparent: true,
+      opacity: 0.98,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      toneMapped: false,
+    });
+    const crescentMoon = new THREE.Sprite(moonMat);
+    crescentMoon.position.set(6.4, 11.6, -64.5);
+    crescentMoon.scale.set(4.1, 4.1, 1);
+    this.nightSkyGroup.add(crescentMoon);
+
+    this.backyardGroup.add(this.nightSkyGroup);
   }
 
   /** Builds a realistic 3-blade curved tapered grass tuft (looks 3x lusher per instance!). */
@@ -653,8 +937,8 @@ export class EnvironmentManager {
     const plankTex = this.assets.textures.woodPlanks;
     const rockTex = this.assets.textures.rock;
 
-    // 1. Sculpted Beach Peninsula + Distant Pine-Covered Across-The-Lake Shoreline Ridge!
-    const beachGeo = new THREE.PlaneGeometry(84, 84, 96, 96);
+    // 1. Sculpted Beach Peninsula + Distant Pine-Covered Mossy-Granite Across-The-Lake Shoreline Ridge!
+    const beachGeo = new THREE.PlaneGeometry(84, 84, 128, 128);
     beachGeo.rotateX(-Math.PI / 2);
     const pos = beachGeo.getAttribute('position');
     for (let i = 0; i < pos.count; i++) {
@@ -664,7 +948,7 @@ export class EnvironmentManager {
     }
     beachGeo.computeVertexNormals();
 
-    // Real Poly Haven Beach Sand + Glossy Wet-Sand Wave-Wash Shoreline Shader + Anti-Tiling!
+    // Real Poly Haven Beach Sand + Glossy Wet-Sand Shoreline + Rich Dark Mossy Granite/Forest Far Ridge!
     const sandMat = new THREE.MeshStandardMaterial({
       map: sandTex.map,
       normalMap: sandTex.normalMap,
@@ -673,23 +957,51 @@ export class EnvironmentManager {
       roughness: 0.92,
       metalness: 0.02,
     });
+    const rockMapTex = rockTex.map ?? sandTex.map;
+    const forestMapTex = this.assets.textures.grass.map ?? sandTex.map;
     sandMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFarRockMap = { value: rockMapTex };
+      shader.uniforms.uFarForestMap = { value: forestMapTex };
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
         .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
+        .replace(
+          '#include <common>',
+          '#include <common>\nuniform sampler2D uFarRockMap;\nuniform sampler2D uFarForestMap;\nvarying vec3 vWorldPos;',
+        )
         .replace(
           '#include <color_fragment>',
           /* glsl */ `
           #include <color_fragment>
-          // Wet dark wave-wash shoreline zone right along lake waterline (-0.14m -> +0.18m)!
+          // Wet dark wave-wash shoreline zone right along lake waterline (-0.14m -> +0.24m)!
           float aboveWater = vWorldPos.y - (${WATER_LEVEL.toFixed(3)});
           float wetBand = 1.0 - smoothstep(-0.04, 0.24, aboveWater);
-          // Distant rocky pine island across the lake shifts to dark mossy forest earth
-          float farIsland = smoothstep(13.0, 18.0, max(vWorldPos.x, -vWorldPos.z));
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.14, 0.18, 0.13), farIsland * 0.85);
-          diffuseColor.rgb *= mix(1.0, 0.52, wetBand);
+
+          // Distant Canadian Shield shoreline across the lake: rich dark mossy granite + boreal forest floor!
+          float farIsland = smoothstep(11.8, 15.8, max(vWorldPos.x, -vWorldPos.z));
+          if (farIsland > 0.001) {
+            vec2 rockUv = vWorldPos.xz * 0.19;
+            vec2 forestUv = vWorldPos.xz * 0.14;
+            vec3 rockSample = texture2D(uFarRockMap, rockUv).rgb;
+            vec3 forestSample = texture2D(uFarForestMap, forestUv).rgb;
+            float mossMask = clamp(
+              smoothstep(0.18, 1.15, aboveWater) * 0.65 +
+              (sin(vWorldPos.x * 0.42 + cos(vWorldPos.z * 0.37)) * 0.5 + 0.5) * 0.45,
+              0.0,
+              1.0
+            );
+            // Deep linear RGB values so the far slope reads as rich dark mossy granite & forest floor, never flat grey!
+            vec3 darkGranite = rockSample * vec3(0.24, 0.25, 0.23) + vec3(0.015, 0.018, 0.016);
+            vec3 darkMossForest = forestSample * vec3(0.16, 0.29, 0.14) + vec3(0.012, 0.028, 0.012);
+            vec3 farEarth = mix(darkGranite, darkMossForest, mossMask);
+            // Deepen dark mossy crevices & waterline bank shadow so trunks & bushes blend seamlessly!
+            float macroCrevice = 0.72 + 0.36 * (sin(vWorldPos.x * 0.68) * cos(vWorldPos.z * 0.55) * 0.5 + 0.5);
+            farEarth *= macroCrevice;
+            diffuseColor.rgb = mix(diffuseColor.rgb, farEarth, farIsland);
+          }
+
+          diffuseColor.rgb *= mix(1.0, 0.48, wetBand);
           // Subtle macro beach variation to avoid tiling
           float duneVar = sin(vWorldPos.x * 0.35 + vWorldPos.z * 0.25) * 0.06;
           diffuseColor.rgb *= (1.0 + duneVar);
@@ -700,7 +1012,9 @@ export class EnvironmentManager {
           /* glsl */ `
           #include <roughnessmap_fragment>
           float wetR = 1.0 - smoothstep(-0.02, 0.22, vWorldPos.y - (${WATER_LEVEL.toFixed(3)}));
-          roughnessFactor = mix(roughnessFactor, 0.16, wetR);
+          float farR = smoothstep(12.2, 16.0, max(vWorldPos.x, -vWorldPos.z));
+          roughnessFactor = mix(roughnessFactor, 0.96, farR);
+          roughnessFactor = mix(roughnessFactor, 0.16, wetR * (1.0 - farR * 0.45));
           `,
         );
     };
@@ -709,20 +1023,62 @@ export class EnvironmentManager {
     beachMesh.receiveShadow = true;
     this.cottageGroup.add(beachMesh);
 
-    // 2. REAL Planar-Reflective Lake Water (Three.js Water.js!)
-    // Genuinely reflects the HDRI sunset sky, timber cottage, pines, dock, red canoe, and roaring bonfire!
+    // 2. REAL Planar-Reflective Twilight Lake Water (Three.js Water.js with Deep Indigo Reflections & Sunset/Bonfire Glints!)
     this.lakeWater = new Water(new THREE.PlaneGeometry(78, 78), {
-      textureWidth: 512,
-      textureHeight: 512,
+      textureWidth: 768,
+      textureHeight: 768,
       waterNormals: this.assets.sprites.waterNormals,
-      sunDirection: new THREE.Vector3(0.65, 0.16, -0.74).normalize(),
-      sunColor: 0xff9a48,
-      waterColor: 0x0c2238,
-      distortionScale: 1.65,
+      sunDirection: new THREE.Vector3(0.56, 0.13, -0.82).normalize(),
+      sunColor: 0xff9438,
+      waterColor: 0x091c40,
+      distortionScale: 1.95,
       fog: true,
     });
     this.lakeWater.rotation.x = -Math.PI / 2;
     this.lakeWater.position.set(6, WATER_LEVEL, -6);
+
+    // Tune ripple wave scale & enhance Water.js fragment shader for deep twilight blue-indigo & warm bonfire/sunset glints!
+    const waterMat = this.lakeWater.material;
+    waterMat.uniforms['size'].value = 3.1;
+    waterMat.uniforms['uBonfirePos'] = {
+      value: new THREE.Vector3(BONFIRE_POS.x, 0.78, BONFIRE_POS.z),
+    };
+    waterMat.uniforms['uBonfireFlicker'] = this.lakeBonfireFlicker;
+    waterMat.fragmentShader = waterMat.fragmentShader
+      .replace(
+        'uniform vec3 waterColor;',
+        'uniform vec3 waterColor;\nuniform vec3 uBonfirePos;\nuniform float uBonfireFlicker;',
+      )
+      .replace(
+        'sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5, diffuseLight, specularLight );',
+        /* glsl */ `
+        sunLight( surfaceNormal, eyeDirection, 145.0, 2.6, 0.42, diffuseLight, specularLight );
+        // Crisp warm twilight sunset sheen + flickering shoreline bonfire glints across lake ripples!
+        vec3 sunRefl = normalize( reflect( -sunDirection, surfaceNormal ) );
+        float sunBroad = pow( max( 0.0, dot( eyeDirection, sunRefl ) ), 26.0 );
+        specularLight += sunBroad * sunColor * 0.34;
+
+        vec3 toFire = uBonfirePos - worldPosition.xyz;
+        float fireDist = length( toFire );
+        vec3 fireDir = toFire / max( fireDist, 0.001 );
+        vec3 fireRefl = normalize( reflect( -fireDir, surfaceNormal ) );
+        float fireAtten = 1.0 / ( 1.0 + fireDist * fireDist * 0.042 );
+        float fireSpec = pow( max( 0.0, dot( eyeDirection, fireRefl ) ), 48.0 );
+        float fireBroad = pow( max( 0.0, dot( eyeDirection, fireRefl ) ), 10.0 );
+        vec3 bonfireGlint = vec3( 1.0, 0.48, 0.12 ) * ( fireSpec * 2.2 + fireBroad * 0.48 ) * fireAtten * uBonfireFlicker;
+        `,
+      )
+      .replace(
+        'vec3 albedo = mix( ( sunColor * diffuseLight * 0.3 + scatter ) * getShadowMask(), ( vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight ), reflectance);',
+        /* glsl */ `
+        // Rich deep twilight blue-indigo water body + crisp sky/shore mirror reflection + warm sunset & bonfire glints!
+        vec3 deepWater = ( sunColor * diffuseLight * 0.18 + scatter * vec3( 0.72, 0.88, 1.38 ) + vec3( 0.010, 0.026, 0.068 ) ) * getShadowMask();
+        vec3 twilightRefl = reflectionSample * vec3( 0.84, 0.90, 1.08 ) + vec3( 0.012, 0.025, 0.062 );
+        vec3 glints = specularLight * ( 0.42 + reflectionSample * 0.65 ) + bonfireGlint;
+        vec3 albedo = mix( deepWater, twilightRefl, clamp( reflectance * 0.94, 0.18, 0.95 ) ) + glints;
+        `,
+      );
+    waterMat.needsUpdate = true;
     this.cottageGroup.add(this.lakeWater);
 
     // 3. Weathered Plank Cottage Dock + Glowing Dock Lantern (positioned cleanly inside lakeside sightlines!)
@@ -779,7 +1135,7 @@ export class EnvironmentManager {
     this.canoeObj.rotation.y = 0.55;
     this.cottageGroup.add(this.canoeObj);
 
-    // 5. Natural Granite Shoreline Boulders (textured with Poly Haven rock_06!)
+    // 5. Natural Granite Shoreline Boulders (nudged ~47 cm+ clear of the red canoe's right gunwale!)
     const shoreRockMat = new THREE.MeshStandardMaterial({
       map: rockTex.map,
       normalMap: rockTex.normalMap,
@@ -787,8 +1143,8 @@ export class EnvironmentManager {
       roughness: 0.9,
     });
     const shoreRocks: Array<[number, number, number]> = [
-      [2.55, -0.8, 0.3],
-      [2.85, -0.45, 0.19],
+      [2.48, -0.05, 0.28],
+      [2.96, 0.12, 0.2],
       [2.6, 1.9, 0.34],
       [2.95, 2.35, 0.22],
       [1.95, -5.6, 0.36],
@@ -803,6 +1159,40 @@ export class EnvironmentManager {
       rock.castShadow = true;
       rock.receiveShadow = true;
       this.cottageGroup.add(rock);
+    }
+
+    // Far-shoreline Canadian Shield mossy granite boulders & rocky ledges anchoring the evergreen undergrowth!
+    const farRockMat = new THREE.MeshStandardMaterial({
+      color: 0x4b544c,
+      map: rockTex.map,
+      normalMap: rockTex.normalMap,
+      roughnessMap: rockTex.roughnessMap,
+      roughness: 0.95,
+    });
+    const farShoreLedges: Array<[number, number, number, number, number]> = [
+      [-12.2, -15.4, 1.5, 0.72, 1.1],
+      [-8.4, -15.2, 1.8, 0.65, 1.2],
+      [-4.6, -15.1, 1.6, 0.78, 1.05],
+      [-1.1, -15.0, 1.9, 0.68, 1.15],
+      [2.5, -15.1, 1.7, 0.74, 1.1],
+      [6.1, -15.2, 1.85, 0.7, 1.15],
+      [9.8, -15.4, 1.65, 0.72, 1.1],
+      [13.4, -15.3, 1.75, 0.76, 1.2],
+      [15.3, -11.4, 1.5, 0.7, 1.6],
+      [15.4, -6.2, 1.45, 0.72, 1.7],
+      [15.2, -0.8, 1.55, 0.68, 1.65],
+      [15.4, 5.2, 1.4, 0.74, 1.6],
+      [15.3, 10.6, 1.5, 0.7, 1.5],
+    ];
+    const farRockGeo = new THREE.IcosahedronGeometry(1.0, 2);
+    for (const [fx, fz, sx, sy, sz] of farShoreLedges) {
+      const fy = getCottageTerrainHeight(fx, fz);
+      const ledge = new THREE.Mesh(farRockGeo, farRockMat);
+      ledge.scale.set(sx, sy, sz);
+      ledge.position.set(fx, fy - sy * 0.15, fz);
+      ledge.rotation.set(fx * 0.11, fz * 0.27, fx * 0.08);
+      ledge.receiveShadow = true;
+      this.cottageGroup.add(ledge);
     }
 
     // 6. BLENDER-SCULPTED ROARING STONE-RING BONFIRE at BONFIRE_POS (clear of Red opponent in FPV!)
@@ -860,49 +1250,135 @@ export class EnvironmentManager {
     });
     this.cottageGroup.add(cottage);
 
-    // 9. LUSH DENSE EVERGREEN SHORELINE FOREST (@dgreenheck/ez-tree) + shoreline bushes (ZERO cutoff bare trunks!)
-    const pineSm = this.createEzTreeArchetype('Pine Small', 7.2, 4096);
-    const pineMd = this.createEzTreeArchetype('Pine Medium', 9.2, 5120);
-    const shoreBush = this.createEzTreeArchetype('Bush 2', 3.4, 6144);
-    this.animatedTrees.push(pineSm, pineMd, shoreBush);
+    // 9. LUSH DENSE LOWER-BRANCHED EVERGREEN SHORELINE FOREST + OVERLAPPING EVERGREEN BUSHES (ZERO trunk cutoffs!)
+    const pineSm = this.createEzTreeArchetype('Pine Small', 7.4, 4096, (t) => {
+      t.options.branch.start[1] = 0.03; // lush low boughs sweep right down into the mossy slope!
+      t.options.leaves.size = 1.24;
+      t.options.leaves.tint = 0x769c72;
+    });
+    const pineMd = this.createEzTreeArchetype('Pine Medium', 9.5, 5120, (t) => {
+      t.options.branch.start[1] = 0.04;
+      t.options.leaves.size = 1.28;
+      t.options.leaves.tint = 0x658a64;
+    });
+    const evergreenBushTall = this.createEzTreeArchetype('Bush 3', 3.4, 6144, (t) => {
+      t.options.branch.start[1] = 0.02;
+      t.options.branch.start[2] = 0.08;
+      t.options.leaves.start = 0.0;
+      t.options.leaves.count = 7;
+      t.options.leaves.size = 3.8;
+      t.options.leaves.tint = 0x5c8058;
+    });
+    const evergreenBushLow = this.createEzTreeArchetype('Bush 3', 2.4, 7168, (t) => {
+      t.options.branch.start[1] = 0.01;
+      t.options.branch.start[2] = 0.05;
+      t.options.leaves.start = 0.0;
+      t.options.leaves.count = 8;
+      t.options.leaves.size = 4.1;
+      t.options.leaves.tint = 0x4b6e4a;
+    });
+    this.animatedTrees.push(pineSm, pineMd, evergreenBushTall, evergreenBushLow);
 
-    const pineSpots: Array<[number, number, number, 'sm' | 'md' | 'bush', number]> = [
-      // Left cottage bluff forest
+    const pineSpots: Array<[number, number, number, 'sm' | 'md' | 'bushA' | 'bushB', number]> = [
+      // Left cottage bluff forest + base shrubs
       [-6.8, -6.4, 0.95, 'sm', 0.6],
       [-9.8, -6.8, 1.1, 'md', 1.8],
       [-11.2, 2.2, 1.1, 'md', 2.9],
       [-7.6, 5.4, 1.0, 'sm', 0.4],
       [-4.2, 8.6, 0.95, 'sm', 4.1],
       [-0.5, 9.8, 0.9, 'sm', 2.2],
-      // Continuous dense evergreen treeline + undergrowth bushes across the north & east lake shoreline!
-      [-13.5, -18.5, 1.15, 'md', 0.5],
-      [-9.5, -18.0, 1.05, 'sm', 1.9],
-      [-6.0, -18.5, 1.15, 'md', 3.1],
-      [-2.8, -17.8, 1.0, 'sm', 0.8],
-      [0.4, -18.2, 1.12, 'md', 2.4],
-      [3.6, -17.8, 1.02, 'sm', 4.0],
-      [6.8, -18.4, 1.15, 'md', 1.3],
-      [10.2, -18.0, 1.08, 'sm', 3.5],
-      [14.2, -17.5, 1.15, 'md', 2.1],
-      // Low dark shoreline undergrowth bushes hiding tree bases smoothly along the far bank!
-      [-7.5, -16.8, 1.15, 'bush', 0.4],
-      [-3.8, -16.6, 1.25, 'bush', 1.7],
-      [-0.4, -16.5, 1.2, 'bush', 2.9],
-      [2.8, -16.6, 1.2, 'bush', 0.9],
-      [6.2, -16.8, 1.25, 'bush', 4.1],
-      [10.0, -16.8, 1.15, 'bush', 2.2],
-      // East shore island treeline
-      [18.8, -12.5, 1.15, 'md', 4.3],
-      [19.2, -6.5, 1.1, 'sm', 1.2],
-      [19.0, -0.5, 1.15, 'md', 3.6],
-      [18.8, 6.0, 1.1, 'sm', 0.9],
-      [18.5, 12.0, 1.15, 'md', 2.5],
+      [-6.2, -5.8, 0.95, 'bushB', 1.1],
+      [-9.0, -6.2, 1.05, 'bushA', 2.6],
+      [-7.1, 4.8, 0.95, 'bushB', 3.4],
+
+      // Continuous staggered two-row dense evergreen treeline across the north shoreline ridge!
+      [-15.2, -18.2, 1.1, 'sm', 1.2],
+      [-12.6, -18.8, 1.18, 'md', 0.5],
+      [-10.1, -18.0, 1.05, 'sm', 1.9],
+      [-7.6, -18.9, 1.16, 'md', 3.1],
+      [-5.1, -17.9, 1.04, 'sm', 0.8],
+      [-2.7, -18.6, 1.15, 'md', 2.4],
+      [-0.3, -17.9, 1.02, 'sm', 4.0],
+      [2.1, -18.7, 1.16, 'md', 1.3],
+      [4.5, -17.9, 1.05, 'sm', 3.5],
+      [6.9, -18.8, 1.18, 'md', 2.1],
+      [9.4, -18.0, 1.06, 'sm', 0.7],
+      [11.9, -18.7, 1.15, 'md', 3.8],
+      [14.5, -17.8, 1.12, 'sm', 2.6],
+      // Back ridge fill pines for deep boreal forest depth
+      [-11.0, -21.2, 1.25, 'md', 2.2],
+      [-6.2, -21.5, 1.28, 'md', 0.4],
+      [-1.4, -21.2, 1.22, 'md', 3.9],
+      [3.4, -21.4, 1.26, 'md', 1.7],
+      [8.2, -21.2, 1.24, 'md', 4.5],
+      [13.0, -20.8, 1.2, 'md', 0.9],
+
+      // Dense overlapping evergreen shoreline undergrowth wall blanketing the ENTIRE far ridge base!
+      [-14.2, -16.4, 1.22, 'bushA', 0.6],
+      [-12.2, -16.1, 1.26, 'bushB', 1.9],
+      [-10.2, -16.3, 1.28, 'bushA', 3.1],
+      [-8.3, -16.0, 1.24, 'bushB', 0.4],
+      [-6.4, -16.2, 1.3, 'bushA', 2.3],
+      [-4.5, -15.9, 1.28, 'bushB', 4.2],
+      [-2.6, -16.1, 1.32, 'bushA', 1.5],
+      [-0.8, -15.9, 1.26, 'bushB', 3.6],
+      [1.0, -16.1, 1.3, 'bushA', 0.8],
+      [2.8, -15.9, 1.28, 'bushB', 2.7],
+      [4.7, -16.1, 1.32, 'bushA', 4.4],
+      [6.6, -16.0, 1.26, 'bushB', 1.2],
+      [8.5, -16.2, 1.3, 'bushA', 3.3],
+      [10.4, -16.1, 1.24, 'bushB', 0.5],
+      [12.3, -16.3, 1.28, 'bushA', 2.1],
+      [14.2, -16.2, 1.25, 'bushB', 3.9],
+      // Second inner overlap band directly in front of pine trunks
+      [-9.2, -17.2, 1.22, 'bushA', 2.8],
+      [-5.4, -17.1, 1.24, 'bushA', 0.9],
+      [-1.7, -17.0, 1.26, 'bushA', 3.4],
+      [1.9, -17.0, 1.25, 'bushA', 1.6],
+      [5.6, -17.1, 1.26, 'bushA', 4.1],
+      [9.4, -17.2, 1.22, 'bushA', 2.0],
+
+      // East shore island dense evergreen treeline + overlapping shoreline bushes!
+      [18.2, -14.0, 1.15, 'md', 4.3],
+      [18.5, -10.0, 1.08, 'sm', 1.8],
+      [18.6, -6.2, 1.14, 'md', 1.2],
+      [18.4, -2.5, 1.06, 'sm', 3.1],
+      [18.7, 1.4, 1.15, 'md', 3.6],
+      [18.5, 5.4, 1.1, 'sm', 0.9],
+      [18.6, 9.4, 1.14, 'md', 2.5],
+      [18.3, 13.0, 1.08, 'sm', 4.0],
+      [16.2, -13.4, 1.25, 'bushA', 1.1],
+      [16.0, -10.8, 1.24, 'bushB', 2.7],
+      [16.2, -8.0, 1.28, 'bushA', 0.4],
+      [16.0, -5.2, 1.26, 'bushB', 3.8],
+      [16.2, -2.4, 1.3, 'bushA', 1.9],
+      [16.0, 0.5, 1.26, 'bushB', 4.3],
+      [16.2, 3.4, 1.28, 'bushA', 0.7],
+      [16.1, 6.4, 1.25, 'bushB', 2.4],
+      [16.2, 9.4, 1.26, 'bushA', 3.5],
+      [16.1, 12.2, 1.22, 'bushB', 1.5],
     ];
     for (const [px, pz, sc, kind, ry] of pineSpots) {
       const py = getCottageTerrainHeight(px, pz);
-      const arch = kind === 'md' ? pineMd : kind === 'sm' ? pineSm : shoreBush;
-      // Plant firmly into hillside soil (y - 0.35) so trunks root deeply with zero floating/cut lines!
-      const pTree = this.cloneTreeArchetype(arch, px, py - 0.35, pz, sc, ry);
+      const arch =
+        kind === 'md'
+          ? pineMd
+          : kind === 'sm'
+            ? pineSm
+            : kind === 'bushA'
+              ? evergreenBushTall
+              : evergreenBushLow;
+      const isFarShore = pz < -13.5 || px > 13.5;
+      // Root deeply into hillside slope so ZERO horizontal trunk cutoffs ever appear from any orbit/FPV angle!
+      const sinkDepth =
+        kind === 'bushA' || kind === 'bushB'
+          ? isFarShore
+            ? 0.58
+            : 0.35
+          : isFarShore
+            ? 0.95
+            : 0.55;
+      const pTree = this.cloneTreeArchetype(arch, px, py - sinkDepth, pz, sc, ry);
       this.cottageGroup.add(pTree);
     }
   }
@@ -1088,8 +1564,11 @@ export class EnvironmentManager {
     this.cottageGroup.visible = isCottage;
 
     this.firefliesPoints.visible = isNight;
-    this.nightStarsPoints.visible = isNight;
+    this.nightSkyGroup.visible = isNight;
+    this.sunnySkyDome.visible = theme === 'sunny';
     this.goldenDustPoints.visible = theme === 'golden';
+    this.stringBulbHaloGroup.visible = isNight || theme === 'golden';
+    this.stringBulbHaloMat.opacity = isNight ? 0.68 : 0.22;
 
     // Apply real photographic Poly Haven HDRI background + physically accurate PMREM IBL!
     this.assets
@@ -1119,47 +1598,48 @@ export class EnvironmentManager {
       this.stringLights.forEach((l) => (l.intensity = 1.0));
       this.scene.fog = new THREE.FogExp2(0xc88e6b, 0.0085);
     } else if (theme === 'sunny') {
-      this.scene.backgroundIntensity = 1.18;
-      this.scene.environmentIntensity = 0.98;
-      this.sunLight.color.setHex(0xfff9ea);
-      this.sunLight.intensity = 3.35;
-      this.sunLight.position.set(6.5, 14.0, -6.5);
-      this.hemiLight.color.setHex(0x88ccff);
-      this.hemiLight.groundColor.setHex(0x325b22);
-      this.hemiLight.intensity = 0.82;
-      this.fillLight.color.setHex(0xd6ecff);
-      this.fillLight.intensity = 0.38;
+      // Vibrant clear midday blue summer day!
+      this.scene.backgroundIntensity = 1.62;
+      this.scene.environmentIntensity = 1.08;
+      this.sunLight.color.setHex(0xfffaf0);
+      this.sunLight.intensity = 3.55;
+      this.sunLight.position.set(6.5, 14.5, -5.8);
+      this.hemiLight.color.setHex(0x7cc8ff);
+      this.hemiLight.groundColor.setHex(0x3a6a24);
+      this.hemiLight.intensity = 0.88;
+      this.fillLight.color.setHex(0xc8e8ff);
+      this.fillLight.intensity = 0.42;
 
       this.bonfireLight.intensity = 0;
       this.porchLight.intensity = 0;
-      this.stringBulbMat.emissiveIntensity = 0.1;
+      this.stringBulbMat.emissiveIntensity = 0.08;
       this.stringLights.forEach((l) => (l.intensity = 0));
-      this.scene.fog = new THREE.FogExp2(0x9ed0ff, 0.005);
+      this.scene.fog = new THREE.FogExp2(0x7ec2ff, 0.0036);
     } else if (theme === 'night') {
-      // Deep moody starlit backyard illuminated by warm overhead string lights & neon LED holes!
-      this.scene.backgroundIntensity = 0.28;
-      this.scene.environmentIntensity = 0.24;
-      this.sunLight.color.setHex(0x6496ff);
-      this.sunLight.intensity = 0.45;
-      this.sunLight.position.set(-6, 11, -8);
-      this.hemiLight.color.setHex(0x1b2e58);
-      this.hemiLight.groundColor.setHex(0x0a101a);
-      this.hemiLight.intensity = 0.32;
+      // Deep moody starlit & moonlit backyard illuminated by rich warm Edison string lights & electric neon LED holes!
+      this.scene.backgroundIntensity = 0.24;
+      this.scene.environmentIntensity = 0.22;
+      this.sunLight.color.setHex(0x7aaeff);
+      this.sunLight.intensity = 0.62;
+      this.sunLight.position.set(4, 12, -10);
+      this.hemiLight.color.setHex(0x1e3466);
+      this.hemiLight.groundColor.setHex(0x090f1a);
+      this.hemiLight.intensity = 0.34;
       this.fillLight.color.setHex(0xffb45c);
-      this.fillLight.intensity = 0.25;
+      this.fillLight.intensity = 0.26;
 
       this.bonfireLight.intensity = 0;
       this.porchLight.intensity = 0;
-      this.stringBulbMat.emissiveIntensity = 4.6;
-      this.stringLights.forEach((l) => (l.intensity = 10.5));
-      this.scene.fog = new THREE.FogExp2(0x070d1c, 0.016);
+      this.stringBulbMat.emissiveIntensity = 5.0;
+      this.stringLights.forEach((l) => (l.intensity = 11.5));
+      this.scene.fog = new THREE.FogExp2(0x060c1c, 0.013);
     } else if (theme === 'cottage') {
-      this.scene.backgroundIntensity = 0.88;
-      this.scene.environmentIntensity = 0.72;
+      this.scene.backgroundIntensity = 0.9;
+      this.scene.environmentIntensity = 0.74;
       this.sunLight.color.setHex(0xff8e53);
-      this.sunLight.intensity = 1.7;
+      this.sunLight.intensity = 1.75;
       this.sunLight.position.set(9.5, 4.6, -8.5);
-      this.hemiLight.color.setHex(0x826596);
+      this.hemiLight.color.setHex(0x7d6ca4);
       this.hemiLight.groundColor.setHex(0x34241a);
       this.hemiLight.intensity = 0.56;
       this.fillLight.color.setHex(0x6388c7);
@@ -1168,7 +1648,7 @@ export class EnvironmentManager {
       this.bonfireLight.intensity = 20.0;
       this.porchLight.intensity = 5.5;
       this.stringLights.forEach((l) => (l.intensity = 0));
-      this.scene.fog = new THREE.FogExp2(0x3a2c44, 0.0068);
+      this.scene.fog = new THREE.FogExp2(0x322a48, 0.0064);
     }
 
     this.callbacks.onNightModeChanged?.(isNight);
@@ -1177,10 +1657,23 @@ export class EnvironmentManager {
   public update(dt: number): void {
     this.elapsed += dt;
     this.grassUniformTime.value = this.elapsed;
+    this.sunnySkyTime.value = this.elapsed;
 
     // Live subtle foliage wind sway on ez-tree branching archetypes
     for (const t of this.animatedTrees) {
       t.update(this.elapsed);
+    }
+
+    // Subtle crisp hero-star twinkle in Night Glow
+    if (this.nightSkyGroup.visible) {
+      const colAttr = this.heroStarsPoints.geometry.getAttribute('color') as THREE.BufferAttribute;
+      const base = this.heroStarBaseColors;
+      for (let i = 0; i < colAttr.count; i++) {
+        const twinkle = 0.78 + 0.32 * Math.sin(this.elapsed * (1.8 + (i % 5) * 0.45) + i * 2.13);
+        const ix = i * 3;
+        colAttr.setXYZ(i, base[ix] * twinkle, base[ix + 1] * twinkle, base[ix + 2] * twinkle);
+      }
+      colAttr.needsUpdate = true;
     }
 
     // Backyard wispy BBQ smoke (only in Sunny BBQ & Golden Hour!)
@@ -1188,7 +1681,7 @@ export class EnvironmentManager {
       this.bbqSmokeParticles,
       dt,
       this.currentTheme === 'sunny' || this.currentTheme === 'golden',
-      0xe6edf5,
+      this.currentTheme === 'sunny' ? 0xf2f7fc : 0xe6ddd4,
     );
 
     // Night fireflies & golden hour sunlit dust
@@ -1222,6 +1715,7 @@ export class EnvironmentManager {
         Math.cos(this.elapsed * 6.5) * 0.1;
 
       this.bonfireLight.intensity = 18.5 * flicker;
+      this.lakeBonfireFlicker.value = flicker;
       this.bonfireLight.position.x = BONFIRE_POS.x + Math.sin(this.elapsed * 12.5) * 0.05;
       this.bonfireLight.position.y = 1.05 + Math.cos(this.elapsed * 9.2) * 0.05;
 

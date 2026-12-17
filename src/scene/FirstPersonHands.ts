@@ -79,8 +79,8 @@ export class FirstPersonHands {
     this.rightWasherPivot.position.set(-0.008, 0.003, 0.005);
     this.rightHandGroup.add(this.rightWasherPivot);
 
-    // Remaining stacked flat steel washers rest naturally on top of the cupped left palm!
-    this.leftStackPivot.position.set(-0.004, -0.003, -0.008);
+    // Remaining stacked flat steel washers rest dead-flush inside the sculpted cupped left palm!
+    this.leftStackPivot.position.set(-0.004, -0.005, -0.008);
     this.leftHandGroup.add(this.leftStackPivot);
 
     this.root.add(this.rightHandGroup);
@@ -126,9 +126,9 @@ export class FirstPersonHands {
     for (let i = 0; i < inOffHand; i++) {
       const rw = createWasherMesh(team);
       rw.scale.setScalar(1.04);
-      // Thin realistic 5.6mm stacked flat steel washers resting cleanly on the cupped left palm!
+      // Thin realistic 5.6mm stacked flat steel washers resting flush in the cupped left palm!
       rw.position.set(i * 0.004, i * (WASHER_HEIGHT * 1.12), -i * 0.003);
-      rw.rotation.set(0.14, i * 0.9, -0.14);
+      rw.rotation.set(0.10, i * 0.9, -0.10);
       this.leftStackPivot.add(rw);
       this.reserveWashers.push(rw);
     }

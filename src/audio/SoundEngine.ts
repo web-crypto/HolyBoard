@@ -4,27 +4,41 @@ import type { CollisionSoundKind } from '../physics/PhysicsWorld';
 /**
  * Pure Procedural Web Audio Synthesizer:
  * - Metallic washer clinks, frisbee air whoosh, carpet thuds, plywood clacks, hole rattles
- * - Tactile 3-touch lock tones + Perfect Flat harmonic shimmer
+ * - Tactile 3-touch lock tones + Perfect Flat harmonic shimmer + Do-Re-Mi Watch tension cue
  * - Celebratory Do-Re-Mi / 21 fanfares & bust slide
- * - Live roaring crackling bonfire + gentle lake ambient soundscape for Cottage theme!
+ * - Theme-matched ambient soundscapes with smooth cross-fades & mute compliance:
+ *   - Cottage: crackling bonfire + gentle lapping lake shoreline whisper
+ *   - Night Glow: warm soft night crickets + quiet night air
+ *   - Golden Hour / Sunny BBQ: gentle summer breeze
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
+  private whiteNoiseBuffer: AudioBuffer | null = null;
+  private pinkNoiseBuffer: AudioBuffer | null = null;
   public muted = false;
 
   // Ambient nodes
   private currentAmbientTheme: ThemeId = 'golden';
   private fireGain: GainNode | null = null;
-  private crackleTimer: number | null = null;
+  private fireCrackleBus: GainNode | null = null;
+  private lakeGain: GainNode | null = null;
+  private nightGain: GainNode | null = null;
+  private nightAirGain: GainNode | null = null;
+  private breezeGain: GainNode | null = null;
+  private breezeFilter: BiquadFilterNode | null = null;
+  private ambientTimer: number | null = null;
+  private cricketCooldown = 0;
 
   public unlock(): void {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
-      this.noiseBuffer = this.createNoiseBuffer(this.ctx, 2.0);
-      this.setupBonfireAmbience();
+      this.whiteNoiseBuffer = this.createNoiseBuffer(this.ctx, 3.0);
+      this.pinkNoiseBuffer = this.createPinkNoiseBuffer(this.ctx, 4.0);
+      this.setupAmbience();
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -34,12 +48,12 @@ export class SoundEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
-    this.updateAmbientLevels();
+    this.updateAmbientLevels(true);
   }
 
   public setAmbientTheme(theme: ThemeId): void {
     this.currentAmbientTheme = theme;
-    this.updateAmbientLevels();
+    this.updateAmbientLevels(false);
   }
 
   public vibrate(pattern: number | number[]): void {
@@ -61,57 +75,226 @@ export class SoundEngine {
     return buf;
   }
 
-  private setupBonfireAmbience(): void {
-    if (!this.ctx || !this.noiseBuffer) return;
+  /** Warm pink-spectrum noise buffer (Paul Kellet filter) for natural fire, lake water & summer breeze. */
+  private createPinkNoiseBuffer(ctx: AudioContext, seconds: number): AudioBuffer {
+    const len = Math.floor(ctx.sampleRate * seconds);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let b0 = 0;
+    let b1 = 0;
+    let b2 = 0;
+    let b3 = 0;
+    let b4 = 0;
+    let b5 = 0;
+    let b6 = 0;
+    for (let i = 0; i < len; i++) {
+      const white = Math.random() * 2 - 1;
+      b0 = 0.99886 * b0 + white * 0.0555179;
+      b1 = 0.99332 * b1 + white * 0.0750759;
+      b2 = 0.96900 * b2 + white * 0.1538520;
+      b3 = 0.86650 * b3 + white * 0.3104856;
+      b4 = 0.55000 * b4 + white * 0.5329522;
+      b5 = -0.7616 * b5 - white * 0.0168980;
+      const pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+      b6 = white * 0.115926;
+      data[i] = Math.max(-1, Math.min(1, pink));
+    }
+    // Cross-fade the final 1024 samples with the start so the 4s loop is completely seamless!
+    const fadeSamples = Math.min(1024, Math.floor(len * 0.05));
+    for (let i = 0; i < fadeSamples; i++) {
+      const t = i / fadeSamples;
+      const tailIdx = len - fadeSamples + i;
+      data[tailIdx] = data[tailIdx] * (1 - t) + data[i] * t;
+    }
+    return buf;
+  }
 
-    // Warm low-pass roaring fire rumble
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    src.loop = true;
+  private setupAmbience(): void {
+    if (!this.ctx || !this.whiteNoiseBuffer || !this.pinkNoiseBuffer) return;
+    const ctx = this.ctx;
 
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 240;
+    // 1. COTTAGE BONFIRE: warm low-pass roaring fire rumble + crackle bus
+    const fireSrc = ctx.createBufferSource();
+    fireSrc.buffer = this.pinkNoiseBuffer;
+    fireSrc.loop = true;
 
-    this.fireGain = this.ctx.createGain();
+    const fireFilter = ctx.createBiquadFilter();
+    fireFilter.type = 'lowpass';
+    fireFilter.frequency.value = 250;
+
+    this.fireGain = ctx.createGain();
     this.fireGain.gain.value = 0;
 
-    src.connect(filter);
-    filter.connect(this.fireGain);
-    this.fireGain.connect(this.ctx.destination);
-    src.start();
+    fireSrc.connect(fireFilter);
+    fireFilter.connect(this.fireGain);
+    this.fireGain.connect(ctx.destination);
+    fireSrc.start();
 
-    // Organic random wood-pop crackles while on Cottage theme
-    if (this.crackleTimer === null) {
-      this.crackleTimer = window.setInterval(() => {
-        if (
-          this.muted ||
-          this.currentAmbientTheme !== 'cottage' ||
-          !this.ctx ||
-          this.ctx.state !== 'running'
-        ) {
+    this.fireCrackleBus = ctx.createGain();
+    this.fireCrackleBus.gain.value = 0;
+    this.fireCrackleBus.connect(ctx.destination);
+
+    // 2. COTTAGE LAKE SHORELINE: gentle lapping water whisper modulated by a slow wave LFO
+    const lakeSrc = ctx.createBufferSource();
+    lakeSrc.buffer = this.pinkNoiseBuffer;
+    lakeSrc.loop = true;
+
+    const lakeBand = ctx.createBiquadFilter();
+    lakeBand.type = 'bandpass';
+    lakeBand.frequency.value = 500;
+    lakeBand.Q.value = 0.9;
+
+    const lakeLP = ctx.createBiquadFilter();
+    lakeLP.type = 'lowpass';
+    lakeLP.frequency.value = 1050;
+
+    // LFO gently swells shoreline lap every ~7.7 seconds
+    const lakeSwell = ctx.createGain();
+    lakeSwell.gain.value = 0.58;
+    const lakeLfo = ctx.createOscillator();
+    lakeLfo.type = 'sine';
+    lakeLfo.frequency.value = 0.13;
+    const lakeLfoAmp = ctx.createGain();
+    lakeLfoAmp.gain.value = 0.4;
+    const lakeLfoFreq = ctx.createGain();
+    lakeLfoFreq.gain.value = 150;
+    lakeLfo.connect(lakeLfoAmp);
+    lakeLfoAmp.connect(lakeSwell.gain);
+    lakeLfo.connect(lakeLfoFreq);
+    lakeLfoFreq.connect(lakeBand.frequency);
+    lakeLfo.start();
+
+    this.lakeGain = ctx.createGain();
+    this.lakeGain.gain.value = 0;
+
+    lakeSrc.connect(lakeBand);
+    lakeBand.connect(lakeLP);
+    lakeLP.connect(lakeSwell);
+    lakeSwell.connect(this.lakeGain);
+    this.lakeGain.connect(ctx.destination);
+    lakeSrc.start(0, 0.7);
+
+    // 3. NIGHT GLOW: ultra-soft night air bed + master bus for warm soft crickets
+    const nightAirSrc = ctx.createBufferSource();
+    nightAirSrc.buffer = this.pinkNoiseBuffer;
+    nightAirSrc.loop = true;
+
+    const nightAirLP = ctx.createBiquadFilter();
+    nightAirLP.type = 'lowpass';
+    nightAirLP.frequency.value = 280;
+
+    this.nightAirGain = ctx.createGain();
+    this.nightAirGain.gain.value = 0;
+
+    nightAirSrc.connect(nightAirLP);
+    nightAirLP.connect(this.nightAirGain);
+    this.nightAirGain.connect(ctx.destination);
+    nightAirSrc.start(0, 1.4);
+
+    this.nightGain = ctx.createGain();
+    this.nightGain.gain.value = 0;
+    this.nightGain.connect(ctx.destination);
+
+    // 4. GOLDEN HOUR & SUNNY BBQ: gentle summer breeze through backyard trees
+    const breezeSrc = ctx.createBufferSource();
+    breezeSrc.buffer = this.pinkNoiseBuffer;
+    breezeSrc.loop = true;
+
+    this.breezeFilter = ctx.createBiquadFilter();
+    this.breezeFilter.type = 'bandpass';
+    this.breezeFilter.frequency.value = 540;
+    this.breezeFilter.Q.value = 0.75;
+
+    const breezeLP = ctx.createBiquadFilter();
+    breezeLP.type = 'lowpass';
+    breezeLP.frequency.value = 1200;
+
+    const breezeSwell = ctx.createGain();
+    breezeSwell.gain.value = 0.65;
+    const breezeLfo = ctx.createOscillator();
+    breezeLfo.type = 'sine';
+    breezeLfo.frequency.value = 0.11;
+    const breezeLfoAmp = ctx.createGain();
+    breezeLfoAmp.gain.value = 0.32;
+    const breezeLfoFreq = ctx.createGain();
+    breezeLfoFreq.gain.value = 120;
+    breezeLfo.connect(breezeLfoAmp);
+    breezeLfoAmp.connect(breezeSwell.gain);
+    breezeLfo.connect(breezeLfoFreq);
+    breezeLfoFreq.connect(this.breezeFilter.frequency);
+    breezeLfo.start();
+
+    this.breezeGain = ctx.createGain();
+    this.breezeGain.gain.value = 0;
+
+    breezeSrc.connect(this.breezeFilter);
+    this.breezeFilter.connect(breezeLP);
+    breezeLP.connect(breezeSwell);
+    breezeSwell.connect(this.breezeGain);
+    this.breezeGain.connect(ctx.destination);
+    breezeSrc.start(0, 2.3);
+
+    // Single lightweight scheduler for organic Cottage crackles & Night Glow crickets
+    if (this.ambientTimer === null) {
+      this.ambientTimer = window.setInterval(() => {
+        if (this.muted || !this.ctx || this.ctx.state !== 'running') {
           return;
         }
-        if (Math.random() < 0.58) {
-          this.playFireCrackle();
+        if (this.currentAmbientTheme === 'cottage') {
+          if (Math.random() < 0.56) {
+            this.playFireCrackle();
+          }
+        } else if (this.currentAmbientTheme === 'night') {
+          this.cricketCooldown -= 210;
+          if (this.cricketCooldown <= 0) {
+            this.playSoftCricketChirp();
+            // Natural organic pause between chirps (~0.85s to 2.2s)
+            this.cricketCooldown = 850 + Math.random() * 1350;
+          }
         }
       }, 210);
     }
   }
 
-  private updateAmbientLevels(): void {
-    if (!this.ctx || !this.fireGain) return;
+  private updateAmbientLevels(fast = false): void {
+    if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    const target = !this.muted && this.currentAmbientTheme === 'cottage' ? 0.14 : 0.0;
-    this.fireGain.gain.cancelScheduledValues(now);
-    this.fireGain.gain.setTargetAtTime(target, now, 0.25);
+    const tau = fast ? 0.08 : 0.45;
+    const active = !this.muted;
+    const theme = this.currentAmbientTheme;
+
+    const fade = (node: GainNode | null, target: number) => {
+      if (!node) return;
+      node.gain.cancelScheduledValues(now);
+      node.gain.setTargetAtTime(target, now, tau);
+    };
+
+    const isCottage = active && theme === 'cottage';
+    const isNight = active && theme === 'night';
+    const isGolden = active && theme === 'golden';
+    const isSunny = active && theme === 'sunny';
+
+    // Cottage: warm bonfire + crackling + subtle lakeside water lap
+    fade(this.fireGain, isCottage ? 0.135 : 0.0);
+    fade(this.fireCrackleBus, isCottage ? 1.0 : 0.0);
+    fade(this.lakeGain, isCottage ? 0.052 : 0.0);
+
+    // Night Glow: soft twilight air + gentle crickets bus
+    fade(this.nightAirGain, isNight ? 0.016 : 0.0);
+    fade(this.nightGain, isNight ? 1.0 : 0.0);
+
+    // Golden Hour / Sunny BBQ: ultra-subtle warm summer breeze
+    fade(this.breezeGain, isSunny ? 0.038 : isGolden ? 0.032 : 0.0);
+    if (this.breezeFilter && (isSunny || isGolden)) {
+      this.breezeFilter.frequency.setTargetAtTime(isSunny ? 640 : 490, now, 0.5);
+    }
   }
 
   private playFireCrackle(): void {
-    if (!this.ctx || !this.noiseBuffer) return;
+    if (!this.ctx || !this.whiteNoiseBuffer || !this.fireCrackleBus) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+    src.buffer = this.whiteNoiseBuffer;
 
     const bp = this.ctx.createBiquadFilter();
     bp.type = 'bandpass';
@@ -119,14 +302,53 @@ export class SoundEngine {
     bp.Q.value = 2.4;
 
     const gain = this.ctx.createGain();
-    const vol = 0.03 + Math.random() * 0.055;
+    const vol = 0.028 + Math.random() * 0.05;
     gain.gain.setValueAtTime(vol, now);
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.028 + Math.random() * 0.03);
 
     src.connect(bp);
     bp.connect(gain);
-    gain.connect(this.ctx.destination);
-    src.start(now, Math.random() * 1.2, 0.08);
+    gain.connect(this.fireCrackleBus);
+    src.start(now, Math.random() * 1.8, 0.08);
+  }
+
+  /** Warm, delicate 3-to-4-pulse night cricket chirp routed through the cross-fading night bus. */
+  private playSoftCricketChirp(): void {
+    if (!this.ctx || !this.nightGain) return;
+    const now = this.ctx.currentTime;
+    const baseFreq = 3850 + Math.random() * 480;
+    const pulses = Math.random() < 0.55 ? 3 : 4;
+    const peakVol = 0.009 + Math.random() * 0.007;
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(baseFreq, now);
+
+    // Slight warm chorus companion voice for realistic distant meadow depth
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(baseFreq * 1.004, now);
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+
+    const step = 0.046;
+    for (let i = 0; i < pulses; i++) {
+      const t0 = now + i * step;
+      env.gain.setValueAtTime(0.0001, t0);
+      env.gain.linearRampToValueAtTime(peakVol, t0 + 0.01);
+      env.gain.exponentialRampToValueAtTime(0.0002, t0 + 0.034);
+    }
+
+    const totalDur = pulses * step + 0.04;
+    osc.connect(env);
+    osc2.connect(env);
+    env.connect(this.nightGain);
+
+    osc.start(now);
+    osc2.start(now);
+    osc.stop(now + totalDur);
+    osc2.stop(now + totalDur);
   }
 
   public playTapLock(step: 1 | 2 | 3, quality?: 'perfect' | 'clean' | 'wobble'): void {
@@ -170,10 +392,10 @@ export class SoundEngine {
   }
 
   public playThrowWhoosh(flatnessError: number): void {
-    if (this.muted || !this.ctx || !this.noiseBuffer) return;
+    if (this.muted || !this.ctx || !this.whiteNoiseBuffer) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
+    src.buffer = this.whiteNoiseBuffer;
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
@@ -222,6 +444,30 @@ export class SoundEngine {
       this.tone(4480, 'sine', 0.08, 0.06 * clamped, now);
     } else if (kind === 'ground') {
       this.tone(92, 'sine', 0.08, 0.14 * clamped, now);
+      if (this.whiteNoiseBuffer) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.whiteNoiseBuffer;
+        const filt = this.ctx.createBiquadFilter();
+        const g = this.ctx.createGain();
+        if (this.currentAmbientTheme === 'cottage') {
+          // Crisp soft beach sand splash shush
+          filt.type = 'bandpass';
+          filt.frequency.value = 1750 + clamped * 450;
+          filt.Q.value = 1.1;
+          g.gain.setValueAtTime(0.095 * clamped, now);
+          g.gain.exponentialRampToValueAtTime(0.0008, now + 0.11);
+        } else {
+          // Soft backyard lawn turf thud/brush
+          filt.type = 'lowpass';
+          filt.frequency.value = 720;
+          g.gain.setValueAtTime(0.06 * clamped, now);
+          g.gain.exponentialRampToValueAtTime(0.0008, now + 0.075);
+        }
+        src.connect(filt);
+        filt.connect(g);
+        g.connect(this.ctx.destination);
+        src.start(now, Math.random() * 1.4, 0.13);
+      }
     } else if (kind === 'hole') {
       // Satisfying hollow box rattle-clunk!
       this.vibrate([22, 30, 36]);
@@ -248,6 +494,15 @@ export class SoundEngine {
       this.tone(783.99, 'triangle', 0.25, 0.18, now + 0.16);
       this.tone(1046.5, 'sine', 0.38, 0.2, now + 0.22);
     }
+  }
+
+  public playDoReMiWatchCue(): void {
+    this.vibrate([12, 24, 18]);
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Rising high-stakes harmonic pulse (A5 -> E6)
+    this.tone(880, 'triangle', 0.22, 0.12, now);
+    this.tone(1318.51, 'sine', 0.34, 0.13, now + 0.09);
   }
 
   public playDoReMiFanfare(): void {

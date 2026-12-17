@@ -35,7 +35,7 @@ import { EnvironmentManager } from '../scene/EnvironmentManager';
 import { createHolyBoardMesh, type HolyBoardBuild } from '../scene/HolyBoardMesh';
 import { FirstPersonHands } from '../scene/FirstPersonHands';
 import { createWasherMesh, setWashersNightGlow } from '../scene/WasherMesh';
-import { HudController } from '../ui/HudController';
+import { HudController, computeDoReMiWatch } from '../ui/HudController';
 
 type GamePhase =
   | 'title'
@@ -58,6 +58,34 @@ interface ConfettiPiece {
   rotVel: THREE.Vector3;
   life: number;
 }
+
+interface TrailSample {
+  pos: THREE.Vector3;
+  age: number;
+  widthScale: number;
+}
+
+interface ImpactGrain {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  rotVel: THREE.Vector3;
+  baseScale: number;
+  age: number;
+  maxLife: number;
+  floorY: number;
+}
+
+interface DustPuff {
+  sprite: THREE.Sprite;
+  vel: THREE.Vector3;
+  startScale: number;
+  endScale: number;
+  baseOpacity: number;
+  age: number;
+  maxLife: number;
+}
+
+const MAX_TRAIL_POINTS = 36;
 
 export class HolyBoardGame {
   private container: HTMLElement;
@@ -114,8 +142,31 @@ export class HolyBoardGame {
 
   // Timers / helpers
   private phaseTimer = 0;
+  private aiThrowTimeout: number | null = null;
   private skipAiRequested = false;
   private stats = { fivesSunk: 0, perfectFlats: 0, totalThrows: 0 };
+
+  // Flight ribbon trail (high-visibility luminous arc behind thin 5.6mm spinning washer)
+  private trailMesh!: THREE.Mesh;
+  private trailGeo!: THREE.BufferGeometry;
+  private trailMat!: THREE.ShaderMaterial;
+  private trailPosAttr!: THREE.BufferAttribute;
+  private trailUvAttr!: THREE.BufferAttribute;
+  private trailSamples: TrailSample[] = [];
+  private trailHalfWidth = 0.032;
+  private trailMaxAge = 0.36;
+  private trailTime = 0;
+  private tmpTan = new THREE.Vector3();
+  private tmpView = new THREE.Vector3();
+  private tmpSide = new THREE.Vector3();
+
+  // Impact sand/turf/carpet dust burst FX
+  private grainGeo = new THREE.DodecahedronGeometry(1, 0);
+  private grainMaterials = new Map<number, THREE.MeshLambertMaterial>();
+  private dustTexture!: THREE.CanvasTexture;
+  private impactGrains: ImpactGrain[] = [];
+  private dustPuffs: DustPuff[] = [];
+  private lastDustSpawnMs = 0;
 
   // 3D Celebration Confetti bursts
   private confetti: ConfettiPiece[] = [];
@@ -198,7 +249,29 @@ export class HolyBoardGame {
 
     // 7. Real 240Hz Rapier3D Physics World using exact welded 3-hole Trimesh board geometry
     this.physics = new PhysicsWorld({
-      onImpactSound: (kind, intensity) => this.sound.playImpact(kind, intensity),
+      onImpactSound: (kind, intensity) => {
+        this.sound.playImpact(kind, intensity);
+        this.cameraRig.triggerImpactPulse(intensity, kind);
+
+        if (
+          this.phase === 'flight' &&
+          this.activeWasher &&
+          (kind === 'ground' || kind === 'carpet' || kind === 'wood')
+        ) {
+          const nowMs = performance.now();
+          if (nowMs - this.lastDustSpawnMs > 55) {
+            this.lastDustSpawnMs = nowMs;
+            const t = this.activeWasher.rigidBody.translation();
+            const surfY =
+              kind === 'ground'
+                ? 0.012
+                : kind === 'carpet'
+                  ? BOARD_HEIGHT + 0.008
+                  : Math.max(0.025, t.y);
+            this.spawnImpactDust(t.x, surfY, t.z, kind, intensity);
+          }
+        }
+      },
       onHoleDrop: (boardSide, holeVal, team) => {
         const board = boardSide === 'south' ? this.southBoard : this.northBoard;
         const idx: 0 | 1 | 2 = holeVal === 1 ? 0 : holeVal === 3 ? 1 : 2;
@@ -211,6 +284,9 @@ export class HolyBoardGame {
         }
       },
     });
+
+    this.initFlightTrail();
+    this.dustTexture = this.createSoftDustTexture();
 
     await this.physics.init(
       {
@@ -268,7 +344,9 @@ export class HolyBoardGame {
     // 8. Input bindings (tap anywhere on canvas for 3-touch throws + Space/Enter on desktop!)
     window.addEventListener('resize', () => this.onResize());
     this.renderer.domElement.addEventListener('pointerdown', (e) => {
+      if (e.target !== this.renderer.domElement) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (this.phase === 'title') return;
       this.sound.unlock();
       this.handleActionTap();
     });
@@ -317,8 +395,14 @@ export class HolyBoardGame {
   private startNewMatch(): void {
     this.sound.unlock();
     this.sound.setAmbientTheme(this.env.currentTheme);
+    this.clearPendingAiTimeout();
+    this.clearFlightTrail();
+    this.clearImpactFx();
+    this.setCharactersLookAt(null);
 
     this.physics.clearAllWashers(this.scene);
+    this.activeWasher = null;
+    this.slowMoActive = false;
     this.scores = { blue: 0, red: 0 };
     this.activeSide = 'south';
     this.firstTeamThisHalf = 'blue';
@@ -335,13 +419,33 @@ export class HolyBoardGame {
   }
 
   private returnToTitle(): void {
+    this.clearPendingAiTimeout();
+    this.clearFlightTrail();
+    this.clearImpactFx();
+    this.setCharactersLookAt(null);
+
     this.physics.clearAllWashers(this.scene);
+    this.activeWasher = null;
+    this.pendingDoReMiTeam = null;
+    this.slowMoActive = false;
     this.characters.resetAllToIdle();
     this.fpvHands.setVisible(false);
     this.aimIndicator.configure('south', 'blue', false);
+    this.aimIndicator.setTargetHoleHint('south', null);
     this.cameraRig.setTitleOrbit();
     this.phase = 'title';
     this.hud.showTitle();
+  }
+
+  private clearPendingAiTimeout(): void {
+    if (this.aiThrowTimeout !== null) {
+      window.clearTimeout(this.aiThrowTimeout);
+      this.aiThrowTimeout = null;
+    }
+  }
+
+  private setCharactersLookAt(pos: THREE.Vector3 | null): void {
+    (this.characters as { lookAtTarget?: (p: THREE.Vector3 | null) => void }).lookAtTarget?.(pos);
   }
 
   private syncScoreboard(): void {
@@ -349,6 +453,7 @@ export class HolyBoardGame {
       this.firstTeamThisHalf === 'blue' ? this.firstThrows : this.secondThrows;
     const redThrows =
       this.firstTeamThisHalf === 'red' ? this.firstThrows : this.secondThrows;
+    const activeTurnThrows = this.getCurrentTurnThrows();
 
     this.hud.updateScoreboard({
       blueScore: this.scores.blue,
@@ -359,7 +464,12 @@ export class HolyBoardGame {
       activePlayerLabel: this.getActivePlayerName(),
       activeSide: this.activeSide,
       pendingDoReMiTeam: this.pendingDoReMiTeam,
+      activeTurnThrows,
+      isActiveHuman: this.isHumanTurn(this.activeTeam),
     });
+
+    const watch = computeDoReMiWatch(activeTurnThrows);
+    this.aimIndicator.setTargetHoleHint(this.activeSide, watch ? watch.neededHole : null);
   }
 
   private beginPlayerTurn(): void {
@@ -481,6 +591,7 @@ export class HolyBoardGame {
       this.aimIndicator.configure(this.activeSide, this.activeTeam, false);
 
       this.fpvHands.playThrowAnimation(() => {
+        if (this.phase !== 'throwing') return;
         this.launchPhysicsWasher(this.activeTeam, {
           aimNormalized: this.lockedAim,
           powerNormalized: this.lockedPower,
@@ -500,6 +611,7 @@ export class HolyBoardGame {
     team: TeamId,
     input: { aimNormalized: number; powerNormalized: number; flatnessNormalized: number },
   ): void {
+    if (this.phase !== 'throwing') return;
     this.stats.totalThrows++;
     const washerMesh = createWasherMesh(team);
     this.scene.add(washerMesh);
@@ -509,6 +621,8 @@ export class HolyBoardGame {
     this.settlePostTimer = 0;
     this.slowMoActive = false;
 
+    this.startFlightTrail(team, body.flatnessError, washerMesh.position);
+    this.setCharactersLookAt(washerMesh.position);
     this.sound.playThrowWhoosh(body.flatnessError);
     this.fpvHands.setVisible(false);
     this.cameraRig.setFlightFollow(this.activeSide, washerMesh.position);
@@ -523,6 +637,7 @@ export class HolyBoardGame {
     const turnArr = this.getCurrentTurnThrows();
     turnArr.push(scoredHole);
     this.activeWasher = null;
+    this.setCharactersLookAt(null);
 
     // Crisp result callout!
     if (scoredHole === 5) {
@@ -539,6 +654,11 @@ export class HolyBoardGame {
     }
 
     this.syncScoreboard();
+
+    // High-stakes tension chime when Throw #2 puts the active player on DO-RE-MI WATCH!
+    if (turnArr.length === 2 && computeDoReMiWatch(turnArr)) {
+      this.sound.playDoReMiWatchCue();
+    }
 
     // Still have more washers to throw in this player's 3-washer turn?
     if (turnArr.length < 3) {
@@ -618,6 +738,8 @@ export class HolyBoardGame {
 
   private continueAfterRoundTally(): void {
     this.hud.hideRoundTally();
+    this.clearFlightTrail();
+    this.setCharactersLookAt(null);
     this.physics.clearAllWashers(this.scene);
 
     // Flip sides! Teammates on the opposite board throw back the other way!
@@ -634,6 +756,480 @@ export class HolyBoardGame {
     this.phase = 'side_swap';
     this.phaseTimer = 1.05;
     this.syncScoreboard();
+  }
+
+  private initFlightTrail(): void {
+    const vertCount = MAX_TRAIL_POINTS * 2;
+    const positions = new Float32Array(vertCount * 3);
+    const uvs = new Float32Array(vertCount * 2);
+    const indices = new Uint16Array((MAX_TRAIL_POINTS - 1) * 6);
+
+    for (let i = 0; i < MAX_TRAIL_POINTS - 1; i++) {
+      const v0 = i * 2;
+      const v1 = v0 + 1;
+      const v2 = v0 + 2;
+      const v3 = v0 + 3;
+      const idx = i * 6;
+      indices[idx] = v0;
+      indices[idx + 1] = v1;
+      indices[idx + 2] = v2;
+      indices[idx + 3] = v1;
+      indices[idx + 4] = v3;
+      indices[idx + 5] = v2;
+    }
+
+    this.trailGeo = new THREE.BufferGeometry();
+    this.trailPosAttr = new THREE.BufferAttribute(positions, 3);
+    this.trailPosAttr.setUsage(THREE.DynamicDrawUsage);
+    this.trailUvAttr = new THREE.BufferAttribute(uvs, 2);
+    this.trailUvAttr.setUsage(THREE.DynamicDrawUsage);
+    this.trailGeo.setAttribute('position', this.trailPosAttr);
+    this.trailGeo.setAttribute('uv', this.trailUvAttr);
+    this.trailGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+    this.trailGeo.setDrawRange(0, 0);
+
+    this.trailMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(0.3, 0.95, 1.35) },
+        uOpacity: { value: 0.78 },
+        uCoreBoost: { value: 0.7 },
+        uWobble: { value: 0.0 },
+        uTime: { value: 0.0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        uniform float uCoreBoost;
+        uniform float uWobble;
+        uniform float uTime;
+        varying vec2 vUv;
+        void main() {
+          float across = clamp(1.0 - abs(vUv.y * 2.0 - 1.0), 0.0, 1.0);
+          float core = pow(across, 1.45);
+          float headBlend = smoothstep(0.0, 0.055, vUv.x);
+          float tailFade = pow(clamp(1.0 - vUv.x, 0.0, 1.0), 1.75);
+          float flutter = 1.0 - uWobble * 0.36 * (0.5 + 0.5 * sin(vUv.x * 28.0 - uTime * 22.0));
+          float hotCore = pow(across, 3.0) * (1.0 - vUv.x) * uCoreBoost;
+          vec3 col = mix(uColor, vec3(1.42, 1.45, 1.5), clamp(hotCore, 0.0, 1.0));
+          float alpha = core * headBlend * tailFade * uOpacity * flutter;
+          if (alpha < 0.004) discard;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.NormalBlending,
+      toneMapped: false,
+    });
+
+    this.trailMesh = new THREE.Mesh(this.trailGeo, this.trailMat);
+    this.trailMesh.visible = false;
+    this.trailMesh.frustumCulled = false;
+    this.trailMesh.renderOrder = 4;
+    this.scene.add(this.trailMesh);
+  }
+
+  private startFlightTrail(team: TeamId, flatnessError: number, startPos: THREE.Vector3): void {
+    this.trailSamples = [{ pos: startPos.clone(), age: 0, widthScale: 1.0 }];
+    this.trailTime = 0;
+
+    const isBlue = team === 'blue';
+    const isPerfect = flatnessError < 0.14;
+    const isClean = flatnessError < 0.28;
+
+    const uColor = this.trailMat.uniforms.uColor.value as THREE.Color;
+    if (isPerfect) {
+      // Crisp luminous cyan / coral ribbon (subtle selective bloom on Perfect Flat spin!)
+      if (isBlue) {
+        uColor.setRGB(0.28, 0.98, 1.38);
+      } else {
+        uColor.setRGB(1.42, 0.45, 0.32);
+      }
+      this.trailMat.uniforms.uOpacity.value = 0.8;
+      this.trailMat.uniforms.uCoreBoost.value = 0.72;
+      this.trailMat.uniforms.uWobble.value = 0.0;
+      this.trailHalfWidth = 0.036;
+      this.trailMaxAge = 0.4;
+    } else if (isClean) {
+      if (isBlue) {
+        uColor.setRGB(0.26, 0.78, 1.04);
+      } else {
+        uColor.setRGB(1.04, 0.41, 0.3);
+      }
+      this.trailMat.uniforms.uOpacity.value = 0.52;
+      this.trailMat.uniforms.uCoreBoost.value = 0.3;
+      this.trailMat.uniforms.uWobble.value = 0.14;
+      this.trailHalfWidth = 0.028;
+      this.trailMaxAge = 0.3;
+    } else {
+      // Subtle translucent flutter trail on wobbly release
+      if (isBlue) {
+        uColor.setRGB(0.55, 0.74, 0.88);
+      } else {
+        uColor.setRGB(0.9, 0.6, 0.54);
+      }
+      this.trailMat.uniforms.uOpacity.value = 0.28;
+      this.trailMat.uniforms.uCoreBoost.value = 0.08;
+      this.trailMat.uniforms.uWobble.value = 0.68;
+      this.trailHalfWidth = 0.02;
+      this.trailMaxAge = 0.22;
+    }
+  }
+
+  private clearFlightTrail(): void {
+    this.trailSamples.length = 0;
+    if (this.trailMesh) {
+      this.trailMesh.visible = false;
+      this.trailGeo.setDrawRange(0, 0);
+    }
+  }
+
+  private updateFlightTrail(rawDt: number, simDt: number): void {
+    this.trailTime += rawDt;
+    this.trailMat.uniforms.uTime.value = this.trailTime;
+
+    const w = this.phase === 'flight' ? this.activeWasher : null;
+    const ageStep = w ? simDt : rawDt;
+
+    for (let i = 0; i < this.trailSamples.length; i++) {
+      this.trailSamples[i].age += ageStep;
+    }
+
+    if (w && !w.settled && w.holeTriggered === 0) {
+      const lv = w.rigidBody.linvel();
+      const speed = Math.hypot(lv.x, lv.y, lv.z);
+      const minSpeed = w.hasImpacted ? 0.8 : 0.45;
+      if (speed > minSpeed) {
+        const curPos = w.mesh.position;
+        const wScale = w.hasImpacted ? 0.55 : 1.0;
+        if (this.trailSamples.length === 0) {
+          this.trailSamples.push({ pos: curPos.clone(), age: 0, widthScale: wScale });
+        } else {
+          const head = this.trailSamples[0];
+          const prev = this.trailSamples[1];
+          const distSq = prev
+            ? prev.pos.distanceToSquared(curPos)
+            : head.pos.distanceToSquared(curPos);
+          if (distSq >= 0.026 * 0.026) {
+            this.trailSamples.unshift({ pos: curPos.clone(), age: 0, widthScale: wScale });
+            if (this.trailSamples.length > MAX_TRAIL_POINTS) {
+              this.trailSamples.pop();
+            }
+          } else {
+            head.pos.copy(curPos);
+            head.age = 0;
+            head.widthScale = wScale;
+          }
+        }
+      }
+    }
+
+    while (
+      this.trailSamples.length > 0 &&
+      this.trailSamples[this.trailSamples.length - 1].age >= this.trailMaxAge
+    ) {
+      this.trailSamples.pop();
+    }
+
+    const n = this.trailSamples.length;
+    if (n < 2) {
+      this.trailMesh.visible = false;
+      this.trailGeo.setDrawRange(0, 0);
+      return;
+    }
+
+    const posArr = this.trailPosAttr.array as Float32Array;
+    const uvArr = this.trailUvAttr.array as Float32Array;
+    const camPos = this.camera.position;
+
+    for (let i = 0; i < n; i++) {
+      const sample = this.trailSamples[i];
+      const u = THREE.MathUtils.clamp(
+        Math.max(sample.age / this.trailMaxAge, i * 0.012),
+        0,
+        1,
+      );
+      const halfW = this.trailHalfWidth * sample.widthScale * (1.0 - 0.78 * u);
+
+      if (i === 0) {
+        this.tmpTan.subVectors(this.trailSamples[0].pos, this.trailSamples[1].pos);
+      } else if (i === n - 1) {
+        this.tmpTan.subVectors(this.trailSamples[n - 2].pos, this.trailSamples[n - 1].pos);
+      } else {
+        this.tmpTan.subVectors(this.trailSamples[i - 1].pos, this.trailSamples[i + 1].pos);
+      }
+
+      if (this.tmpTan.lengthSq() < 1e-8) {
+        this.tmpTan.set(0, 0, -1);
+      } else {
+        this.tmpTan.normalize();
+      }
+
+      this.tmpView.subVectors(camPos, sample.pos).normalize();
+      this.tmpSide.crossVectors(this.tmpTan, this.tmpView);
+      if (this.tmpSide.lengthSq() < 1e-6) {
+        this.tmpSide.set(1, 0, 0);
+      } else {
+        this.tmpSide.normalize();
+      }
+
+      const vOff = i * 6;
+      const sx = this.tmpSide.x * halfW;
+      const sy = this.tmpSide.y * halfW;
+      const sz = this.tmpSide.z * halfW;
+
+      posArr[vOff] = sample.pos.x + sx;
+      posArr[vOff + 1] = sample.pos.y + sy;
+      posArr[vOff + 2] = sample.pos.z + sz;
+      posArr[vOff + 3] = sample.pos.x - sx;
+      posArr[vOff + 4] = sample.pos.y - sy;
+      posArr[vOff + 5] = sample.pos.z - sz;
+
+      const uOff = i * 4;
+      uvArr[uOff] = u;
+      uvArr[uOff + 1] = 0;
+      uvArr[uOff + 2] = u;
+      uvArr[uOff + 3] = 1;
+    }
+
+    this.trailPosAttr.needsUpdate = true;
+    this.trailUvAttr.needsUpdate = true;
+    this.trailGeo.setDrawRange(0, (n - 1) * 6);
+    this.trailMesh.visible = true;
+  }
+
+  private createSoftDustTexture(): THREE.CanvasTexture {
+    const size = 64;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.92)');
+    grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.42)');
+    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private getGrainMaterial(hex: number): THREE.MeshLambertMaterial {
+    let mat = this.grainMaterials.get(hex);
+    if (!mat) {
+      mat = new THREE.MeshLambertMaterial({ color: hex });
+      this.grainMaterials.set(hex, mat);
+    }
+    return mat;
+  }
+
+  private spawnImpactDust(
+    cx: number,
+    cy: number,
+    cz: number,
+    kind: 'ground' | 'carpet' | 'wood',
+    intensity: number,
+  ): void {
+    const power = THREE.MathUtils.clamp(intensity, 0.25, 1.0);
+    const theme = this.env.currentTheme;
+    const isSand = kind === 'ground' && theme === 'cottage';
+    const isNight = theme === 'night';
+
+    let grainPalette: number[];
+    let grainCount: number;
+    let puffColor: number;
+    let puffCount: number;
+    let puffOpacity: number;
+    let puffEndScale: number;
+    let grainSpeed: number;
+    let grainSize: number;
+
+    if (isSand) {
+      // Fine golden lakeside beach sand burst
+      grainPalette = [0xe8cc98, 0xd4b078, 0xb88f58, 0xf2dcb3];
+      grainCount = Math.round(11 + power * 10);
+      puffColor = 0xe0c18e;
+      puffCount = 5;
+      puffOpacity = 0.34 * power;
+      puffEndScale = 0.19;
+      grainSpeed = 1.25 * power;
+      grainSize = 0.0055;
+    } else if (kind === 'ground') {
+      // Backyard grass turf & dry soil specks
+      grainPalette = isNight ? [0x3d552c, 0x4e4435, 0x2f4323] : [0x6b913f, 0x4e702d, 0x786248];
+      grainCount = Math.round(8 + power * 7);
+      puffColor = isNight ? 0x5c6658 : 0xa69c7c;
+      puffCount = 4;
+      puffOpacity = (isNight ? 0.2 : 0.26) * power;
+      puffEndScale = 0.15;
+      grainSpeed = 1.05 * power;
+      grainSize = 0.0052;
+    } else if (kind === 'carpet') {
+      // Subtle marine-blue carpet dust/lint pop
+      grainPalette = [0x95c2f2, 0xcce2ff, 0x6c9bd2];
+      grainCount = Math.round(5 + power * 5);
+      puffColor = isNight ? 0x739fd4 : 0x9fc4ee;
+      puffCount = 4;
+      puffOpacity = 0.24 * power;
+      puffEndScale = 0.125;
+      grainSpeed = 0.82 * power;
+      grainSize = 0.0038;
+    } else {
+      // Subtle pine rail wood dust speck
+      grainPalette = [0xdab888, 0xbfa070];
+      grainCount = Math.round(4 + power * 3);
+      puffColor = 0xd8bc94;
+      puffCount = 2;
+      puffOpacity = 0.18 * power;
+      puffEndScale = 0.1;
+      grainSpeed = 0.78 * power;
+      grainSize = 0.0038;
+    }
+
+    // Cap active particle counts to stay silky on mobile GPUs
+    const grainBudget = Math.max(0, 48 - this.impactGrains.length);
+    const spawnGrains = Math.min(grainCount, grainBudget);
+    for (let i = 0; i < spawnGrains; i++) {
+      const ang = (i / Math.max(1, spawnGrains)) * Math.PI * 2 + (Math.random() - 0.5) * 0.65;
+      const radial = (0.35 + Math.random() * 0.85) * grainSpeed;
+      const mesh = new THREE.Mesh(
+        this.grainGeo,
+        this.getGrainMaterial(grainPalette[i % grainPalette.length]),
+      );
+      const scale = grainSize * (0.65 + Math.random() * 0.85);
+      mesh.scale.setScalar(scale);
+      mesh.position.set(
+        cx + Math.cos(ang) * 0.025,
+        cy + 0.004 + Math.random() * 0.01,
+        cz + Math.sin(ang) * 0.025,
+      );
+      mesh.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+      this.scene.add(mesh);
+
+      this.impactGrains.push({
+        mesh,
+        vel: new THREE.Vector3(
+          Math.cos(ang) * radial,
+          (0.55 + Math.random() * 0.95) * (0.65 + power * 0.45),
+          Math.sin(ang) * radial,
+        ),
+        rotVel: new THREE.Vector3(
+          (Math.random() - 0.5) * 16,
+          (Math.random() - 0.5) * 16,
+          (Math.random() - 0.5) * 16,
+        ),
+        baseScale: scale,
+        age: 0,
+        maxLife: 0.32 + Math.random() * 0.24,
+        floorY: kind === 'carpet' ? BOARD_HEIGHT + 0.003 : 0.004,
+      });
+    }
+
+    const puffBudget = Math.max(0, 24 - this.dustPuffs.length);
+    const spawnPuffs = Math.min(puffCount, puffBudget);
+    for (let i = 0; i < spawnPuffs; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const mat = new THREE.SpriteMaterial({
+        map: this.dustTexture,
+        color: puffColor,
+        transparent: true,
+        opacity: puffOpacity,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      const startScale = 0.032 + Math.random() * 0.018;
+      sprite.scale.set(startScale, startScale, 1);
+      sprite.position.set(
+        cx + Math.cos(ang) * 0.022,
+        cy + 0.014,
+        cz + Math.sin(ang) * 0.022,
+      );
+      this.scene.add(sprite);
+
+      this.dustPuffs.push({
+        sprite,
+        vel: new THREE.Vector3(
+          Math.cos(ang) * (0.16 + Math.random() * 0.22) * power,
+          0.16 + Math.random() * 0.16,
+          Math.sin(ang) * (0.16 + Math.random() * 0.22) * power,
+        ),
+        startScale,
+        endScale: puffEndScale * (0.8 + Math.random() * 0.4),
+        baseOpacity: puffOpacity,
+        age: 0,
+        maxLife: 0.34 + Math.random() * 0.16,
+      });
+    }
+  }
+
+  private updateImpactFx(dt: number): void {
+    for (let i = this.impactGrains.length - 1; i >= 0; i--) {
+      const g = this.impactGrains[i];
+      g.age += dt;
+      if (g.age >= g.maxLife) {
+        this.scene.remove(g.mesh);
+        this.impactGrains.splice(i, 1);
+        continue;
+      }
+      g.vel.y -= 9.6 * dt;
+      g.vel.x *= 0.96;
+      g.vel.z *= 0.96;
+      g.mesh.position.addScaledVector(g.vel, dt);
+      if (g.mesh.position.y < g.floorY) {
+        g.mesh.position.y = g.floorY;
+        g.vel.y *= -0.18;
+        g.vel.x *= 0.55;
+        g.vel.z *= 0.55;
+      }
+      g.mesh.rotation.x += g.rotVel.x * dt;
+      g.mesh.rotation.y += g.rotVel.y * dt;
+      g.mesh.rotation.z += g.rotVel.z * dt;
+
+      const t = g.age / g.maxLife;
+      const shrink = t > 0.65 ? Math.max(0.01, (1 - t) / 0.35) : 1;
+      g.mesh.scale.setScalar(g.baseScale * shrink);
+    }
+
+    for (let i = this.dustPuffs.length - 1; i >= 0; i--) {
+      const p = this.dustPuffs[i];
+      p.age += dt;
+      if (p.age >= p.maxLife) {
+        this.scene.remove(p.sprite);
+        p.sprite.material.dispose();
+        this.dustPuffs.splice(i, 1);
+        continue;
+      }
+      const t = p.age / p.maxLife;
+      p.vel.multiplyScalar(Math.max(0, 1 - 4.2 * dt));
+      p.sprite.position.addScaledVector(p.vel, dt);
+      const curScale = THREE.MathUtils.lerp(p.startScale, p.endScale, 1 - Math.pow(1 - t, 2));
+      p.sprite.scale.set(curScale, curScale, 1);
+      p.sprite.material.opacity = p.baseOpacity * Math.pow(1 - t, 1.5);
+    }
+  }
+
+  private clearImpactFx(): void {
+    for (const g of this.impactGrains) {
+      this.scene.remove(g.mesh);
+    }
+    this.impactGrains.length = 0;
+
+    for (const p of this.dustPuffs) {
+      this.scene.remove(p.sprite);
+      p.sprite.material.dispose();
+    }
+    this.dustPuffs.length = 0;
   }
 
   private spawnConfetti(cx: number, cy: number, cz: number, count: number): void {
@@ -713,11 +1309,14 @@ export class HolyBoardGame {
     this.characters.update(rawDt);
     this.fpvHands.update(rawDt);
     this.aimIndicator.update(rawDt);
+    this.updateFlightTrail(rawDt, simDt);
+    this.updateImpactFx(rawDt);
     this.updateConfetti(rawDt);
 
-    // Sync flight camera to live flying washer
+    // Sync flight camera & opponent head-tracking to live flying washer
     if (this.phase === 'flight' && this.activeWasher) {
       this.cameraRig.updateTrackedWasher(this.activeWasher.mesh.position);
+      this.setCharactersLookAt(this.activeWasher.mesh.position);
     }
     this.cameraRig.update(rawDt);
 
@@ -783,7 +1382,9 @@ export class HolyBoardGame {
         });
 
         this.phase = 'throwing';
-        window.setTimeout(() => {
+        this.clearPendingAiTimeout();
+        this.aiThrowTimeout = window.setTimeout(() => {
+          this.aiThrowTimeout = null;
           if (this.phase === 'throwing') {
             this.launchPhysicsWasher(this.activeTeam, aiThrow);
           }

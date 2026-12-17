@@ -114,7 +114,7 @@ body,
   flex-direction: column;
   justify-content: space-between;
   align-items: center;
-  padding: calc(16px + var(--safe-top)) 16px calc(18px + var(--safe-bottom));
+  padding: calc(10px + var(--safe-top)) 14px calc(12px + var(--safe-bottom));
   pointer-events: none;
 }
 
@@ -126,7 +126,7 @@ body,
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   text-align: center;
 }
 
@@ -163,10 +163,10 @@ body,
 }
 
 .logo-title {
-  font-size: clamp(2.55rem, 11vw, 4rem);
+  font-size: clamp(2.2rem, 9.6vw, 3.6rem);
   font-weight: 950;
   letter-spacing: 0.04em;
-  line-height: 0.96;
+  line-height: 0.94;
   filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.85)) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.95));
 }
 
@@ -179,26 +179,42 @@ body,
 
 .title-card {
   width: 100%;
-  max-width: 410px;
-  border-radius: 24px;
-  padding: 16px;
+  max-width: 396px;
+  border-radius: 20px;
+  padding: 12px 13px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
+  background: rgba(11, 19, 38, 0.58);
 }
 
 .setting-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .setting-group.compact {
-  gap: 5px;
+  gap: 4px;
+}
+
+.setting-group.inline-setting {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting-group.inline-setting .setting-label {
+  white-space: nowrap;
+  min-width: 54px;
+}
+
+.setting-group.inline-setting .seg-row {
+  flex: 1;
 }
 
 .setting-label {
-  font-size: 0.66rem;
+  font-size: 0.61rem;
   font-weight: 800;
   letter-spacing: 0.16em;
   color: var(--muted);
@@ -207,12 +223,12 @@ body,
 .theme-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 7px;
+  gap: 5px;
 }
 
 .seg-row {
   display: flex;
-  gap: 7px;
+  gap: 6px;
 }
 
 .pill-btn {
@@ -221,9 +237,9 @@ body,
   background: rgba(255, 255, 255, 0.07);
   color: #e6efff;
   font-weight: 700;
-  font-size: 0.82rem;
-  padding: 9px 10px;
-  border-radius: 12px;
+  font-size: 0.78rem;
+  padding: 7px 8px;
+  border-radius: 10px;
   cursor: pointer;
   transition: all 0.16s ease;
 }
@@ -242,9 +258,9 @@ body,
 .btn-primary {
   width: 100%;
   border: none;
-  border-radius: 15px;
-  padding: 14px 18px;
-  font-size: 1rem;
+  border-radius: 14px;
+  padding: 13px 16px;
+  font-size: 0.96rem;
   font-weight: 900;
   letter-spacing: 0.1em;
   color: #061428;
@@ -252,6 +268,12 @@ body,
   box-shadow: 0 8px 24px rgba(62, 198, 255, 0.4);
   cursor: pointer;
   transition: transform 0.12s ease;
+}
+
+.title-card .btn-primary {
+  padding: 11px 16px;
+  font-size: 0.94rem;
+  border-radius: 13px;
 }
 
 .btn-primary:active {
@@ -264,15 +286,52 @@ body,
   background: rgba(255, 255, 255, 0.08);
   color: #e6f0ff;
   font-weight: 700;
-  font-size: 0.82rem;
-  padding: 10px 12px;
+  font-size: 0.8rem;
+  padding: 9px 12px;
   border-radius: 12px;
   cursor: pointer;
 }
 
 .title-footer-row {
   display: flex;
-  gap: 8px;
+  gap: 7px;
+}
+
+.title-footer-row .btn-ghost {
+  padding: 7px 10px;
+  font-size: 0.76rem;
+  border-radius: 10px;
+}
+
+@media (max-width: 480px) {
+  .overlay-screen {
+    padding: calc(8px + var(--safe-top)) 12px calc(10px + var(--safe-bottom));
+  }
+
+  .logo-eyebrow {
+    font-size: 0.66rem;
+  }
+
+  .title-card {
+    padding: 10px 11px;
+    gap: 7px;
+    border-radius: 18px;
+  }
+
+  .pill-btn {
+    padding: 6px 7px;
+    font-size: 0.76rem;
+  }
+
+  .title-card .btn-primary {
+    padding: 10px 14px;
+    font-size: 0.92rem;
+  }
+
+  .title-footer-row .btn-ghost {
+    padding: 6px 9px;
+    font-size: 0.74rem;
+  }
 }
 
 /* IN-GAME HUD */
@@ -403,21 +462,29 @@ body,
 
 .hud-icon-row {
   display: flex;
-  gap: 4px;
+  gap: 5px;
 }
 
 .icon-btn {
-  width: 29px;
-  height: 29px;
-  border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.1);
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.11);
   color: #fff;
-  font-size: 0.85rem;
+  font-size: 0.92rem;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  transition: transform 0.1s ease, background 0.15s ease;
+}
+
+.icon-btn:active {
+  transform: scale(0.92);
+  background: rgba(255, 255, 255, 0.24);
 }
 
 .turn-pill {
@@ -450,6 +517,61 @@ body,
 .team-dot.red {
   background: var(--red);
   box-shadow: 0 0 8px var(--red);
+}
+
+.doremi-watch {
+  max-width: min(94vw, 460px);
+  text-align: center;
+  background: linear-gradient(90deg, #ff9900 0%, #ffe670 35%, #ffb824 65%, #ffe670 100%);
+  background-size: 200% 100%;
+  color: #1c0f00;
+  font-weight: 950;
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  padding: 7px 15px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 250, 210, 0.92);
+  box-shadow:
+    0 0 22px rgba(255, 212, 71, 0.72),
+    0 4px 16px rgba(0, 0, 0, 0.45);
+  animation:
+    watchPulse 0.95s ease-in-out infinite,
+    goldShimmer 2.4s linear infinite;
+}
+
+.doremi-watch.cancel-mode {
+  background: linear-gradient(90deg, #ff4455 0%, #ffd447 48%, #ff4455 100%);
+  background-size: 200% 100%;
+  color: #190802;
+  border-color: rgba(255, 232, 180, 0.95);
+  box-shadow:
+    0 0 24px rgba(255, 110, 50, 0.8),
+    0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
+@keyframes watchPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow:
+      0 0 16px rgba(255, 212, 71, 0.65),
+      0 4px 14px rgba(0, 0, 0, 0.4);
+  }
+  50% {
+    transform: scale(1.045);
+    box-shadow:
+      0 0 28px rgba(255, 224, 96, 0.95),
+      0 6px 20px rgba(0, 0, 0, 0.5);
+  }
+}
+
+@keyframes goldShimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
 }
 
 .doremi-alert {
@@ -612,6 +734,20 @@ body,
   font-weight: 900;
   color: #fff;
   text-shadow: 0 1px 4px #000;
+}
+
+.power-tick.watch-target {
+  height: 3px;
+  background: var(--gold);
+  box-shadow: 0 0 10px var(--gold);
+}
+
+.power-tick.watch-target span {
+  color: var(--gold);
+  transform: scale(1.25);
+  text-shadow:
+    0 0 8px rgba(255, 212, 71, 0.95),
+    0 1px 4px #000;
 }
 
 /* Bottom 3-Touch Control Dock */

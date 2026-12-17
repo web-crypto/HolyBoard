@@ -12,6 +12,30 @@ import type {
 
 export type ThrowHudStep = 'hidden' | 'aim' | 'power' | 'flatness' | 'locked';
 
+export interface DoReMiWatchState {
+  neededHole: 1 | 3 | 5;
+  kind: 'triple' | 'straight';
+}
+
+/**
+ * Checks whether a player's first 2 throws in a turn can complete a Do-Re-Mi on Throw #3:
+ * - Same hole twice (e.g. [3, 3] -> needs hole 3 for Triple 3s)
+ * - Two distinct scoring holes (e.g. [1, 5] -> needs hole 3 for 1-3-5 Sweep)
+ */
+export function computeDoReMiWatch(throws: ReadonlyArray<HoleValue>): DoReMiWatchState | null {
+  if (throws.length !== 2) return null;
+  const [a, b] = throws;
+  if (a === 0 || b === 0) return null;
+  if (a === b) {
+    return { neededHole: a, kind: 'triple' };
+  }
+  const needed = (9 - a - b) as 1 | 3 | 5;
+  if (needed === 1 || needed === 3 || needed === 5) {
+    return { neededHole: needed, kind: 'straight' };
+  }
+  return null;
+}
+
 export interface HudCallbacks {
   onStartGame: () => void;
   onSelectTheme: (theme: ThemeId) => void;
@@ -48,6 +72,7 @@ export class HudController {
   private blueDotsEl = document.getElementById('hud-blue-dots')!;
   private redDotsEl = document.getElementById('hud-red-dots')!;
   private turnBannerEl = document.getElementById('hud-turn-banner')!;
+  private doReMiWatchEl = document.getElementById('hud-doremi-watch')!;
   private doReMiAlertEl = document.getElementById('hud-doremi-alert')!;
   private muteBtn = document.getElementById('btn-mute')!;
 
@@ -75,16 +100,37 @@ export class HudController {
     this.bindEvents();
   }
 
+  private guardPointerDown(el: Element | null): void {
+    el?.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+  }
+
   private bindEvents(): void {
+    // Bulletproof top HUD & spectator controls: never let pointerdown leak to the canvas!
+    this.guardPointerDown(document.querySelector('.scoreboard'));
+    this.guardPointerDown(document.getElementById('btn-home'));
+    this.guardPointerDown(document.getElementById('btn-mute'));
+    this.guardPointerDown(document.getElementById('btn-cycle-theme'));
+    this.guardPointerDown(this.aiBanner);
+    this.guardPointerDown(document.getElementById('btn-skip-ai'));
+
     document.getElementById('btn-play')?.addEventListener('click', () => this.cb.onStartGame());
-    document.getElementById('btn-home')?.addEventListener('click', () => this.cb.onReturnHome());
+    document.getElementById('btn-home')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onReturnHome();
+    });
     document.getElementById('btn-tally-next')?.addEventListener('click', () => this.cb.onNextRoundContinue());
     document.getElementById('btn-pass-ready')?.addEventListener('click', () => this.cb.onPassReady());
     document.getElementById('btn-rematch')?.addEventListener('click', () => this.cb.onRematch());
     document.getElementById('btn-victory-home')?.addEventListener('click', () => this.cb.onReturnHome());
-    document.getElementById('btn-skip-ai')?.addEventListener('click', () => this.cb.onSkipAiTurn());
+    document.getElementById('btn-skip-ai')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onSkipAiTurn();
+    });
 
-    this.muteBtn.addEventListener('click', () => {
+    this.muteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
       const isMuted = this.cb.onToggleMute();
       this.muteBtn.textContent = isMuted ? '🔇' : '🔊';
     });
@@ -99,7 +145,8 @@ export class HudController {
     });
 
     const themeOrder: ThemeId[] = ['golden', 'sunny', 'night', 'cottage'];
-    document.getElementById('btn-cycle-theme')?.addEventListener('click', () => {
+    document.getElementById('btn-cycle-theme')?.addEventListener('click', (e) => {
+      e.stopPropagation();
       const idx = themeOrder.indexOf(this.currentTheme);
       const next = themeOrder[(idx + 1) % themeOrder.length];
       this.highlightThemeButtons(next);
@@ -201,6 +248,14 @@ export class HudController {
     this.victoryModal.classList.add('hidden');
     this.passModal.classList.add('hidden');
     this.aiBanner.classList.add('hidden');
+    this.doReMiWatchEl.classList.add('hidden');
+    this.doReMiAlertEl.classList.add('hidden');
+    this.highlightPowerWatchTick(null);
+    if (this.calloutTimeout !== null) {
+      window.clearTimeout(this.calloutTimeout);
+      this.calloutTimeout = null;
+    }
+    this.calloutEl.classList.remove('show');
     this.setThrowStep('hidden');
   }
 
@@ -221,6 +276,8 @@ export class HudController {
     activePlayerLabel: string;
     activeSide: BoardSide;
     pendingDoReMiTeam: TeamId | null;
+    activeTurnThrows?: HoleValue[];
+    isActiveHuman?: boolean;
   }): void {
     this.blueScoreEl.textContent = String(params.blueScore);
     this.redScoreEl.textContent = String(params.redScore);
@@ -231,13 +288,63 @@ export class HudController {
     const sideLabel = params.activeSide === 'south' ? 'SOUTH → NORTH' : 'NORTH → SOUTH';
     this.turnBannerEl.innerHTML = `<span class="team-dot ${params.activeTeam}"></span> ${escapeHtml(params.activePlayerLabel)} · <span class="muted">${sideLabel}</span>`;
 
-    if (params.pendingDoReMiTeam) {
-      this.doReMiAlertEl.classList.remove('hidden');
-      const oppName = params.pendingDoReMiTeam === 'blue' ? 'RED' : 'BLUE';
-      this.doReMiAlertEl.textContent = `⚡ DO-RE-MI! ${oppName} MUST MATCH DO-RE-MI TO CANCEL!`;
-    } else {
+    const activeThrows =
+      params.activeTurnThrows ?? (params.activeTeam === 'blue' ? params.blueThrows : params.redThrows);
+    const watch = computeDoReMiWatch(activeThrows);
+    const isCancelling =
+      params.pendingDoReMiTeam !== null && params.pendingDoReMiTeam !== params.activeTeam;
+    const isHuman = params.isActiveHuman ?? true;
+
+    if (watch) {
+      this.doReMiWatchEl.classList.remove('hidden');
+      this.doReMiWatchEl.classList.toggle('cancel-mode', isCancelling);
       this.doReMiAlertEl.classList.add('hidden');
+
+      const h = watch.neededHole;
+      if (isHuman) {
+        if (isCancelling) {
+          this.doReMiWatchEl.textContent =
+            watch.kind === 'triple'
+              ? `🔥 DO-RE-MI WATCH · HIT HOLE ${h} FOR TRIPLE ${h}s TO CANCEL!`
+              : `🔥 DO-RE-MI WATCH · HIT HOLE ${h} TO CANCEL DO-RE-MI!`;
+        } else {
+          this.doReMiWatchEl.textContent =
+            watch.kind === 'triple'
+              ? `🔥 DO-RE-MI WATCH · HIT HOLE ${h} FOR TRIPLE ${h}s!`
+              : `🔥 DO-RE-MI WATCH · HIT HOLE ${h} TO WIN!`;
+        }
+      } else {
+        const who = params.activePlayerLabel.toUpperCase();
+        if (isCancelling) {
+          this.doReMiWatchEl.textContent = `🔥 DO-RE-MI WATCH · ${who} NEEDS HOLE ${h} TO CANCEL!`;
+        } else {
+          this.doReMiWatchEl.textContent =
+            watch.kind === 'triple'
+              ? `🔥 DO-RE-MI WATCH · ${who} NEEDS HOLE ${h} FOR TRIPLE ${h}s!`
+              : `🔥 DO-RE-MI WATCH · ${who} NEEDS HOLE ${h} TO WIN!`;
+        }
+      }
+      this.highlightPowerWatchTick(h);
+    } else {
+      this.doReMiWatchEl.classList.add('hidden');
+      this.doReMiWatchEl.classList.remove('cancel-mode');
+      this.highlightPowerWatchTick(null);
+
+      if (params.pendingDoReMiTeam) {
+        this.doReMiAlertEl.classList.remove('hidden');
+        const oppName = params.pendingDoReMiTeam === 'blue' ? 'RED' : 'BLUE';
+        this.doReMiAlertEl.textContent = `⚡ DO-RE-MI! ${oppName} MUST MATCH DO-RE-MI TO CANCEL!`;
+      } else {
+        this.doReMiAlertEl.classList.add('hidden');
+      }
     }
+  }
+
+  private highlightPowerWatchTick(hole: 1 | 3 | 5 | null): void {
+    const target = hole ? String(hole) : '';
+    document.querySelectorAll<HTMLElement>('.power-tick[data-hole]').forEach((el) => {
+      el.classList.toggle('watch-target', target !== '' && el.dataset.hole === target);
+    });
   }
 
   private renderThrowDots(container: HTMLElement, throws: HoleValue[], team: TeamId): void {

@@ -59,7 +59,7 @@
         </div>
 
         <!-- AI Difficulty -->
-        <div id="difficulty-row" class="setting-group compact">
+        <div id="difficulty-row" class="setting-group inline-setting">
           <div class="setting-label">AI SKILL</div>
           <div class="seg-row">
             <button class="pill-btn" data-diff="chill">Chill</button>
@@ -109,6 +109,7 @@
         </div>
 
         <div id="hud-turn-banner" class="turn-pill glass"></div>
+        <div id="hud-doremi-watch" class="doremi-watch hidden"></div>
         <div id="hud-doremi-alert" class="doremi-alert hidden"></div>
       </header>
 
@@ -126,9 +127,9 @@
         <div class="power-title">PWR</div>
         <div class="power-track">
           <!-- Empirically calibrated 240Hz Rapier3D sweet-spot markers for 1, 3, and 5 pt holes -->
-          <div class="power-tick" style="bottom: 70%"><span>5</span></div>
-          <div class="power-tick" style="bottom: 49%"><span>3</span></div>
-          <div class="power-tick" style="bottom: 33%"><span>1</span></div>
+          <div class="power-tick" data-hole="5" style="bottom: 70%"><span>5</span></div>
+          <div class="power-tick" data-hole="3" style="bottom: 49%"><span>3</span></div>
+          <div class="power-tick" data-hole="1" style="bottom: 33%"><span>1</span></div>
           <div id="power-fill" class="power-fill"></div>
           <div id="power-knob" class="power-knob"></div>
         </div>

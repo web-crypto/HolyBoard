@@ -1,19 +1,21 @@
 import * as THREE from 'three';
 import {
   BOARD_HEIGHT,
+  HOLE_RADIUS,
   MAX_AIM_ANGLE_RAD,
   NORTH_FRONT_Z,
   SOUTH_FRONT_Z,
   TEAM_COLORS,
   THROW_GAP,
+  getBoardHoleWorldPositions,
 } from '../game/constants';
 import type { BoardSide, TeamId } from '../game/types';
 
 /**
- * Subtle, refined 3D Aiming Pointer:
+ * Subtle, refined 3D Aiming Pointer + Do-Re-Mi Watch Target Hole Halo:
  * - Compact, semi-transparent directional dashes starting cleanly ahead of the thrower's hands & HUD
  * - Crisp small arrowhead resting softly just in front of the target board
- * - Never blocks the board, hands, or bottom HUD!
+ * - Optional pulsing golden ring around the exact target hole during Do-Re-Mi Watch!
  */
 export class AimIndicator {
   public group = new THREE.Group();
@@ -22,6 +24,10 @@ export class AimIndicator {
   private arrowTip: THREE.Mesh;
   private mat: THREE.MeshBasicMaterial;
   private tipMat: THREE.MeshBasicMaterial;
+
+  // Pulsing golden target-hole halo (lives directly in scene so it stays visible through power/flatness/flight!)
+  private targetHoleHalo: THREE.Mesh;
+  private targetHoleMat: THREE.MeshBasicMaterial;
 
   private elapsed = 0;
 
@@ -70,6 +76,37 @@ export class AimIndicator {
 
     this.group.visible = false;
     scene.add(this.group);
+
+    // Subtle pulsing golden halo ring highlighting the exact hole needed on Do-Re-Mi Watch!
+    const haloGeo = new THREE.RingGeometry(HOLE_RADIUS + 0.007, HOLE_RADIUS + 0.022, 36);
+    haloGeo.rotateX(-Math.PI / 2);
+    this.targetHoleMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.35, 1.02, 0.22), // Subtle selective-bloom gold!
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.targetHoleHalo = new THREE.Mesh(haloGeo, this.targetHoleMat);
+    this.targetHoleHalo.visible = false;
+    this.targetHoleHalo.renderOrder = 3;
+    scene.add(this.targetHoleHalo);
+  }
+
+  public setTargetHoleHint(throwFromSide: BoardSide, hole: 1 | 3 | 5 | null): void {
+    if (!hole) {
+      this.targetHoleHalo.visible = false;
+      return;
+    }
+    const targetSide: BoardSide = throwFromSide === 'south' ? 'north' : 'south';
+    const holeSpec = getBoardHoleWorldPositions(targetSide).find((h) => h.value === hole);
+    if (!holeSpec) {
+      this.targetHoleHalo.visible = false;
+      return;
+    }
+    this.targetHoleHalo.position.set(holeSpec.x, BOARD_HEIGHT + 0.004, holeSpec.z);
+    this.targetHoleHalo.visible = true;
   }
 
   public configure(side: BoardSide, team: TeamId, visible: boolean): void {
@@ -87,8 +124,16 @@ export class AimIndicator {
   }
 
   public update(dt: number): void {
-    if (!this.group.visible) return;
     this.elapsed += dt;
+
+    if (this.targetHoleHalo.visible) {
+      const pulse = 0.5 + 0.5 * Math.sin(this.elapsed * 5.2);
+      const scale = 0.96 + pulse * 0.14;
+      this.targetHoleHalo.scale.set(scale, 1, scale);
+      this.targetHoleMat.opacity = 0.45 + pulse * 0.42;
+    }
+
+    if (!this.group.visible) return;
     const startZ = 1.55;
     const span = THROW_GAP - 0.25 - startZ;
     this.dashes.forEach((d, idx) => {

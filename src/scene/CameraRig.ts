@@ -48,6 +48,19 @@ export class CameraRig {
   // Flight follow target
   private trackedWasherPos = new THREE.Vector3();
   private hasTrackedWasher = false;
+  private isPortrait = false;
+
+  // Tactile landing micro-pulse state
+  private pulseStrength = 0;
+  private pulseElapsed = 0;
+  private pulseSign = 1;
+
+  // Reusable scratch vectors (zero per-frame GC during flight)
+  private tmpClosePos = new THREE.Vector3();
+  private tmpBoardFocus = new THREE.Vector3();
+  private tmpClampedWasher = new THREE.Vector3();
+  private tmpFinalPos = new THREE.Vector3();
+  private tmpFinalLook = new THREE.Vector3();
 
   constructor(camera: THREE.PerspectiveCamera) {
     this.camera = camera;
@@ -57,9 +70,10 @@ export class CameraRig {
 
   public updateAspect(width: number, height: number): void {
     const aspect = width / Math.max(1, height);
+    this.isPortrait = aspect < 0.78;
     this.camera.aspect = aspect;
     // Slightly wider vertical FOV on narrow portrait phones so hands + full opposite board frame cleanly!
-    this.camera.fov = aspect < 0.78 ? 58 : aspect < 1.1 ? 52 : 46;
+    this.camera.fov = this.isPortrait ? 58 : aspect < 1.1 ? 52 : 46;
     this.camera.updateProjectionMatrix();
   }
 
@@ -80,6 +94,33 @@ export class CameraRig {
     this.mode = 'title_orbit';
     this.modeTime = 0;
     this.hasTrackedWasher = false;
+    this.onZoomComplete = null;
+    this.pulseStrength = 0;
+  }
+
+  /** Subtle tactile camera micro-pulse when a washer strikes carpet, wood, sand/ground, or drops in a hole. */
+  public triggerImpactPulse(
+    intensity: number,
+    kind: 'carpet' | 'wood' | 'ground' | 'hole' | 'washer' = 'carpet',
+  ): void {
+    if (this.mode !== 'flight_follow') return;
+    const clamped = Math.min(1, Math.max(0.2, intensity));
+    const base =
+      kind === 'hole'
+        ? 0.017
+        : kind === 'wood'
+          ? 0.014
+          : kind === 'carpet'
+            ? 0.012
+            : kind === 'ground'
+              ? 0.01
+              : 0.008;
+    const next = base * clamped;
+    if (next >= this.pulseStrength * 0.55) {
+      this.pulseStrength = Math.min(0.022, next);
+      this.pulseElapsed = 0;
+      this.pulseSign = -this.pulseSign;
+    }
   }
 
   public startStepOnBoard(side: BoardSide): void {
@@ -149,9 +190,18 @@ export class CameraRig {
 
     if (this.mode === 'title_orbit') {
       // Sweeping wide showcase showing both boards, all 4 players, and cottage bonfire/lake!
+      // On narrow mobile portrait, aim slightly lower so the entire yard, players & lake sit above .title-card.
       const ang = this.elapsed * 0.19 + 0.65;
-      this.desiredPos.set(Math.sin(ang) * 5.8, 2.55 + Math.sin(this.elapsed * 0.4) * 0.25, Math.cos(ang) * 5.6);
-      this.desiredLook.set(-0.25, 0.72, 0);
+      const radX = this.isPortrait ? 6.15 : 5.8;
+      const radZ = this.isPortrait ? 5.95 : 5.6;
+      const camY = this.isPortrait ? 2.45 : 2.55;
+      const lookY = this.isPortrait ? 0.36 : 0.72;
+      this.desiredPos.set(
+        Math.sin(ang) * radX,
+        camY + Math.sin(this.elapsed * 0.4) * 0.22,
+        Math.cos(ang) * radZ,
+      );
+      this.desiredLook.set(-0.22, lookY, 0);
       this.lerpCamera(dt, 2.8);
     } else if (this.mode === 'step_on_board') {
       // Cool 3rd-person low-mid angle behind & slightly beside the thrower stepping onto the board!
@@ -192,23 +242,19 @@ export class CameraRig {
       const fpv = this.getFpvPose(this.activeSide);
       // Close-up landing vantage right in front of & above the target board so you see every rim rattle!
       const closeSideX = this.activeSide === 'south' ? 0.52 : -0.52;
-      const closePos = new THREE.Vector3(
-        closeSideX,
-        1.22,
-        targetBoardZ - dirZ * 1.65,
-      );
+      this.tmpClosePos.set(closeSideX, 1.22, targetBoardZ - dirZ * 1.65);
 
-      this.desiredPos.lerpVectors(fpv.pos, closePos, ease);
+      this.desiredPos.lerpVectors(fpv.pos, this.tmpClosePos, ease);
 
       if (this.hasTrackedWasher) {
         // Blend look target smoothly between the flying washer and the target board center
-        const boardFocus = new THREE.Vector3(0, BOARD_HEIGHT + 0.05, targetBoardZ);
-        const clampedWasher = new THREE.Vector3(
+        this.tmpBoardFocus.set(0, BOARD_HEIGHT + 0.05, targetBoardZ);
+        this.tmpClampedWasher.set(
           THREE.MathUtils.clamp(this.trackedWasherPos.x, -1.6, 1.6),
           THREE.MathUtils.clamp(this.trackedWasherPos.y, 0.05, 1.8),
           THREE.MathUtils.clamp(this.trackedWasherPos.z, -3.6, 3.6),
         );
-        this.desiredLook.lerpVectors(clampedWasher, boardFocus, 0.42 + ease * 0.35);
+        this.desiredLook.lerpVectors(this.tmpClampedWasher, this.tmpBoardFocus, 0.42 + ease * 0.35);
       } else {
         this.desiredLook.set(0, BOARD_HEIGHT + 0.05, targetBoardZ);
       }
@@ -242,7 +288,27 @@ export class CameraRig {
     const a = 1 - Math.exp(-speed * dt);
     this.currentPos.lerp(this.desiredPos, a);
     this.currentLook.lerp(this.desiredLook, a);
-    this.camera.position.copy(this.currentPos);
-    this.camera.lookAt(this.currentLook);
+
+    this.tmpFinalPos.copy(this.currentPos);
+    this.tmpFinalLook.copy(this.currentLook);
+
+    if (this.pulseStrength > 0.0002) {
+      this.pulseElapsed += dt;
+      const decay = Math.exp(-this.pulseElapsed * 19.0);
+      const amp = this.pulseStrength * decay;
+      if (amp < 0.0002) {
+        this.pulseStrength = 0;
+      } else {
+        // Crisp downward tactile landing dip + tiny micro-settle ripple
+        const dipY = -amp * Math.sin(this.pulseElapsed * 44.0 + 0.4);
+        const sideX = amp * 0.35 * this.pulseSign * Math.cos(this.pulseElapsed * 56.0);
+        this.tmpFinalPos.y += dipY;
+        this.tmpFinalPos.x += sideX;
+        this.tmpFinalLook.y += dipY * 0.65;
+      }
+    }
+
+    this.camera.position.copy(this.tmpFinalPos);
+    this.camera.lookAt(this.tmpFinalLook);
   }
 }

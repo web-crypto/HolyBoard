@@ -34,19 +34,33 @@ export interface PlayerSlot {
   isOnBoard: boolean;
   throwAnimTime: number;
   celebrateTime: number;
+  headYaw: number;
+  headPitch: number;
+  headRoll: number;
+  torsoYaw: number;
 }
 
-const SKIN_TONES = [0xe8b792, 0xd49b72, 0xbc7e56, 0xf0c7a5];
+const SKIN_TONES = [0xdfb088, 0xc98f66, 0xaa704a, 0xe7ba94];
 const SHORTS_TONES = [0x242c38, 0x4f463a, 0x2f3b32, 0x3b3634];
 
+function normalizeAngle(rad: number): number {
+  let a = rad;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
 /**
- * Manages all 4 Blender-sculpted, grounded athletic 3D players with per-player ground contact shadows!
+ * Manages all 4 Blender-sculpted, grounded athletic 3D players with live head-tracking
+ * and per-player ground contact shadows!
  * Shoe soles sit precisely at y = 0.000 (on lawn/sand) or y = BOARD_HEIGHT (standing behind edge of board)
  * with soft ambient contact shadow decals beneath them so they NEVER look floating!
  */
 export class CharacterRoster {
   public slots: PlayerSlot[] = [];
   private elapsed = 0;
+  private hasLookTarget = false;
+  private lookTarget = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, assets: HolyBoardAssets) {
     const configs: Array<{
@@ -125,11 +139,10 @@ export class CharacterRoster {
         }
       });
 
-      // Flip baseball cap bill backwards on variants 1 & 3 for casual backyard swagger!
+      // Flip curved baseball cap visor cleanly 180 deg backwards on variants 1 & 3 for casual backyard swagger!
       const capBill = charModel.getObjectByName('CapBill');
       if (capBill && cfg.variant % 2 === 1) {
-        capBill.position.z = -capBill.position.z;
-        capBill.rotation.x = -capBill.rotation.x;
+        capBill.rotation.y = Math.PI;
       }
 
       const bodyRoot = charModel.getObjectByName('CharacterRoot') ?? charModel;
@@ -144,18 +157,18 @@ export class CharacterRoster {
 
       // Soft dark ambient contact shadow oval directly under the sneakers (eliminates floating look completely!)
       const contactShadow = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.72, 0.56),
+        new THREE.PlaneGeometry(0.70, 0.54),
         new THREE.MeshBasicMaterial({
           map: assets.sprites.contactShadow,
           transparent: true,
-          opacity: 0.72,
+          opacity: 0.78,
           depthWrite: false,
           polygonOffset: true,
           polygonOffsetFactor: -2,
         }),
       );
       contactShadow.rotation.x = -Math.PI / 2;
-      contactShadow.position.set(0, 0.006, 0.02);
+      contactShadow.position.set(0, 0.005, 0.025);
       group.add(contactShadow);
 
       const idlePos = new THREE.Vector3(cfg.idleX, 0, cfg.idleZ);
@@ -192,6 +205,10 @@ export class CharacterRoster {
         isOnBoard: false,
         throwAnimTime: -1,
         celebrateTime: 0,
+        headYaw: 0,
+        headPitch: 0,
+        headRoll: 0,
+        torsoYaw: 0,
       });
     }
   }
@@ -200,7 +217,21 @@ export class CharacterRoster {
     return this.slots.find((s) => s.team === team && s.side === side)!;
   }
 
+  /**
+   * Directs players' heads (and subtle upper-torso follow-through) to smoothly track a world target
+   * such as the flying steel washer, or pass `null` to return smoothly to natural idle glances.
+   */
+  public lookAtTarget(pos: THREE.Vector3 | null): void {
+    if (pos) {
+      this.lookTarget.copy(pos);
+      this.hasLookTarget = true;
+    } else {
+      this.hasLookTarget = false;
+    }
+  }
+
   public resetAllToIdle(): void {
+    this.hasLookTarget = false;
     for (const s of this.slots) {
       s.isOnBoard = false;
       s.targetPos.copy(s.idlePos);
@@ -278,30 +309,32 @@ export class CharacterRoster {
       s.group.position.set(s.currentPos.x, s.currentPos.y + liftY, s.currentPos.z);
       s.group.rotation.y = s.currentRotY;
 
-      // Keep contact shadow pinned to ground/board surface even when jumping or stepping!
-      s.contactShadow.position.y = 0.006 - liftY;
+      // Keep contact shadow pinned dead-flush to ground/board surface even when jumping or stepping!
+      s.contactShadow.position.y = 0.005 - liftY;
       const shadowMat = s.contactShadow.material as THREE.MeshBasicMaterial;
-      shadowMat.opacity = Math.max(0.22, 0.74 - liftY * 2.4);
+      shadowMat.opacity = Math.max(0.22, 0.78 - liftY * 2.5);
 
-      // Natural upper-body breathing ONLY on torso (keeps sneakers planted dead-solid on ground!)
-      const breath = Math.sin(this.elapsed * 2.1 + i * 1.4);
-      s.torso.rotation.x = 0.03 + breath * 0.015;
+      // Natural upper-body breathing & relaxed idle sway ONLY on torso (keeps sneakers planted dead-solid on ground!)
+      const breath = Math.sin(this.elapsed * 2.05 + i * 1.45);
+      const sway = Math.sin(this.elapsed * 0.72 + i * 2.35);
+      s.torso.rotation.x = 0.025 + breath * 0.015;
+      s.torso.rotation.z = s.isOnBoard ? 0 : sway * 0.014;
 
       if (dist > 0.06) {
         const stride = Math.sin(this.elapsed * 12) * 0.4;
         s.leftLeg.rotation.x = stride;
         s.rightLeg.rotation.x = -stride;
       } else if (s.isOnBoard) {
-        s.leftLeg.rotation.x = 0.07;
-        s.rightLeg.rotation.x = -0.05;
+        s.leftLeg.rotation.x = 0.06;
+        s.rightLeg.rotation.x = -0.04;
       } else {
         s.leftLeg.rotation.x *= 0.85;
         s.rightLeg.rotation.x *= 0.85;
       }
 
       if (s.celebrateTime > 0) {
-        s.leftArm.rotation.x = -2.4 + Math.sin(this.elapsed * 12) * 0.25;
-        s.rightArm.rotation.x = -2.5 - Math.sin(this.elapsed * 12) * 0.25;
+        s.leftArm.rotation.x = -2.35 + Math.sin(this.elapsed * 12) * 0.25;
+        s.rightArm.rotation.x = -2.45 - Math.sin(this.elapsed * 12) * 0.25;
         s.leftArm.rotation.z = -0.32;
         s.rightArm.rotation.z = 0.32;
       } else if (s.throwAnimTime >= 0) {
@@ -325,18 +358,74 @@ export class CharacterRoster {
         s.leftArm.rotation.x = -0.32;
         s.leftArm.rotation.z = -0.06;
       } else if (s.isOnBoard) {
-        s.rightArm.rotation.x = -0.48 + breath * 0.035;
-        s.rightArm.rotation.z = 0.12;
-        s.leftArm.rotation.x = -0.42 - breath * 0.03;
-        s.leftArm.rotation.z = -0.1;
+        s.rightArm.rotation.x = -0.46 + breath * 0.032;
+        s.rightArm.rotation.z = 0.11;
+        s.leftArm.rotation.x = -0.38 - breath * 0.028;
+        s.leftArm.rotation.z = -0.09;
       } else {
-        s.leftArm.rotation.x = breath * 0.04;
-        s.rightArm.rotation.x = -breath * 0.04;
-        s.leftArm.rotation.z = -0.06;
-        s.rightArm.rotation.z = 0.06;
+        const armRelax = Math.sin(this.elapsed * 1.15 + i * 1.9) * 0.028;
+        s.leftArm.rotation.x = breath * 0.035 + armRelax;
+        s.rightArm.rotation.x = -breath * 0.035 - armRelax * 0.8;
+        s.leftArm.rotation.z = -0.055 - sway * 0.012;
+        s.rightArm.rotation.z = 0.055 - sway * 0.012;
       }
 
-      s.head.rotation.y = s.isOnBoard ? 0 : Math.sin(this.elapsed * 0.9 + i * 2.1) * 0.16;
+      // Expressive live head-tracking toward flying washer + natural individualized idle glances!
+      let targetHeadYaw = 0;
+      let targetHeadPitch = 0;
+      let targetHeadRoll = 0;
+      let targetTorsoYaw = 0;
+
+      if (s.celebrateTime > 0) {
+        targetHeadYaw = Math.sin(this.elapsed * 6.5 + i) * 0.16;
+        targetHeadPitch = -0.14 + Math.sin(this.elapsed * 11.0 + i) * 0.08;
+        targetHeadRoll = Math.cos(this.elapsed * 6.5 + i) * 0.08;
+      } else if (this.hasLookTarget) {
+        const dx = this.lookTarget.x - s.currentPos.x;
+        const dy = this.lookTarget.y - (s.currentPos.y + 1.56);
+        const dz = this.lookTarget.z - s.currentPos.z;
+        const horizDist = Math.hypot(dx, dz);
+
+        if (horizDist > 0.12) {
+          const worldYaw = Math.atan2(dx, dz);
+          const relYaw = normalizeAngle(worldYaw - s.currentRotY);
+          // Fade out smoothly if target is far behind the player so necks never twist unnaturally
+          const inFrontWeight =
+            Math.abs(relYaw) < 1.35
+              ? 1
+              : Math.max(0, 1 - (Math.abs(relYaw) - 1.35) / 0.75);
+          const clampedYaw = THREE.MathUtils.clamp(relYaw, -0.86, 0.86) * inFrontWeight;
+          const rawPitch = -Math.atan2(dy, Math.max(0.3, horizDist));
+          const clampedPitch = THREE.MathUtils.clamp(rawPitch, -0.46, 0.34) * inFrontWeight;
+
+          targetHeadYaw = clampedYaw * 0.78;
+          targetTorsoYaw = THREE.MathUtils.clamp(clampedYaw * 0.22, -0.18, 0.18);
+          targetHeadPitch = clampedPitch;
+          targetHeadRoll = -clampedYaw * 0.06;
+        }
+      } else if (s.isOnBoard) {
+        targetHeadYaw = Math.sin(this.elapsed * 1.1 + i) * 0.04;
+        targetHeadPitch = 0.04 + breath * 0.015;
+      } else {
+        // Layered dual-sine backyard spectatorship glances (each player feels alive & distinct!)
+        targetHeadYaw =
+          Math.sin(this.elapsed * 0.68 + i * 2.15) * 0.19 +
+          Math.sin(this.elapsed * 1.43 + i * 0.9) * 0.07;
+        targetHeadPitch =
+          0.02 + Math.sin(this.elapsed * 0.52 + i * 1.7) * 0.045;
+        targetHeadRoll = Math.sin(this.elapsed * 0.44 + i * 2.8) * 0.035;
+        targetTorsoYaw = targetHeadYaw * 0.18;
+      }
+
+      const trackSpeed = this.hasLookTarget ? 9.5 : 4.2;
+      const headAlpha = 1 - Math.exp(-trackSpeed * dt);
+      s.headYaw += (targetHeadYaw - s.headYaw) * headAlpha;
+      s.headPitch += (targetHeadPitch - s.headPitch) * headAlpha;
+      s.headRoll += (targetHeadRoll - s.headRoll) * headAlpha;
+      s.torsoYaw += (targetTorsoYaw - s.torsoYaw) * (1 - Math.exp(-5.0 * dt));
+
+      s.torso.rotation.y = s.torsoYaw;
+      s.head.rotation.set(s.headPitch, s.headYaw, s.headRoll);
     }
   }
 }
