@@ -1,7 +1,7 @@
 export type TeamId = 'blue' | 'red';
 export type BoardSide = 'south' | 'north';
 export type HoleValue = 0 | 1 | 3 | 5;
-export type GameMode = 'ai' | 'pvp';
+export type GameMode = 'ai' | 'pvp' | 'online';
 export type AiDifficulty = 'chill' | 'pro' | 'legend';
 export type ThemeId = 'garage' | 'golden' | 'sunny' | 'night' | 'cottage';
 export type GroundSurface = 'grass' | 'sand' | 'carpet';

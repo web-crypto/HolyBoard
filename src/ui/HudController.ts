@@ -1,5 +1,12 @@
 import { MAX_FLATNESS_TILT_DEG } from '../game/constants';
 import { computeCancelledThrowIndices } from '../game/rules';
+import {
+  type OnlineEmote,
+  type OnlineFormat,
+  type RoomState,
+  type SeatId,
+} from '../net/protocol';
+import type { RoomConnectionStatus } from '../net/RoomClient';
 import type {
   AiDifficulty,
   BoardSide,
@@ -51,6 +58,16 @@ export interface HudCallbacks {
   onSkipAiTurn: () => void;
   onUpdateNames: (names: PlayerNames) => void;
   onRematch: () => void;
+  // Online multiplayer callbacks
+  onCreateOnlineRoom: (params: { name: string; format: OnlineFormat }) => void;
+  onJoinOnlineRoom: (params: { code: string; name: string }) => void;
+  onLobbySetFormat: (format: OnlineFormat) => void;
+  onLobbySetTheme: (theme: ThemeId) => void;
+  onLobbyClaimSeat: (seat: SeatId | TeamId) => void;
+  onLobbyStartMatch: () => void;
+  onLobbyLeave: () => void;
+  onVictoryReturnLobby: () => void;
+  onSendEmote: (emoji: OnlineEmote) => void;
 }
 
 export class HudController {
@@ -66,6 +83,17 @@ export class HudController {
   private customizeModal = document.getElementById('customize-modal')!;
   private rulesModal = document.getElementById('rules-modal')!;
   private aiBanner = document.getElementById('ai-banner')!;
+  private onlinePanel = document.getElementById('online-panel')!;
+  private onlineLobbyModal = document.getElementById('online-lobby-modal')!;
+  private onlineErrorEl = document.getElementById('online-error')!;
+  private lobbyErrorEl = document.getElementById('lobby-error')!;
+  private onlineStatusPill = document.getElementById('online-status-pill')!;
+  private emoteBar = document.getElementById('emote-bar')!;
+  private emoteFeed = document.getElementById('emote-feed')!;
+  private onlineNameInput = document.getElementById('input-online-name') as HTMLInputElement;
+  private roomCodeInput = document.getElementById('input-room-code') as HTMLInputElement;
+  private selectedOnlineFormat: OnlineFormat = '1v1';
+  private copyResetTimer: number | null = null;
 
   // Top scoreboard
   private blueNameEl = document.getElementById('hud-blue-name')!;
@@ -120,6 +148,17 @@ export class HudController {
     this.guardPointerDown(this.aiBanner);
     this.guardPointerDown(document.getElementById('btn-skip-ai'));
     this.guardPointerDown(this.arcSelector);
+    this.guardPointerDown(this.emoteBar);
+
+    // Online reaction emote bar
+    document.querySelectorAll<HTMLButtonElement>('[data-emote]').forEach((btn) => {
+      btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const emoji = btn.dataset.emote as OnlineEmote;
+        if (emoji) this.cb.onSendEmote(emoji);
+      });
+    });
 
     // Shot Arc Selector pills: stop pointerdown AND click propagation so tapping never locks Aim/Power!
     document.querySelectorAll<HTMLButtonElement>('[data-arc]').forEach((btn) => {
@@ -142,7 +181,64 @@ export class HudController {
     document.getElementById('btn-tally-next')?.addEventListener('click', () => this.cb.onNextRoundContinue());
     document.getElementById('btn-pass-ready')?.addEventListener('click', () => this.cb.onPassReady());
     document.getElementById('btn-rematch')?.addEventListener('click', () => this.cb.onRematch());
+    document
+      .getElementById('btn-victory-lobby')
+      ?.addEventListener('click', () => this.cb.onVictoryReturnLobby());
     document.getElementById('btn-victory-home')?.addEventListener('click', () => this.cb.onReturnHome());
+
+    // Online mode format toggle (on title screen)
+    document.querySelectorAll<HTMLButtonElement>('[data-online-format]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fmt = btn.dataset.onlineFormat as OnlineFormat;
+        this.setSelectedOnlineFormat(fmt);
+      });
+    });
+
+    document.getElementById('btn-create-room')?.addEventListener('click', () => {
+      this.clearOnlineError();
+      this.cb.onCreateOnlineRoom({
+        name: this.onlineNameInput.value,
+        format: this.selectedOnlineFormat,
+      });
+    });
+
+    document.getElementById('btn-join-room')?.addEventListener('click', () => {
+      this.clearOnlineError();
+      this.cb.onJoinOnlineRoom({
+        code: this.roomCodeInput.value,
+        name: this.onlineNameInput.value,
+      });
+    });
+
+    this.roomCodeInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.clearOnlineError();
+        this.cb.onJoinOnlineRoom({
+          code: this.roomCodeInput.value,
+          name: this.onlineNameInput.value,
+        });
+      }
+    });
+
+    // Online Lobby modal controls
+    document.getElementById('btn-lobby-leave')?.addEventListener('click', () => this.cb.onLobbyLeave());
+    document.getElementById('btn-lobby-start')?.addEventListener('click', () => this.cb.onLobbyStartMatch());
+    document.getElementById('btn-copy-invite')?.addEventListener('click', () => this.copyInviteLink());
+
+    document.querySelectorAll<HTMLButtonElement>('[data-lobby-format]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fmt = btn.dataset.lobbyFormat as OnlineFormat;
+        this.cb.onLobbySetFormat(fmt);
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('[data-lobby-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const theme = btn.dataset.lobbyTheme as ThemeId;
+        this.cb.onLobbySetTheme(theme);
+      });
+    });
     document.getElementById('btn-skip-ai')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.cb.onSkipAiTurn();
@@ -176,10 +272,7 @@ export class HudController {
     document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.mode as GameMode;
-        document.querySelectorAll('[data-mode]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        const diffRow = document.getElementById('difficulty-row');
-        if (diffRow) diffRow.style.display = mode === 'ai' ? 'flex' : 'none';
+        this.setSelectedMode(mode);
         this.cb.onSelectMode(mode);
       });
     });
@@ -261,13 +354,217 @@ export class HudController {
     if (cycleBtn) cycleBtn.textContent = themeIcons[theme];
   }
 
-  public showTitle(): void {
-    this.titleScreen.classList.remove('hidden');
+  public setSelectedMode(mode: GameMode): void {
+    document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mode === mode);
+    });
+    const diffRow = document.getElementById('difficulty-row');
+    const playBtn = document.getElementById('btn-play');
+    if (diffRow) diffRow.style.display = mode === 'ai' ? 'flex' : 'none';
+    if (playBtn) playBtn.classList.toggle('hidden', mode === 'online');
+    this.onlinePanel.classList.toggle('hidden', mode !== 'online');
+    this.clearOnlineError();
+  }
+
+  public setSelectedOnlineFormat(format: OnlineFormat): void {
+    this.selectedOnlineFormat = format;
+    document.querySelectorAll<HTMLButtonElement>('[data-online-format]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.onlineFormat === format);
+    });
+  }
+
+  public hydrateOnlineInputs(savedName: string, prefillRoomCode = ''): void {
+    if (savedName) this.onlineNameInput.value = savedName;
+    if (prefillRoomCode) {
+      this.roomCodeInput.value = prefillRoomCode;
+      this.setSelectedMode('online');
+    }
+  }
+
+  public showOnlineError(msg: string): void {
+    this.onlineErrorEl.textContent = msg;
+    this.onlineErrorEl.classList.remove('hidden');
+    this.lobbyErrorEl.textContent = msg;
+    this.lobbyErrorEl.classList.remove('hidden');
+  }
+
+  public clearOnlineError(): void {
+    this.onlineErrorEl.classList.add('hidden');
+    this.lobbyErrorEl.classList.add('hidden');
+  }
+
+  public setOnlineConnectionStatus(status: RoomConnectionStatus, detail?: string): void {
+    if (status === 'disconnected') {
+      this.onlineStatusPill.classList.add('hidden');
+      this.onlineStatusPill.classList.remove('reconnecting');
+      return;
+    }
+    this.onlineStatusPill.classList.remove('hidden');
+    if (status === 'reconnecting') {
+      this.onlineStatusPill.classList.add('reconnecting');
+      this.onlineStatusPill.textContent = `🔄 ${detail || 'Reconnecting...'}`;
+    } else if (status === 'connecting') {
+      this.onlineStatusPill.classList.remove('reconnecting');
+      this.onlineStatusPill.textContent = `🌐 ${detail || 'Connecting...'}`;
+    } else {
+      this.onlineStatusPill.classList.remove('reconnecting');
+      this.onlineStatusPill.textContent = `🌐 ROOM ${detail || ''}`;
+    }
+  }
+
+  public setOnlineInGameChrome(isOnline: boolean): void {
+    this.emoteBar.classList.toggle('hidden', !isOnline);
+    const skipBtn = document.getElementById('btn-skip-ai');
+    if (skipBtn) skipBtn.classList.toggle('hidden', isOnline);
+  }
+
+  public showEmoteToast(fromName: string, emoji: string, team: TeamId | null): void {
+    const el = document.createElement('div');
+    el.className = `emote-toast${team ? ` ${team}` : ''}`;
+    el.innerHTML = `<span class="em-ico">${escapeHtml(emoji)}</span><span>${escapeHtml(fromName)}</span>`;
+    this.emoteFeed.appendChild(el);
+    window.setTimeout(() => {
+      el.remove();
+    }, 2350);
+  }
+
+  public showOnlineLobby(room: RoomState, myClientId: string): void {
+    this.titleScreen.classList.add('hidden');
     this.gameHud.classList.add('hidden');
     this.tallyModal.classList.add('hidden');
     this.victoryModal.classList.add('hidden');
     this.passModal.classList.add('hidden');
+    this.onlineLobbyModal.classList.remove('hidden');
+
+    const isHost = room.hostId === myClientId;
+    const codeEl = document.getElementById('lobby-code')!;
+    codeEl.textContent = room.code;
+    codeEl.dataset.code = room.code;
+
+    document.querySelectorAll<HTMLButtonElement>('[data-lobby-format]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.lobbyFormat === room.format);
+      b.disabled = !isHost;
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-lobby-theme]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.lobbyTheme === room.theme);
+      b.disabled = !isHost;
+    });
+
+    const seatsEl = document.getElementById('lobby-seats')!;
+    if (room.format === '1v1') {
+      const renderTeamCard = (team: TeamId, title: string, seatKey: SeatId) => {
+        const pid = room.seats[seatKey];
+        const player = pid ? room.players[pid] : null;
+        const isMine = pid === myClientId;
+        const isSeatHost = pid === room.hostId;
+        const dotCls = player?.connected ? 'seat-dot' : 'seat-dot offline';
+        const tags = [
+          isMine ? '<span class="seat-tag you">YOU</span>' : '',
+          isSeatHost ? '<span class="seat-tag host">HOST</span>' : '',
+        ]
+          .filter(Boolean)
+          .join('');
+        const body = player
+          ? `<div class="seat-occupant"><span class="${dotCls}"></span>${escapeHtml(player.name)}</div><div class="seat-tags">${tags}</div>`
+          : `<div class="seat-occupant empty">Tap to join · AI Fill</div>`;
+        return `
+          <button type="button" class="seat-card ${team}${isMine ? ' mine' : ''}" data-claim-seat="${team}">
+            <div class="seat-label"><span>${title}</span><span>BOTH ENDS</span></div>
+            ${body}
+          </button>
+        `;
+      };
+      seatsEl.innerHTML =
+        renderTeamCard('blue', '🔵 Blue Crew', 'blue_south') +
+        renderTeamCard('red', '🔴 Red Squad', 'red_south');
+    } else {
+      const specs: Array<{ seat: SeatId; team: TeamId; title: string; end: string }> = [
+        { seat: 'blue_south', team: 'blue', title: '🔵 Blue', end: 'SOUTH' },
+        { seat: 'red_south', team: 'red', title: '🔴 Red', end: 'SOUTH' },
+        { seat: 'blue_north', team: 'blue', title: '🔵 Blue', end: 'NORTH' },
+        { seat: 'red_north', team: 'red', title: '🔴 Red', end: 'NORTH' },
+      ];
+      seatsEl.innerHTML = specs
+        .map((spec) => {
+          const pid = room.seats[spec.seat];
+          const player = pid ? room.players[pid] : null;
+          const isMine = pid === myClientId;
+          const isSeatHost = pid === room.hostId;
+          const dotCls = player?.connected ? 'seat-dot' : 'seat-dot offline';
+          const tags = [
+            isMine ? '<span class="seat-tag you">YOU</span>' : '',
+            isSeatHost ? '<span class="seat-tag host">HOST</span>' : '',
+          ]
+            .filter(Boolean)
+            .join('');
+          const body = player
+            ? `<div class="seat-occupant"><span class="${dotCls}"></span>${escapeHtml(player.name)}</div><div class="seat-tags">${tags}</div>`
+            : `<div class="seat-occupant empty">Tap to sit · AI Fill</div>`;
+          return `
+            <button type="button" class="seat-card ${spec.team}${isMine ? ' mine' : ''}" data-claim-seat="${spec.seat}">
+              <div class="seat-label"><span>${spec.title}</span><span>${spec.end}</span></div>
+              ${body}
+            </button>
+          `;
+        })
+        .join('');
+    }
+
+    seatsEl.querySelectorAll<HTMLButtonElement>('[data-claim-seat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.claimSeat as SeatId | TeamId;
+        if (target) this.cb.onLobbyClaimSeat(target);
+      });
+    });
+
+    const startBtn = document.getElementById('btn-lobby-start') as HTMLButtonElement;
+    const waitNote = document.getElementById('lobby-wait-note')!;
+    startBtn.classList.toggle('hidden', !isHost);
+    waitNote.classList.toggle('hidden', isHost);
+  }
+
+  public hideOnlineLobby(): void {
+    this.onlineLobbyModal.classList.add('hidden');
+  }
+
+  private copyInviteLink(): void {
+    const code = document.getElementById('lobby-code')?.dataset.code || '';
+    if (!code) return;
+    const inviteUrl = `${window.location.origin}/?room=${encodeURIComponent(code)}`;
+    const btn = document.getElementById('btn-copy-invite')!;
+
+    const markCopied = () => {
+      btn.textContent = '✓ Copied!';
+      if (this.copyResetTimer !== null) window.clearTimeout(this.copyResetTimer);
+      this.copyResetTimer = window.setTimeout(() => {
+        btn.textContent = '📋 Copy Link';
+      }, 1800);
+    };
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(inviteUrl).then(markCopied).catch(() => {
+        window.prompt('Copy invite link:', inviteUrl);
+      });
+    } else {
+      window.prompt('Copy invite link:', inviteUrl);
+    }
+  }
+
+  public setTeamHeaderLabels(blueLabel: string, redLabel: string): void {
+    this.blueNameEl.textContent = blueLabel;
+    this.redNameEl.textContent = redLabel;
+  }
+
+  public showTitle(): void {
+    this.titleScreen.classList.remove('hidden');
+    this.gameHud.classList.add('hidden');
+    this.onlineLobbyModal.classList.add('hidden');
+    this.tallyModal.classList.add('hidden');
+    this.victoryModal.classList.add('hidden');
+    this.passModal.classList.add('hidden');
     this.aiBanner.classList.add('hidden');
+    this.emoteBar.classList.add('hidden');
+    this.onlineStatusPill.classList.add('hidden');
     this.doReMiWatchEl.classList.add('hidden');
     this.doReMiAlertEl.classList.add('hidden');
     this.highlightPowerWatchTick(null);
@@ -281,6 +578,7 @@ export class HudController {
 
   public showInGame(): void {
     this.titleScreen.classList.add('hidden');
+    this.onlineLobbyModal.classList.add('hidden');
     this.gameHud.classList.remove('hidden');
     this.tallyModal.classList.add('hidden');
     this.victoryModal.classList.add('hidden');
@@ -511,7 +809,12 @@ export class HudController {
     }, durationMs);
   }
 
-  public showRoundTally(res: HalfRoundResolution, blueTeamLabel: string): void {
+  public showRoundTally(
+    res: HalfRoundResolution,
+    blueTeamLabel: string,
+    redTeamLabel = 'Red Squad',
+    onlineReady?: { readyCount: number; totalCount: number; iAmReady: boolean },
+  ): void {
     const rowsEl = document.getElementById('tally-rows')!;
     const headlineEl = document.getElementById('tally-headline')!;
     const summaryEl = document.getElementById('tally-summary')!;
@@ -573,11 +876,25 @@ export class HudController {
         <div class="ts-total">${res.blueScore.before} → <b>${res.blueScore.after}</b>${blueBustNote}</div>
       </div>
       <div class="tally-score-box red">
-        <div class="ts-label">Red Squad</div>
+        <div class="ts-label">${escapeHtml(redTeamLabel)}</div>
         <div class="ts-delta">+${res.redRoundPoints}</div>
         <div class="ts-total">${res.redScore.before} → <b>${res.redScore.after}</b>${redBustNote}</div>
       </div>
     `;
+
+    const nextBtn = document.getElementById('btn-tally-next') as HTMLButtonElement;
+    if (onlineReady) {
+      if (onlineReady.iAmReady) {
+        nextBtn.disabled = true;
+        nextBtn.textContent = `✓ READY (${onlineReady.readyCount}/${onlineReady.totalCount}) · WAITING...`;
+      } else {
+        nextBtn.disabled = false;
+        nextBtn.textContent = `SWITCH SIDES → (${onlineReady.readyCount}/${onlineReady.totalCount})`;
+      }
+    } else {
+      nextBtn.disabled = false;
+      nextBtn.textContent = 'SWITCH SIDES →';
+    }
 
     this.tallyModal.classList.remove('hidden');
   }
@@ -593,11 +910,15 @@ export class HudController {
     blueScore: number;
     redScore: number;
     stats: { fivesSunk: number; perfectFlats: number; totalThrows: number };
+    online?: { isHost: boolean };
   }): void {
     const badge = document.getElementById('victory-badge')!;
     const title = document.getElementById('victory-title')!;
     const sub = document.getElementById('victory-sub')!;
     const statsEl = document.getElementById('victory-stats')!;
+    const rematchBtn = document.getElementById('btn-rematch') as HTMLButtonElement;
+    const lobbyBtn = document.getElementById('btn-victory-lobby') as HTMLButtonElement;
+    const homeBtn = document.getElementById('btn-victory-home') as HTMLButtonElement;
 
     badge.textContent =
       params.winReason === 'do-re-mi' ? '⚡ WALK-OFF DO-RE-MI!' : '🏆 21 ON THE DOT!';
@@ -610,6 +931,16 @@ export class HudController {
       <div class="v-stat"><span>${params.stats.fivesSunk}</span><small>5-Pointers</small></div>
       <div class="v-stat"><span>${params.stats.totalThrows}</span><small>Throws</small></div>
     `;
+
+    if (params.online) {
+      rematchBtn.classList.toggle('hidden', !params.online.isHost);
+      lobbyBtn.classList.toggle('hidden', !params.online.isHost);
+      homeBtn.textContent = 'LEAVE';
+    } else {
+      rematchBtn.classList.remove('hidden');
+      lobbyBtn.classList.add('hidden');
+      homeBtn.textContent = 'MENU';
+    }
 
     this.victoryModal.classList.remove('hidden');
   }

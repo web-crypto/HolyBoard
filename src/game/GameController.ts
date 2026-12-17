@@ -19,6 +19,20 @@ import {
   getBoardHoleWorldPositions,
 } from './constants';
 import { detectDoReMi, doesThrowCancelOpponent, otherTeam, resolveHalfRound } from './rules';
+import {
+  ALL_SEATS,
+  getActiveSeatOwner,
+  getSeatDisplayName,
+  getSeatId,
+  sanitizeRoomCode,
+  type CellyBroadcast,
+  type RoomState,
+  type ServerMessage,
+  type SettledWasherSnapshot,
+  type ThrowFxEvent,
+  type WasherPoseFrame,
+} from '../net/protocol';
+import { RoomClient, loadSavedOnlineName } from '../net/RoomClient';
 import type {
   AiDifficulty,
   BoardSide,
@@ -51,11 +65,23 @@ type GamePhase =
   | 'flatness'
   | 'throwing'
   | 'flight'
+  | 'online_wait_resolve'
+  | 'online_spectate'
   | 'doremi_celly'
   | 'ai_thinking'
   | 'round_tally'
   | 'side_swap'
   | 'victory';
+
+interface RemoteWasherVisual {
+  id: string;
+  team: TeamId;
+  mesh: THREE.Group;
+  targetPos: THREE.Vector3;
+  targetQuat: THREE.Quaternion;
+  lastPos: THREE.Vector3;
+  speed: number;
+}
 
 interface ConfettiPiece {
   mesh: THREE.Mesh;
@@ -162,8 +188,22 @@ export class HolyBoardGame {
   private cellyDuration = 2.1;
   private cellyContactFired = false;
   private cellyTeam: TeamId = 'blue';
-  private cellyNextAction: 'opponent_turn' | 'resolve_half_round' = 'opponent_turn';
+  private cellyNextAction: 'opponent_turn' | 'resolve_half_round' | 'online_room' = 'opponent_turn';
   private cellyIsCancel = false;
+  private cellyOnlineNextRoom: RoomState | null = null;
+
+  // Online multiplayer WebSocket client & remote spectator sync state
+  private roomClient!: RoomClient;
+  private onlineTurnSeq = -1;
+  private onlineMatchId = -1;
+  private onlineLastSide: BoardSide = 'south';
+  private onlineLastControlledByMe = false;
+  private onlineLastPhase: RoomState['phase'] | null = null;
+  private onlineNetFrameAccum = 0;
+  private onlineTallySoundSeq = -1;
+  private onlineVictorySoundSeq = -1;
+  private remoteWashers = new Map<string, RemoteWasherVisual>();
+  private remoteActiveWasherId: string | null = null;
 
   // Timers / helpers
   private phaseTimer = 0;
@@ -296,7 +336,15 @@ export class HolyBoardGame {
                   ? BOARD_HEIGHT + 0.008
                   : Math.max(0.025, t.y);
             this.spawnImpactDust(t.x, surfY, t.z, kind, intensity);
+            this.broadcastOnlineThrowFx({
+              fx: 'impact',
+              kind,
+              intensity,
+              pos: [t.x, surfY, t.z],
+            });
           }
+        } else if (this.phase === 'flight' && this.activeWasher) {
+          this.broadcastOnlineThrowFx({ fx: 'impact', kind, intensity });
         }
       },
       onHoleDrop: (boardSide, holeVal, team, washer) => {
@@ -336,6 +384,15 @@ export class HolyBoardGame {
               1950,
             );
           }
+          this.broadcastOnlineThrowFx({
+            fx: 'hole_drop',
+            boardSide,
+            holeVal,
+            team,
+            isKnockIn: true,
+            isCancel: knockInCancelled,
+            pos: [holeX, BOARD_HEIGHT + 0.32, holeZ],
+          });
           this.characters.triggerTeamCelebrate(team, 1.55);
           this.spawnConfetti(holeX, BOARD_HEIGHT + 0.32, holeZ, holeVal === 5 ? 44 : 28, team);
           if (holeVal === 5) {
@@ -354,6 +411,15 @@ export class HolyBoardGame {
           } else {
             this.sound.playScoreChime(holeVal);
           }
+          this.broadcastOnlineThrowFx({
+            fx: 'hole_drop',
+            boardSide,
+            holeVal,
+            team,
+            isKnockIn: false,
+            isCancel,
+            pos: [holeX, BOARD_HEIGHT + 0.35, holeZ],
+          });
           this.characters.triggerTeamCelebrate(team, 1.35);
           if (holeVal === 5) {
             this.stats.fivesSunk++;
@@ -383,11 +449,33 @@ export class HolyBoardGame {
     this.fpvHands.updateViewport(this.camera);
     this.aimIndicator = new AimIndicator(this.scene);
 
-    // 7. Mobile HUD
+    // 7. Online Multiplayer WebSocket Client (Cloudflare Durable Objects)
+    this.roomClient = new RoomClient({
+      onStatusChange: (status, detail) => {
+        this.hud.setOnlineConnectionStatus(status, detail);
+      },
+      onRoomState: (room) => {
+        this.applyOnlineRoomState(room);
+      },
+      onServerMessage: (msg) => {
+        this.handleOnlineServerMessage(msg);
+      },
+      onError: (message) => {
+        this.hud.showOnlineError(message);
+        if (this.phase !== 'title') {
+          this.hud.showCallout(message, 'warn', 2400);
+        }
+      },
+    });
+
+    // 8. Mobile HUD
     this.hud = new HudController({
       onStartGame: () => this.startNewMatch(),
       onSelectTheme: (theme) => {
         this.sound.unlock();
+        if (this.isOnlineActive() && this.roomClient.room?.hostId === this.roomClient.clientId) {
+          this.roomClient.setTheme(theme);
+        }
         this.env.applyTheme(theme);
         this.applySettingState(this.env.getSettingMetadata(theme));
       },
@@ -416,10 +504,54 @@ export class HolyBoardGame {
       onUpdateNames: (names) => {
         this.names = names;
       },
-      onRematch: () => this.startNewMatch(),
+      onRematch: () => {
+        if (this.isOnlineActive()) {
+          this.roomClient.sendRematch();
+        } else {
+          this.startNewMatch();
+        }
+      },
+      onCreateOnlineRoom: ({ name, format }) => {
+        this.sound.unlock();
+        this.mode = 'online';
+        void this.roomClient.createRoom({
+          name,
+          format,
+          theme: this.env.currentTheme,
+          aiDifficulty: this.difficulty,
+        });
+      },
+      onJoinOnlineRoom: ({ code, name }) => {
+        this.sound.unlock();
+        this.mode = 'online';
+        this.roomClient.joinRoom(code, name);
+      },
+      onLobbySetFormat: (format) => this.roomClient.setFormat(format),
+      onLobbySetTheme: (theme) => {
+        this.sound.unlock();
+        this.roomClient.setTheme(theme);
+      },
+      onLobbyClaimSeat: (seat) => this.roomClient.claimSeat(seat),
+      onLobbyStartMatch: () => {
+        this.sound.unlock();
+        this.roomClient.startMatch();
+      },
+      onLobbyLeave: () => this.returnToTitle(),
+      onVictoryReturnLobby: () => this.roomClient.sendReturnLobby(),
+      onSendEmote: (emoji) => {
+        this.sound.unlock();
+        this.roomClient.sendEmote(emoji);
+      },
     });
 
     this.hud.hydrateCustomInputs(this.names);
+    const inviteCode = sanitizeRoomCode(
+      new URLSearchParams(window.location.search).get('room') || '',
+    );
+    this.hud.hydrateOnlineInputs(loadSavedOnlineName(), inviteCode);
+    if (inviteCode) {
+      this.mode = 'online';
+    }
     const initialMeta = this.env.getSettingMetadata();
     this.applySettingState(initialMeta);
     this.hud.highlightThemeButtons(initialMeta.id);
@@ -473,6 +605,9 @@ export class HolyBoardGame {
     for (const w of this.physics.washers) {
       this.applyWasherEnvIntensity(w.mesh, washerEnvIntensity);
     }
+    for (const rw of this.remoteWashers.values()) {
+      this.applyWasherEnvIntensity(rw.mesh, washerEnvIntensity);
+    }
   }
 
   private applyWasherEnvIntensity(washerMesh: THREE.Group, intensity: number): void {
@@ -495,11 +630,24 @@ export class HolyBoardGame {
     this.fpvHands.updateViewport(this.camera);
   }
 
+  private isOnlineActive(): boolean {
+    return this.mode === 'online' && this.roomClient.room !== null;
+  }
+
   private isHumanTurn(team: TeamId): boolean {
+    if (this.isOnlineActive()) {
+      const room = this.roomClient.room!;
+      return getActiveSeatOwner(room) === this.roomClient.clientId;
+    }
     return this.mode === 'pvp' || team === 'blue';
   }
 
   private getActivePlayerName(): string {
+    if (this.isOnlineActive()) {
+      const room = this.roomClient.room!;
+      const seat = getSeatId(this.activeTeam, this.activeSide);
+      return getSeatDisplayName(room, seat);
+    }
     if (this.activeTeam === 'blue') {
       return this.activeSide === 'south' ? this.names.blueP1 : this.names.blueP2;
     }
@@ -507,7 +655,23 @@ export class HolyBoardGame {
   }
 
   private getBlueTeamLabel(): string {
+    if (this.isOnlineActive()) {
+      const room = this.roomClient.room!;
+      if (room.format === '1v1') {
+        return getSeatDisplayName(room, 'blue_south');
+      }
+    }
     return 'Blue Crew';
+  }
+
+  private getRedTeamLabel(): string {
+    if (this.isOnlineActive()) {
+      const room = this.roomClient.room!;
+      if (room.format === '1v1') {
+        return getSeatDisplayName(room, 'red_south');
+      }
+    }
+    return 'Red Squad';
   }
 
   private startNewMatch(): void {
@@ -516,7 +680,10 @@ export class HolyBoardGame {
     this.clearPendingAiTimeout();
     this.clearFlightTrail();
     this.clearImpactFx();
+    this.clearRemoteWashers();
     this.setCharactersLookAt(null);
+    this.hud.setOnlineInGameChrome(false);
+    this.hud.setTeamHeaderLabels('Blue Crew', 'Red Squad');
 
     this.physics.clearAllWashers(this.scene);
     this.activeWasher = null;
@@ -541,7 +708,16 @@ export class HolyBoardGame {
     this.clearPendingAiTimeout();
     this.clearFlightTrail();
     this.clearImpactFx();
+    this.clearRemoteWashers();
     this.setCharactersLookAt(null);
+
+    if (this.roomClient.room || this.roomClient.status !== 'disconnected') {
+      this.roomClient.disconnect();
+      this.resetOnlineSessionState();
+      if (window.location.search.includes('room=')) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    }
 
     this.physics.clearAllWashers(this.scene);
     this.activeWasher = null;
@@ -554,7 +730,21 @@ export class HolyBoardGame {
     this.aimIndicator.setTargetHoleHint('south', null);
     this.cameraRig.setTitleOrbit();
     this.phase = 'title';
+    this.hud.setTeamHeaderLabels('Blue Crew', 'Red Squad');
+    this.hud.setOnlineInGameChrome(false);
     this.hud.showTitle();
+  }
+
+  private resetOnlineSessionState(): void {
+    this.onlineTurnSeq = -1;
+    this.onlineMatchId = -1;
+    this.onlineLastSide = 'south';
+    this.onlineLastControlledByMe = false;
+    this.onlineLastPhase = null;
+    this.onlineNetFrameAccum = 0;
+    this.onlineTallySoundSeq = -1;
+    this.onlineVictorySoundSeq = -1;
+    this.cellyOnlineNextRoom = null;
   }
 
   private resetDramaticFlightState(): void {
@@ -765,6 +955,7 @@ export class HolyBoardGame {
       } else {
         this.hud.showCallout('WOBBLY RELEASE!', 'warn');
       }
+      this.broadcastOnlineThrowFx({ fx: 'flatness_callout', quality });
 
       this.phase = 'throwing';
       this.hud.setThrowStep('locked');
@@ -802,9 +993,11 @@ export class HolyBoardGame {
 
     const turnArr = this.getCurrentTurnThrows();
     const throwSlot = Math.min(2, turnArr.length) as 0 | 1 | 2;
+    const netId = `${this.turnInHalf}-${throwSlot}`;
     const body = this.physics.spawnThrowWasher(team, this.activeSide, input, washerMesh, {
       turnHalf: this.turnInHalf,
       throwSlot,
+      netId,
     });
     this.activeWasher = body;
     this.settlePostTimer = 0;
@@ -813,6 +1006,24 @@ export class HolyBoardGame {
     this.holeDropCancelFiredThisThrow = false;
     this.slowMoActive = false;
     this.currentTimeScale = 1.0;
+    this.onlineNetFrameAccum = 0;
+
+    if (this.isOnlineActive()) {
+      const p = washerMesh.position;
+      const q = washerMesh.quaternion;
+      this.roomClient.send({
+        type: 'throw_launch',
+        turnSeq: this.onlineTurnSeq,
+        washerId: netId,
+        team,
+        side: this.activeSide,
+        turnHalf: this.turnInHalf,
+        throwSlot,
+        input,
+        startPos: [p.x, p.y, p.z],
+        startQuat: [q.x, q.y, q.z, q.w],
+      });
+    }
 
     // Arm Dramatic Do-Re-Mi Watch slow-mo close-up whenever Throw #3 can clinch or cancel a Do-Re-Mi!
     this.doReMiWatch = computeDoReMiWatch(turnArr);
@@ -855,6 +1066,9 @@ export class HolyBoardGame {
       scoredHole > 0 &&
       doesThrowCancelOpponent(this.firstThrows, turnArr, scoredHole);
 
+    const p = washer.rigidBody.translation();
+    const onDeck = p.y >= BOARD_HEIGHT - 0.015 && Math.abs(p.x) <= 0.25;
+
     turnArr.push(scoredHole);
     this.activeWasher = null;
     this.doReMiTargetHolePos = null;
@@ -865,6 +1079,24 @@ export class HolyBoardGame {
     this.setCharactersLookAt(null);
 
     this.checkKnockInCompletedFirstDoReMi();
+
+    // Online multiplayer: push authoritative settled result & resting washer poses to Durable Object!
+    if (this.isOnlineActive()) {
+      const settledWashers = this.physics.getWasherSnapshots();
+      this.phase = 'online_wait_resolve';
+      this.hud.setThrowStep('hidden');
+      this.roomClient.send({
+        type: 'throw_complete',
+        turnSeq: this.onlineTurnSeq,
+        scoredHole,
+        firstThrows: [...this.firstThrows],
+        secondThrows: [...this.secondThrows],
+        settledWashers,
+        wasCancel: isCancel,
+        onDeck,
+      });
+      return;
+    }
 
     // Crisp result callout — call out cancellations immediately instead of "+1/+3/+5"!
     if (isCancel && scoredHole > 0) {
@@ -879,9 +1111,6 @@ export class HolyBoardGame {
     } else if (scoredHole === 1) {
       this.hud.showCallout('+1 FRONT HOLE!', 'info');
     } else if (!this.knockInOccurredThisThrow) {
-      // Check if it's sitting on the board vs off
-      const p = washer.rigidBody.translation();
-      const onDeck = p.y >= BOARD_HEIGHT - 0.015 && Math.abs(p.x) <= 0.25;
       this.hud.showCallout(onDeck ? 'ON BOARD (0)' : 'MISS', 'warn');
     }
 
@@ -938,8 +1167,9 @@ export class HolyBoardGame {
 
   private startDoReMiCelly(
     team: TeamId,
-    nextAction: 'opponent_turn' | 'resolve_half_round',
+    nextAction: 'opponent_turn' | 'resolve_half_round' | 'online_room',
     isCancel: boolean,
+    onlineNextRoom: RoomState | null = null,
   ): void {
     this.phase = 'doremi_celly';
     this.cellyElapsed = 0;
@@ -948,6 +1178,7 @@ export class HolyBoardGame {
     this.cellyTeam = team;
     this.cellyNextAction = nextAction;
     this.cellyIsCancel = isCancel;
+    this.cellyOnlineNextRoom = onlineNextRoom;
 
     this.fpvHands.setVisible(false);
     this.aimIndicator.configure(this.activeSide, this.activeTeam, false);
@@ -1009,6 +1240,11 @@ export class HolyBoardGame {
   }
 
   private continueAfterRoundTally(): void {
+    if (this.isOnlineActive()) {
+      this.roomClient.sendTallyReady();
+      return;
+    }
+
     this.hud.hideRoundTally();
     this.clearFlightTrail();
     this.setCharactersLookAt(null);
@@ -1169,6 +1405,10 @@ export class HolyBoardGame {
     this.trailMat.uniforms.uTime.value = this.trailTime;
 
     const w = this.phase === 'flight' ? this.activeWasher : null;
+    const remoteActive =
+      this.phase === 'online_spectate' && this.remoteActiveWasherId
+        ? this.remoteWashers.get(this.remoteActiveWasherId) ?? null
+        : null;
     const ageStep = w ? simDt : rawDt;
 
     for (let i = 0; i < this.trailSamples.length; i++) {
@@ -1200,6 +1440,26 @@ export class HolyBoardGame {
             head.age = 0;
             head.widthScale = wScale;
           }
+        }
+      }
+    } else if (remoteActive && remoteActive.speed > 0.55) {
+      const curPos = remoteActive.mesh.position;
+      if (this.trailSamples.length === 0) {
+        this.trailSamples.push({ pos: curPos.clone(), age: 0, widthScale: 0.9 });
+      } else {
+        const head = this.trailSamples[0];
+        const prev = this.trailSamples[1];
+        const distSq = prev
+          ? prev.pos.distanceToSquared(curPos)
+          : head.pos.distanceToSquared(curPos);
+        if (distSq >= 0.026 * 0.026) {
+          this.trailSamples.unshift({ pos: curPos.clone(), age: 0, widthScale: 0.9 });
+          if (this.trailSamples.length > MAX_TRAIL_POINTS) {
+            this.trailSamples.pop();
+          }
+        } else {
+          head.pos.copy(curPos);
+          head.age = 0;
         }
       }
     }
@@ -1603,6 +1863,15 @@ export class HolyBoardGame {
             this.doReMiSlowMoElapsed = 0;
             this.cameraRig.setDoReMiCloseup(this.doReMiTargetHolePos, wPos);
             this.sound.playDoReMiSuspense();
+            this.broadcastOnlineThrowFx({
+              fx: 'doremi_closeup',
+              holePos: [
+                this.doReMiTargetHolePos.x,
+                this.doReMiTargetHolePos.y,
+                this.doReMiTargetHolePos.z,
+              ],
+              washerPos: [wPos.x, wPos.y, wPos.z],
+            });
           }
         }
 
@@ -1667,6 +1936,7 @@ export class HolyBoardGame {
 
     // 2. Step Physics & World Systems
     this.physics.step(simDt);
+    this.updateRemoteWashers(rawDt);
     this.env.update(rawDt);
     this.characters.update(rawDt);
     this.fpvHands.update(rawDt);
@@ -1675,10 +1945,25 @@ export class HolyBoardGame {
     this.updateImpactFx(rawDt);
     this.updateConfetti(rawDt);
 
-    // Sync flight camera & opponent head-tracking to live flying washer
+    // Stream live ~22Hz washer poses during online local throw flight
+    if (this.isOnlineActive() && this.phase === 'flight' && this.activeWasher) {
+      this.onlineNetFrameAccum += rawDt;
+      if (this.onlineNetFrameAccum >= 0.045) {
+        this.onlineNetFrameAccum = 0;
+        this.sendOnlineWasherFrames();
+      }
+    }
+
+    // Sync flight camera & opponent head-tracking to live flying washer (local OR remote!)
     if (this.phase === 'flight' && this.activeWasher) {
       this.cameraRig.updateTrackedWasher(this.activeWasher.mesh.position);
       this.setCharactersLookAt(this.activeWasher.mesh.position);
+    } else if (this.phase === 'online_spectate' && this.remoteActiveWasherId) {
+      const rw = this.remoteWashers.get(this.remoteActiveWasherId);
+      if (rw) {
+        this.cameraRig.updateTrackedWasher(rw.mesh.position);
+        this.setCharactersLookAt(rw.mesh.position);
+      }
     }
     this.cameraRig.update(rawDt);
 
@@ -1698,7 +1983,11 @@ export class HolyBoardGame {
     if (this.phase === 'side_swap') {
       this.phaseTimer -= dt;
       if (this.phaseTimer <= 0) {
-        this.beginPlayerTurn();
+        if (this.isOnlineActive() && this.roomClient.room) {
+          this.beginOnlineTurnFromRoom(this.roomClient.room, true);
+        } else {
+          this.beginPlayerTurn();
+        }
       }
       return;
     }
@@ -1773,7 +2062,14 @@ export class HolyBoardGame {
       }
 
       if (this.cellyElapsed >= this.cellyDuration) {
-        if (this.cellyNextAction === 'opponent_turn') {
+        if (this.cellyNextAction === 'online_room') {
+          const nextRoom = this.cellyOnlineNextRoom ?? this.roomClient.room;
+          this.cellyOnlineNextRoom = null;
+          this.characters.resetAllToIdle();
+          if (nextRoom) {
+            this.applyOnlineRoomState(nextRoom, true);
+          }
+        } else if (this.cellyNextAction === 'opponent_turn') {
           // Teammates return cleanly to their board spots & opponent steps up to attempt cancel!
           this.characters.resetAllToIdle();
           this.turnInHalf = 2;
@@ -1799,5 +2095,570 @@ export class HolyBoardGame {
         }
       }
     }
+  }
+
+  // ============================================================================
+  // ONLINE MULTIPLAYER ROOM SYNC & SPECTATOR INTERPOLATION
+  // ============================================================================
+
+  private broadcastOnlineThrowFx(event: ThrowFxEvent): void {
+    if (!this.isOnlineActive()) return;
+    this.roomClient.send({
+      type: 'throw_fx',
+      turnSeq: this.onlineTurnSeq,
+      event,
+    });
+  }
+
+  private sendOnlineWasherFrames(): void {
+    if (!this.activeWasher) return;
+    const frames: WasherPoseFrame[] = [];
+    const round3 = (n: number) => Math.round(n * 1000) / 1000;
+    const round4 = (n: number) => Math.round(n * 10000) / 10000;
+    for (const w of this.physics.washers) {
+      if (w !== this.activeWasher && w.settled) continue;
+      const t = w.rigidBody.translation();
+      const r = w.rigidBody.rotation();
+      frames.push({
+        id: w.netId ?? `${w.turnHalf ?? 1}-${w.throwSlot ?? 0}`,
+        p: [round3(t.x), round3(t.y), round3(t.z)],
+        q: [round4(r.x), round4(r.y), round4(r.z), round4(r.w)],
+      });
+    }
+    if (frames.length === 0) return;
+    this.roomClient.send({
+      type: 'washer_frames',
+      turnSeq: this.onlineTurnSeq,
+      activeId: this.activeWasher.netId ?? `${this.turnInHalf}-0`,
+      washers: frames,
+    });
+  }
+
+  private clearRemoteWashers(): void {
+    for (const rw of this.remoteWashers.values()) {
+      this.scene.remove(rw.mesh);
+    }
+    this.remoteWashers.clear();
+    this.remoteActiveWasherId = null;
+  }
+
+  private getOrCreateRemoteWasher(
+    id: string,
+    team: TeamId,
+    pos: [number, number, number],
+    quat: [number, number, number, number],
+  ): RemoteWasherVisual {
+    const existing = this.remoteWashers.get(id);
+    if (existing) {
+      existing.targetPos.set(pos[0], pos[1], pos[2]);
+      existing.targetQuat.set(quat[0], quat[1], quat[2], quat[3]);
+      return existing;
+    }
+    const mesh = createWasherMesh(team);
+    this.applyWasherEnvIntensity(mesh, this.env.currentTheme === 'garage' ? 1.25 : 1.0);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    mesh.quaternion.set(quat[0], quat[1], quat[2], quat[3]);
+    this.scene.add(mesh);
+
+    const entry: RemoteWasherVisual = {
+      id,
+      team,
+      mesh,
+      targetPos: new THREE.Vector3(pos[0], pos[1], pos[2]),
+      targetQuat: new THREE.Quaternion(quat[0], quat[1], quat[2], quat[3]),
+      lastPos: new THREE.Vector3(pos[0], pos[1], pos[2]),
+      speed: 0,
+    };
+    this.remoteWashers.set(id, entry);
+    return entry;
+  }
+
+  private syncRemoteWashersFromSnapshots(snaps: SettledWasherSnapshot[]): void {
+    const keepIds = new Set(snaps.map((s) => s.id));
+    for (const [id, rw] of this.remoteWashers.entries()) {
+      if (!keepIds.has(id)) {
+        this.scene.remove(rw.mesh);
+        this.remoteWashers.delete(id);
+      }
+    }
+    for (const snap of snaps) {
+      const rw = this.getOrCreateRemoteWasher(snap.id, snap.team, snap.pos, snap.quat);
+      rw.mesh.position.set(snap.pos[0], snap.pos[1], snap.pos[2]);
+      rw.mesh.quaternion.set(snap.quat[0], snap.quat[1], snap.quat[2], snap.quat[3]);
+      rw.targetPos.copy(rw.mesh.position);
+      rw.targetQuat.copy(rw.mesh.quaternion);
+      rw.lastPos.copy(rw.mesh.position);
+      rw.speed = 0;
+    }
+    this.remoteActiveWasherId = null;
+  }
+
+  private syncLocalPhysicsWashersFromSnapshots(
+    snaps: SettledWasherSnapshot[],
+    activeSide: BoardSide,
+  ): void {
+    this.clearRemoteWashers();
+    this.physics.clearAllWashers(this.scene);
+    this.activeWasher = null;
+
+    const targetSide: BoardSide = activeSide === 'south' ? 'north' : 'south';
+    const envIntensity = this.env.currentTheme === 'garage' ? 1.25 : 1.0;
+    for (const snap of snaps) {
+      const mesh = createWasherMesh(snap.team);
+      this.applyWasherEnvIntensity(mesh, envIntensity);
+      this.scene.add(mesh);
+      this.physics.spawnSettledWasher(snap, targetSide, mesh);
+    }
+  }
+
+  private updateRemoteWashers(dt: number): void {
+    if (this.remoteWashers.size === 0) return;
+    const alpha = 1 - Math.exp(-26 * dt);
+    const invDt = dt > 1e-4 ? 1 / dt : 60;
+    for (const rw of this.remoteWashers.values()) {
+      rw.lastPos.copy(rw.mesh.position);
+      rw.mesh.position.lerp(rw.targetPos, alpha);
+      rw.mesh.quaternion.slerp(rw.targetQuat, alpha);
+      rw.speed = rw.mesh.position.distanceTo(rw.lastPos) * invDt;
+    }
+  }
+
+  private isLocalOnlineController(room: RoomState): {
+    isMyHumanTurn: boolean;
+    isHostAiTurn: boolean;
+    isLocal: boolean;
+  } {
+    const owner = getActiveSeatOwner(room);
+    const isMyHumanTurn = owner === this.roomClient.clientId;
+    const ownerOffline = Boolean(owner && !room.players[owner]?.connected);
+    const isHostAiTurn =
+      (!owner || ownerOffline) && room.hostId === this.roomClient.clientId;
+    return {
+      isMyHumanTurn,
+      isHostAiTurn,
+      isLocal: isMyHumanTurn || isHostAiTurn,
+    };
+  }
+
+  private applyOnlineRoomState(room: RoomState, forceTurnRefresh = false): void {
+    // If a Do-Re-Mi celly animation is actively playing, defer applying next room state until celly ends!
+    if (this.phase === 'doremi_celly' && this.cellyNextAction === 'online_room' && !forceTurnRefresh) {
+      this.cellyOnlineNextRoom = room;
+      return;
+    }
+
+    this.mode = 'online';
+    this.difficulty = room.aiDifficulty;
+
+    // Sync environment setting across every phone in the room
+    if (room.theme !== this.env.currentTheme) {
+      this.env.applyTheme(room.theme);
+      this.applySettingState(this.env.getSettingMetadata(room.theme));
+      this.hud.highlightThemeButtons(room.theme);
+    }
+
+    // Sync team header labels & scores
+    this.hud.setTeamHeaderLabels(this.getBlueTeamLabel(), this.getRedTeamLabel());
+    this.scores = { blue: room.scores.blue, red: room.scores.red };
+    this.activeSide = room.activeSide;
+    this.firstTeamThisHalf = room.firstTeamThisHalf;
+    this.activeTeam = room.activeTeam;
+    this.turnInHalf = room.turnInHalf;
+    this.firstThrows = [...room.firstThrows];
+    this.secondThrows = [...room.secondThrows];
+    this.pendingDoReMiTeam = room.pendingDoReMiTeam;
+    this.nextFirstTeamAfterTally = room.nextFirstTeamAfterTally;
+
+    // 1. LOBBY PHASE
+    if (room.phase === 'lobby') {
+      this.clearPendingAiTimeout();
+      this.clearFlightTrail();
+      this.clearRemoteWashers();
+      this.physics.clearAllWashers(this.scene);
+      this.activeWasher = null;
+      this.characters.resetAllToIdle();
+      this.fpvHands.setVisible(false);
+      this.aimIndicator.configure('south', 'blue', false);
+      this.aimIndicator.setTargetHoleHint('south', null);
+      this.cameraRig.setTitleOrbit();
+      this.phase = 'title';
+      this.onlineLastPhase = 'lobby';
+      this.onlineTurnSeq = room.turnSeq;
+      this.onlineMatchId = room.matchId;
+      this.hud.setOnlineInGameChrome(false);
+      this.hud.showOnlineLobby(room, this.roomClient.clientId);
+      return;
+    }
+
+    // Ensure in-game HUD chrome is visible for playing / tally / victory
+    this.hud.showInGame();
+    this.hud.setOnlineInGameChrome(true);
+    this.syncScoreboard();
+
+    // 2. TALLY PHASE
+    if (room.phase === 'tally' && room.lastResolution) {
+      this.clearPendingAiTimeout();
+      this.clearFlightTrail();
+      this.fpvHands.setVisible(false);
+      this.aimIndicator.configure(this.activeSide, this.activeTeam, false);
+      this.hud.setThrowStep('hidden');
+      this.hud.setAiTurnBanner(false);
+      this.characters.setThrowerHiddenForFPV(this.activeTeam, this.activeSide, false);
+
+      if (this.onlineTallySoundSeq !== room.turnSeq) {
+        this.onlineTallySoundSeq = room.turnSeq;
+        if (room.lastResolution.doReMiCancelled) {
+          this.sound.playDoReMiFanfare();
+        } else if (room.lastResolution.blueScore.busted || room.lastResolution.redScore.busted) {
+          this.sound.playBustSound();
+        }
+      }
+
+      const seatedConnected = new Set<string>();
+      for (const s of ALL_SEATS) {
+        const pid = room.seats[s];
+        if (pid && room.players[pid]?.connected) seatedConnected.add(pid);
+      }
+      const totalCount = Math.max(1, seatedConnected.size);
+      const readyCount = room.tallyReadyIds.filter((id) => seatedConnected.has(id)).length;
+      const iAmReady = room.tallyReadyIds.includes(this.roomClient.clientId);
+
+      this.phase = 'round_tally';
+      this.onlineLastPhase = 'tally';
+      this.onlineTurnSeq = room.turnSeq;
+      this.hud.showRoundTally(
+        room.lastResolution,
+        this.getBlueTeamLabel(),
+        this.getRedTeamLabel(),
+        { readyCount, totalCount, iAmReady },
+      );
+      return;
+    }
+
+    // 3. VICTORY PHASE
+    if (room.phase === 'victory' && room.lastResolution?.winner) {
+      this.clearPendingAiTimeout();
+      this.clearFlightTrail();
+      this.fpvHands.setVisible(false);
+      this.aimIndicator.configure(this.activeSide, this.activeTeam, false);
+      this.hud.setThrowStep('hidden');
+      this.hud.setAiTurnBanner(false);
+      this.hud.hideRoundTally();
+      this.characters.setThrowerHiddenForFPV(this.activeTeam, this.activeSide, false);
+
+      const winner = room.lastResolution.winner;
+      if (this.onlineVictorySoundSeq !== room.turnSeq) {
+        this.onlineVictorySoundSeq = room.turnSeq;
+        this.cameraRig.setVictoryOrbit();
+        this.characters.resetAllToIdle();
+        this.characters.triggerTeamCelebrate(winner, 12);
+        this.sound.playWinFanfare();
+        this.spawnConfetti(0, 1.6, 0, 95, winner);
+      }
+
+      this.phase = 'victory';
+      this.onlineLastPhase = 'victory';
+      this.onlineTurnSeq = room.turnSeq;
+      this.hud.showVictory({
+        winner,
+        winReason: room.lastResolution.winReason,
+        winnerLabel: winner === 'blue' ? this.getBlueTeamLabel() : this.getRedTeamLabel(),
+        blueScore: this.scores.blue,
+        redScore: this.scores.red,
+        stats: this.stats,
+        online: { isHost: room.hostId === this.roomClient.clientId },
+      });
+      return;
+    }
+
+    // 4. PLAYING PHASE
+    const isNewMatch = room.matchId !== this.onlineMatchId;
+    const isSideSwap = !isNewMatch && this.onlineLastPhase === 'tally' && room.activeSide !== this.onlineLastSide;
+    const turnChanged = forceTurnRefresh || isNewMatch || room.turnSeq !== this.onlineTurnSeq;
+
+    if (isNewMatch) {
+      this.stats = { fivesSunk: 0, perfectFlats: 0, totalThrows: 0 };
+      this.sound.setAmbientTheme(this.env.currentTheme);
+      this.clearPendingAiTimeout();
+      this.clearFlightTrail();
+      this.clearRemoteWashers();
+      this.physics.clearAllWashers(this.scene);
+      this.activeWasher = null;
+      this.characters.resetAllToIdle();
+    }
+
+    this.onlineMatchId = room.matchId;
+    this.onlineLastPhase = 'playing';
+
+    if (isSideSwap) {
+      this.onlineTurnSeq = room.turnSeq;
+      this.onlineLastSide = room.activeSide;
+      this.onlineLastControlledByMe = false;
+      this.clearPendingAiTimeout();
+      this.clearFlightTrail();
+      this.clearRemoteWashers();
+      this.physics.clearAllWashers(this.scene);
+      this.activeWasher = null;
+      this.characters.resetAllToIdle();
+      this.hud.hideRoundTally();
+      this.cameraRig.setSideSwap(room.activeSide);
+      this.phase = 'side_swap';
+      this.phaseTimer = 1.05;
+      return;
+    }
+
+    if (turnChanged) {
+      this.onlineTurnSeq = room.turnSeq;
+      this.onlineLastSide = room.activeSide;
+      this.beginOnlineTurnFromRoom(room, isNewMatch || forceTurnRefresh);
+    }
+  }
+
+  private beginOnlineTurnFromRoom(room: RoomState, forceFreshStepUp: boolean): void {
+    this.clearPendingAiTimeout();
+    this.clearFlightTrail();
+    this.setCharactersLookAt(null);
+    this.skipAiRequested = false;
+
+    const { isMyHumanTurn, isHostAiTurn, isLocal } = this.isLocalOnlineController(room);
+    const activeTurnThrows = room.turnInHalf === 1 ? room.firstThrows : room.secondThrows;
+    const continuingOwnTurn =
+      !forceFreshStepUp &&
+      isLocal &&
+      this.onlineLastControlledByMe &&
+      activeTurnThrows.length > 0;
+
+    // Materialize sitting washers cleanly so local throwers have real Rapier3D bodies & spectators see exact meshes
+    if (isLocal) {
+      if (!continuingOwnTurn) {
+        this.syncLocalPhysicsWashersFromSnapshots(room.settledWashers, room.activeSide);
+      }
+    } else {
+      this.physics.clearAllWashers(this.scene);
+      this.activeWasher = null;
+      this.syncRemoteWashersFromSnapshots(room.settledWashers);
+    }
+
+    this.onlineLastControlledByMe = isLocal;
+    this.syncScoreboard();
+
+    if (isMyHumanTurn) {
+      this.hud.setAiTurnBanner(false);
+      if (continuingOwnTurn) {
+        this.beginAimStep();
+      } else {
+        this.setSelectedArc('mid', false);
+        this.beginStepOntoBoard();
+      }
+      return;
+    }
+
+    if (isHostAiTurn) {
+      const who = this.getActivePlayerName();
+      this.fpvHands.setVisible(false);
+      this.aimIndicator.configure(room.activeSide, room.activeTeam, false);
+      this.hud.setThrowStep('hidden');
+      this.characters.setThrowerHiddenForFPV(room.activeTeam, room.activeSide, false);
+      this.characters.stepThrowerOntoBoard(room.activeTeam, room.activeSide);
+      this.hud.setAiTurnBanner(true, `${who} throwing...`);
+      this.phase = 'ai_thinking';
+      this.phaseTimer = continuingOwnTurn ? 0.7 : 0.95;
+      this.cameraRig.setAiSpectate(room.activeSide, room.activeTeam);
+      return;
+    }
+
+    // Remote human or remote host AI is throwing -> live spectator broadcast cam!
+    const who = this.getActivePlayerName();
+    this.fpvHands.setVisible(false);
+    this.aimIndicator.configure(room.activeSide, room.activeTeam, false);
+    this.hud.setThrowStep('hidden');
+    this.characters.setThrowerHiddenForFPV(room.activeTeam, room.activeSide, false);
+    this.characters.stepThrowerOntoBoard(room.activeTeam, room.activeSide);
+    this.hud.setAiTurnBanner(true, `${who}'s throw...`);
+    this.phase = 'online_spectate';
+    this.cameraRig.setAiSpectate(room.activeSide, room.activeTeam);
+  }
+
+  private handleOnlineServerMessage(msg: ServerMessage): void {
+    if (msg.type === 'emote') {
+      this.sound.playWasherClink();
+      this.hud.showEmoteToast(msg.fromName, msg.emoji, msg.team);
+      return;
+    }
+
+    if (msg.type === 'throw_launch') {
+      if (msg.turnSeq !== this.onlineTurnSeq) return;
+      this.handleRemoteThrowLaunch(msg);
+      return;
+    }
+
+    if (msg.type === 'washer_frames') {
+      if (msg.turnSeq !== this.onlineTurnSeq) return;
+      this.handleRemoteWasherFrames(msg);
+      return;
+    }
+
+    if (msg.type === 'throw_fx') {
+      if (msg.turnSeq !== this.onlineTurnSeq) return;
+      this.handleRemoteThrowFx(msg.event);
+      return;
+    }
+
+    if (msg.type === 'throw_resolved') {
+      this.handleOnlineThrowResolved(msg);
+    }
+  }
+
+  private handleRemoteThrowLaunch(
+    msg: Extract<ServerMessage, { type: 'throw_launch' }>,
+  ): void {
+    this.characters.triggerThrowAnim(msg.team, msg.side);
+    const flatnessErr = Math.min(1, Math.abs(msg.input.flatnessNormalized));
+    this.sound.playThrowWhoosh(flatnessErr);
+
+    const rw = this.getOrCreateRemoteWasher(msg.washerId, msg.team, msg.startPos, msg.startQuat);
+    rw.mesh.position.set(msg.startPos[0], msg.startPos[1], msg.startPos[2]);
+    rw.mesh.quaternion.set(msg.startQuat[0], msg.startQuat[1], msg.startQuat[2], msg.startQuat[3]);
+    rw.targetPos.copy(rw.mesh.position);
+    rw.targetQuat.copy(rw.mesh.quaternion);
+    rw.lastPos.copy(rw.mesh.position);
+    rw.speed = 6;
+    this.remoteActiveWasherId = msg.washerId;
+
+    this.startFlightTrail(msg.team, flatnessErr, rw.mesh.position);
+    this.setCharactersLookAt(rw.mesh.position);
+    this.cameraRig.setFlightFollow(msg.side, rw.mesh.position);
+    this.hud.setAiTurnBanner(true, `${this.getActivePlayerName()} tossed!`);
+  }
+
+  private handleRemoteWasherFrames(
+    msg: Extract<ServerMessage, { type: 'washer_frames' }>,
+  ): void {
+    this.remoteActiveWasherId = msg.activeId;
+    for (const frame of msg.washers) {
+      const rw = this.remoteWashers.get(frame.id);
+      if (rw) {
+        rw.targetPos.set(frame.p[0], frame.p[1], frame.p[2]);
+        rw.targetQuat.set(frame.q[0], frame.q[1], frame.q[2], frame.q[3]);
+      }
+    }
+  }
+
+  private handleRemoteThrowFx(event: ThrowFxEvent): void {
+    if (event.fx === 'impact') {
+      this.sound.playImpact(event.kind, event.intensity);
+      this.cameraRig.triggerImpactPulse(event.intensity, event.kind);
+      if (
+        event.pos &&
+        (event.kind === 'ground' || event.kind === 'carpet' || event.kind === 'wood')
+      ) {
+        this.spawnImpactDust(
+          event.pos[0],
+          event.pos[1],
+          event.pos[2],
+          event.kind,
+          event.intensity,
+        );
+      }
+      return;
+    }
+
+    if (event.fx === 'hole_drop') {
+      const board = event.boardSide === 'south' ? this.southBoard : this.northBoard;
+      const idx: 0 | 1 | 2 = event.holeVal === 1 ? 0 : event.holeVal === 3 ? 1 : 2;
+      board.flashHole(idx, event.isCancel ? 0xff6a3d : TEAM_COLORS[event.team].hex);
+      if (event.isKnockIn) {
+        if (event.isCancel) {
+          this.sound.playCancelSound(event.holeVal);
+          this.hud.showCallout(`🚫 KNOCK-IN · CANCELLED ${event.holeVal}!`, 'cancel', 1950);
+        } else {
+          this.sound.playKnockInChime(event.holeVal);
+          this.hud.showCallout(
+            `💥 KNOCK-IN! +${event.holeVal} FOR ${event.team.toUpperCase()}!`,
+            'knockin',
+            1950,
+          );
+        }
+        this.spawnConfetti(
+          event.pos[0],
+          event.pos[1],
+          event.pos[2],
+          event.holeVal === 5 ? 44 : 28,
+          event.team,
+        );
+      } else {
+        if (event.isCancel) {
+          this.sound.playCancelSound(event.holeVal);
+        } else {
+          this.sound.playScoreChime(event.holeVal);
+        }
+        if (event.holeVal === 5) {
+          this.spawnConfetti(event.pos[0], event.pos[1], event.pos[2], 38, event.team);
+        }
+      }
+      this.characters.triggerTeamCelebrate(event.team, 1.35);
+      return;
+    }
+
+    if (event.fx === 'flatness_callout') {
+      if (event.quality === 'perfect') {
+        this.hud.showCallout('★ PERFECT FLAT SPIN!', 'green', 1100);
+      } else if (event.quality === 'wobble') {
+        this.hud.showCallout('WOBBLY RELEASE!', 'warn', 1100);
+      }
+      return;
+    }
+
+    if (event.fx === 'doremi_closeup') {
+      this.cameraRig.setDoReMiCloseup(
+        new THREE.Vector3(event.holePos[0], event.holePos[1], event.holePos[2]),
+        new THREE.Vector3(event.washerPos[0], event.washerPos[1], event.washerPos[2]),
+      );
+      this.sound.playDoReMiSuspense();
+    }
+  }
+
+  private handleOnlineThrowResolved(
+    msg: Extract<ServerMessage, { type: 'throw_resolved' }>,
+  ): void {
+    this.remoteActiveWasherId = null;
+    this.setCharactersLookAt(null);
+
+    // Show unified shot result callout to every player in the room
+    if (msg.wasCancel && msg.scoredHole > 0) {
+      if (!this.holeDropCancelFiredThisThrow && this.phase === 'online_wait_resolve') {
+        this.sound.playCancelSound(msg.scoredHole as 1 | 3 | 5);
+      }
+      this.hud.showCallout(`🚫 CANCELLED ${msg.scoredHole}!`, 'cancel', 1750);
+    } else if (msg.scoredHole === 5) {
+      this.hud.showCallout('🔥 +5 POINTER!!', 'gold');
+    } else if (msg.scoredHole === 3) {
+      this.hud.showCallout('+3 MIDDLE HOLE!', 'green');
+    } else if (msg.scoredHole === 1) {
+      this.hud.showCallout('+1 FRONT HOLE!', 'info');
+    } else if (!this.knockInOccurredThisThrow) {
+      this.hud.showCallout(msg.onDeck ? 'ON BOARD (0)' : 'MISS', 'warn');
+    }
+
+    // Play Do-Re-Mi watch chime when Throw #2 puts the active player on watch
+    const activeAfter =
+      msg.room.turnInHalf === 1 ? msg.room.firstThrows : msg.room.secondThrows;
+    if (msg.room.phase === 'playing' && activeAfter.length === 2 && computeDoReMiWatch(activeAfter)) {
+      this.sound.playDoReMiWatchCue();
+    }
+
+    // If Do-Re-Mi was completed on Throw #3, play the synchronized fist-bump celly first!
+    if (msg.celly) {
+      const celly: CellyBroadcast = msg.celly;
+      this.activeSide = celly.side;
+      this.activeTeam = celly.team;
+      this.firstThrows = [...msg.room.firstThrows];
+      this.secondThrows = [...msg.room.secondThrows];
+      this.pendingDoReMiTeam = msg.room.pendingDoReMiTeam;
+      this.startDoReMiCelly(celly.team, 'online_room', celly.isCancel, msg.room);
+      return;
+    }
+
+    this.applyOnlineRoomState(msg.room, true);
   }
 }

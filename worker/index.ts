@@ -1,9 +1,24 @@
+import { generateRoomCode, sanitizeRoomCode } from '../src/net/protocol';
+import { GameRoom } from './GameRoom';
+
+export { GameRoom };
+
 interface AssetsFetcher {
   fetch(request: Request | string): Promise<Response>;
 }
 
+interface DurableObjectStubLike {
+  fetch(request: Request | string): Promise<Response>;
+}
+
+interface DurableObjectNamespaceLike {
+  idFromName(name: string): unknown;
+  get(id: unknown): DurableObjectStubLike;
+}
+
 interface Env {
   ASSETS: AssetsFetcher;
+  GAME_ROOMS?: DurableObjectNamespaceLike;
   /** Optional Cloudflare secret override — set in Workers Settings > Variables & Secrets to change password anytime. */
   SITE_PASSWORD?: string;
 }
@@ -43,6 +58,31 @@ function getCookie(request: Request, name: string): string | null {
   return null;
 }
 
+function sanitizeNextPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/__')) {
+    return '/';
+  }
+  return trimmed.slice(0, 200);
+}
+
+function escapeAttr(raw: string): string {
+  return raw.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      default:
+        return '&#39;';
+    }
+  });
+}
+
 async function getExpectedSecrets(env: Env): Promise<{ pwHash: string; sessionToken: string }> {
   const override = env.SITE_PASSWORD?.trim();
   const pwHash = override ? await sha256Hex(HASH_SALT + override) : DEFAULT_PASSWORD_HASH;
@@ -50,10 +90,9 @@ async function getExpectedSecrets(env: Env): Promise<{ pwHash: string; sessionTo
   return { pwHash, sessionToken };
 }
 
-function renderLoginHtml(errorMessage = ''): string {
-  const errorBlock = errorMessage
-    ? `<p class="err" role="alert">${errorMessage}</p>`
-    : '';
+function renderLoginHtml(nextPath = '/', errorMessage = ''): string {
+  const safeNext = escapeAttr(sanitizeNextPath(nextPath));
+  const errorBlock = errorMessage ? `<p class="err" role="alert">${errorMessage}</p>` : '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -162,6 +201,7 @@ function renderLoginHtml(errorMessage = ''): string {
     <h1>HOLY<span>BOARD</span></h1>
     <p class="desc">🍺 Private Man Cave Access</p>
     <form method="POST" action="/__auth">
+      <input type="hidden" name="next" value="${safeNext}" />
       <input
         type="password"
         name="password"
@@ -200,12 +240,14 @@ export default {
       });
     }
 
-    // Handle password submission
+    // Handle password submission (preserves ?room=CODE invite links!)
     if (url.pathname === '/__auth' && request.method === 'POST') {
       let submitted = '';
+      let nextPath = '/';
       try {
         const form = await request.formData();
         submitted = String(form.get('password') ?? '').trim();
+        nextPath = sanitizeNextPath(String(form.get('next') ?? '/'));
       } catch {
         submitted = '';
       }
@@ -215,14 +257,14 @@ export default {
         return new Response(null, {
           status: 303,
           headers: {
-            Location: '/',
+            Location: nextPath,
             'Set-Cookie': `${COOKIE_NAME}=${sessionToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}${secureAttr}`,
             'Cache-Control': 'no-store',
           },
         });
       }
 
-      return new Response(renderLoginHtml('Wrong password — try again!'), {
+      return new Response(renderLoginHtml(nextPath, 'Wrong password — try again!'), {
         status: 401,
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
@@ -233,31 +275,65 @@ export default {
 
     // Check auth cookie
     const cookieToken = getCookie(request, COOKIE_NAME);
-    if (cookieToken && timingSafeEqualHex(cookieToken, sessionToken)) {
-      return env.ASSETS.fetch(request);
-    }
+    const authed = Boolean(cookieToken && timingSafeEqualHex(cookieToken, sessionToken));
 
-    // Unauthenticated: show styled login page for browser navigation, 401 for direct asset fetches
-    const accept = request.headers.get('Accept') || '';
-    const wantsHtml =
-      accept.includes('text/html') || url.pathname === '/' || url.pathname === '/index.html';
+    if (!authed) {
+      const accept = request.headers.get('Accept') || '';
+      const wantsHtml =
+        accept.includes('text/html') || url.pathname === '/' || url.pathname === '/index.html';
 
-    if (wantsHtml) {
-      return new Response(renderLoginHtml(), {
+      if (wantsHtml) {
+        const returnPath = sanitizeNextPath(url.pathname + url.search);
+        return new Response(renderLoginHtml(returnPath), {
+          status: 401,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+
+      return new Response('Unauthorized', {
         status: 401,
         headers: {
-          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Type': 'text/plain; charset=utf-8',
           'Cache-Control': 'no-store',
         },
       });
     }
 
-    return new Response('Unauthorized', {
-      status: 401,
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Cache-Control': 'no-store',
-      },
-    });
+    // Authenticated Online Multiplayer Room API (Cloudflare Durable Objects)
+    if (url.pathname === '/api/room/create' && request.method === 'POST') {
+      if (!env.GAME_ROOMS) {
+        return Response.json(
+          { error: 'Online rooms are not configured on this server.' },
+          { status: 503 },
+        );
+      }
+      // Pick an unused 4-character room code (retry up to 6 times if collision)
+      let code = generateRoomCode();
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const stub = env.GAME_ROOMS.get(env.GAME_ROOMS.idFromName(code));
+        const probe = await stub.fetch(`https://room.internal/status?code=${code}`);
+        if (probe.status === 404) break;
+        code = generateRoomCode();
+      }
+      return Response.json({ code });
+    }
+
+    if (url.pathname.startsWith('/api/room/')) {
+      if (!env.GAME_ROOMS) {
+        return new Response('Online rooms are not configured on this server.', { status: 503 });
+      }
+      const rawCode = url.pathname.slice('/api/room/'.length).split('/')[0] || '';
+      const code = sanitizeRoomCode(rawCode);
+      if (code.length < 3) {
+        return Response.json({ error: 'Invalid room code.' }, { status: 400 });
+      }
+      const stub = env.GAME_ROOMS.get(env.GAME_ROOMS.idFromName(code));
+      return stub.fetch(request);
+    }
+
+    return env.ASSETS.fetch(request);
   },
 };

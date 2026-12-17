@@ -56,10 +56,43 @@
         <!-- Game Mode -->
         <div class="setting-group">
           <div class="setting-label">MATCH MODE</div>
-          <div class="seg-row">
-            <button class="pill-btn active" data-mode="ai">🤖 Solo vs AI</button>
-            <button class="pill-btn" data-mode="pvp">📱 2P Pass &amp; Play</button>
+          <div class="seg-row mode-row-3">
+            <button class="pill-btn active" data-mode="ai">🤖 Solo AI</button>
+            <button class="pill-btn" data-mode="pvp">📱 Pass &amp; Play</button>
+            <button class="pill-btn" data-mode="online">🌐 Online</button>
           </div>
+        </div>
+
+        <!-- Online Multiplayer Quick Panel (shown when 🌐 Online mode is selected) -->
+        <div id="online-panel" class="online-panel hidden">
+          <div class="online-top-row">
+            <input
+              id="input-online-name"
+              class="online-input name-input"
+              type="text"
+              placeholder="Your Name"
+              maxlength="16"
+            />
+            <div class="seg-row format-toggle">
+              <button type="button" class="pill-btn active" data-online-format="1v1">1v1</button>
+              <button type="button" class="pill-btn" data-online-format="2v2">2v2</button>
+            </div>
+          </div>
+          <button id="btn-create-room" class="btn-primary">🌐 CREATE ONLINE ROOM</button>
+          <div class="online-join-row">
+            <input
+              id="input-room-code"
+              class="online-input code-input"
+              type="text"
+              placeholder="ROOM CODE"
+              maxlength="6"
+              autocapitalize="characters"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-join-room" class="btn-ghost join-btn">JOIN ROOM</button>
+          </div>
+          <div id="online-error" class="online-error hidden" role="alert"></div>
         </div>
 
         <!-- AI Difficulty -->
@@ -113,9 +146,20 @@
         </div>
 
         <div id="hud-turn-banner" class="turn-pill glass"></div>
+        <div id="online-status-pill" class="online-status-pill glass hidden"></div>
         <div id="hud-doremi-watch" class="doremi-watch hidden"></div>
         <div id="hud-doremi-alert" class="doremi-alert hidden"></div>
       </header>
+
+      <!-- Online Quick Reaction Emote Bar (left edge, never overlaps meters) -->
+      <div id="emote-bar" class="emote-bar glass hidden" aria-label="Reactions">
+        <button type="button" class="emote-btn" data-emote="🍺" title="Cheers">🍺</button>
+        <button type="button" class="emote-btn" data-emote="🔥" title="Fire">🔥</button>
+        <button type="button" class="emote-btn" data-emote="🚫" title="Cancelled">🚫</button>
+        <button type="button" class="emote-btn" data-emote="💀" title="Ouch">💀</button>
+        <button type="button" class="emote-btn" data-emote="👏" title="Nice shot">👏</button>
+      </div>
+      <div id="emote-feed" class="emote-feed" aria-live="polite"></div>
 
       <!-- AI Spectator Banner -->
       <div id="ai-banner" class="ai-banner glass hidden">
@@ -222,7 +266,47 @@
         <div id="victory-stats" class="victory-stats"></div>
         <div class="modal-btn-row">
           <button id="btn-rematch" class="btn-primary">REMATCH</button>
+          <button id="btn-victory-lobby" class="btn-ghost hidden">LOBBY</button>
           <button id="btn-victory-home" class="btn-ghost">MENU</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ONLINE ROOM LOBBY MODAL -->
+    <div id="online-lobby-modal" class="modal-backdrop hidden">
+      <div class="modal-card glass wide lobby-card">
+        <div class="lobby-header">
+          <div>
+            <div class="modal-eyebrow">🌐 ONLINE ROOM</div>
+            <div class="lobby-code-row">
+              <span id="lobby-code" class="lobby-code">----</span>
+              <button id="btn-copy-invite" class="btn-copy-link" type="button">📋 Copy Link</button>
+            </div>
+          </div>
+          <button id="btn-lobby-leave" class="icon-btn" title="Leave Room">✕</button>
+        </div>
+
+        <div class="lobby-controls">
+          <div class="seg-row">
+            <button type="button" class="pill-btn active" data-lobby-format="1v1">1v1 Online (2P)</button>
+            <button type="button" class="pill-btn" data-lobby-format="2v2">2v2 Online (4P)</button>
+          </div>
+          <div class="lobby-theme-row">
+            <button type="button" class="pill-btn lobby-theme-btn active" data-lobby-theme="garage">🍺 Man Cave</button>
+            <button type="button" class="pill-btn lobby-theme-btn" data-lobby-theme="golden">🌅 Golden</button>
+            <button type="button" class="pill-btn lobby-theme-btn" data-lobby-theme="sunny">☀️ BBQ</button>
+            <button type="button" class="pill-btn lobby-theme-btn" data-lobby-theme="night">🌙 Night</button>
+            <button type="button" class="pill-btn lobby-theme-btn" data-lobby-theme="cottage">🔥 Beach</button>
+          </div>
+        </div>
+
+        <div class="lobby-seat-hint">Tap an open seat to join or switch teams · Empty seats use AI Fill</div>
+        <div id="lobby-seats" class="lobby-seats"></div>
+        <div id="lobby-error" class="online-error hidden" role="alert"></div>
+
+        <div class="lobby-footer">
+          <button id="btn-lobby-start" class="btn-primary">START ONLINE MATCH</button>
+          <div id="lobby-wait-note" class="lobby-wait-note hidden">Waiting for host to start...</div>
         </div>
       </div>
     </div>

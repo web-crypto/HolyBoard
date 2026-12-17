@@ -34,9 +34,12 @@ import type {
   ThrowInput,
 } from '../game/types';
 import type { RoomWallBounds } from '../scene/environments/types';
+import type { SettledWasherSnapshot } from '../net/protocol';
 
 export interface ActiveWasherBody {
   id: number;
+  /** Optional stable network ID (e.g. "1-0", "2-1") for online multiplayer sync & knock-ins. */
+  netId?: string;
   team: TeamId;
   rigidBody: RAPIER.RigidBody;
   collider: RAPIER.Collider;
@@ -503,7 +506,7 @@ export class PhysicsWorld {
     throwFromSide: BoardSide,
     input: ThrowInput,
     mesh: THREE.Group,
-    meta?: { turnHalf?: 1 | 2; throwSlot?: 0 | 1 | 2 },
+    meta?: { turnHalf?: 1 | 2; throwSlot?: 0 | 1 | 2; netId?: string },
   ): ActiveWasherBody {
     const arc: ThrowArc = input.arc ?? 'mid';
     const targetBoardSide: BoardSide = throwFromSide === 'south' ? 'north' : 'south';
@@ -556,6 +559,7 @@ export class PhysicsWorld {
 
     const entry: ActiveWasherBody = {
       id: this.nextWasherId++,
+      netId: meta?.netId,
       team,
       rigidBody,
       collider: col,
@@ -580,6 +584,103 @@ export class PhysicsWorld {
     this.washerByCollider.set(col.handle, entry);
     this.washers.push(entry);
     return entry;
+  }
+
+  /**
+   * Restores a previously thrown resting washer into Rapier3D physics at its exact synced
+   * pose so remote online turns can physically collide with & knock in sitting washers!
+   */
+  public spawnSettledWasher(
+    snap: SettledWasherSnapshot,
+    targetBoardSide: BoardSide,
+    mesh: THREE.Group,
+  ): ActiveWasherBody {
+    const [px, py, pz] = snap.pos;
+    const [qx, qy, qz, qw] = snap.quat;
+
+    const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
+      .setTranslation(px, py, pz)
+      .setRotation({ x: qx, y: qy, z: qz, w: qw })
+      .setLinvel(0, 0, 0)
+      .setAngvel({ x: 0, y: 0, z: 0 })
+      .setLinearDamping(0.015)
+      .setAngularDamping(0.05)
+      .setCcdEnabled(true)
+      .setAdditionalSolverIterations(4);
+
+    const rigidBody = this.world.createRigidBody(bodyDesc);
+    const col = this.world.createCollider(
+      RAPIER.ColliderDesc.roundCylinder(
+        WASHER_HEIGHT / 2 - WASHER_BEVEL_RADIUS,
+        WASHER_OUTER_RADIUS - WASHER_BEVEL_RADIUS,
+        WASHER_BEVEL_RADIUS,
+      )
+        .setMassProperties(
+          WASHER_MASS,
+          { x: 0, y: 0, z: 0 },
+          { x: WASHER_IX, y: WASHER_IY, z: WASHER_IX },
+          { x: 0, y: 0, z: 0, w: 1 },
+        )
+        .setFriction(0.36)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+        .setRestitution(0.55)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Average)
+        .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
+      rigidBody,
+    );
+
+    mesh.position.set(px, py, pz);
+    mesh.quaternion.set(qx, qy, qz, qw);
+
+    const entry: ActiveWasherBody = {
+      id: this.nextWasherId++,
+      netId: snap.id,
+      team: snap.team,
+      rigidBody,
+      collider: col,
+      colliderHandle: col.handle,
+      mesh,
+      targetBoardSide,
+      flatnessError: 0,
+      flatnessSigned: 0,
+      arc: 'mid',
+      turnHalf: snap.turnHalf,
+      throwSlot: snap.throwSlot,
+      hasImpacted: true,
+      hasDeckMicroPerturbed: true,
+      age: 4,
+      activeMotionAge: 4,
+      stillTime: 1,
+      settled: true,
+      latchedHole: snap.hole,
+      holeTriggered: snap.hole,
+    };
+
+    this.washerByCollider.set(col.handle, entry);
+    this.washers.push(entry);
+    return entry;
+  }
+
+  /** Exports all live physics washers as compact network snapshots for authoritative turn handoff. */
+  public getWasherSnapshots(): SettledWasherSnapshot[] {
+    const out: SettledWasherSnapshot[] = [];
+    for (const w of this.washers) {
+      if (w.turnHalf === undefined || w.throwSlot === undefined) continue;
+      const t = w.rigidBody.translation();
+      const r = w.rigidBody.rotation();
+      const round3 = (n: number) => Math.round(n * 1000) / 1000;
+      const round4 = (n: number) => Math.round(n * 10000) / 10000;
+      out.push({
+        id: w.netId ?? `${w.turnHalf}-${w.throwSlot}`,
+        team: w.team,
+        turnHalf: w.turnHalf,
+        throwSlot: w.throwSlot,
+        pos: [round3(t.x), round3(t.y), round3(t.z)],
+        quat: [round4(r.x), round4(r.y), round4(r.z), round4(r.w)],
+        hole: this.detectHoleForWasher(w),
+      });
+    }
+    return out;
   }
 
   public step(deltaSeconds: number): void {
