@@ -18,6 +18,8 @@ import {
   THROW_GRAVITY,
   WALL_THICKNESS,
   WASHER_HEIGHT,
+  WASHER_INNER_RADIUS,
+  WASHER_MASS,
   WASHER_OUTER_RADIUS,
   getBoardHoleWorldPositions,
 } from '../game/constants';
@@ -27,12 +29,13 @@ export interface ActiveWasherBody {
   id: number;
   team: TeamId;
   rigidBody: RAPIER.RigidBody;
+  collider: RAPIER.Collider;
   colliderHandle: number;
   mesh: THREE.Group;
   targetBoardSide: BoardSide;
-  /** Initial flatness quality [0 = dead flat, 1 = max wobble]. */
+  /** Initial flatness quality [0 = dead flat, 1 = max tilt]. */
   flatnessError: number;
-  /** Signed flatness [-1..1] for wobble kick direction. */
+  /** Signed flatness [-1..1]. */
   flatnessSigned: number;
   /** Has made first contact with board or ground. */
   hasImpacted: boolean;
@@ -52,7 +55,29 @@ export interface PhysicsCallbacks {
   onHoleDrop?: (boardSide: BoardSide, holeValue: 1 | 3 | 5, team: TeamId) => void;
 }
 
-const FIXED_DT = 1 / 120;
+/**
+ * 240 Hz fixed physics timestep: accurately resolves the 3–5 ms double-impact
+ * (leading rim strike -> opposite rim slap) of a 5.6 mm flat steel washer without tunneling.
+ */
+const FIXED_DT = 1 / 240;
+
+/**
+ * Exact hollow-annulus principal moments of inertia for a coated flat steel washer:
+ *   Iy (spin axis)  = 0.5 * m * (Ro^2 + Ri^2)
+ *   Ix = Iz (tilt)  = 0.25 * m * (Ro^2 + Ri^2) + m * h^2 / 12
+ * Ratio (Iy - Ix) / Ix ≈ 0.985 drives authentic torque-free gyroscopic precession (~2 * omega_spin).
+ */
+const R2_SUM = WASHER_OUTER_RADIUS ** 2 + WASHER_INNER_RADIUS ** 2;
+const WASHER_IY = 0.5 * WASHER_MASS * R2_SUM;
+const WASHER_IX = 0.25 * WASHER_MASS * R2_SUM + (WASHER_MASS * WASHER_HEIGHT ** 2) / 12;
+const GYRO_PRECESSION_RATIO = (WASHER_IY - WASHER_IX) / WASHER_IX;
+const WASHER_BEVEL_RADIUS = 0.0008;
+
+// Reusable scratch objects for zero-GC 240 Hz gyroscopic precession loop
+const tmpQuat = new THREE.Quaternion();
+const tmpInvQuat = new THREE.Quaternion();
+const tmpOmega = new THREE.Vector3();
+const tmpUp = new THREE.Vector3();
 
 export class PhysicsWorld {
   private world!: RAPIER.World;
@@ -60,9 +85,11 @@ export class PhysicsWorld {
   private accumulator = 0;
   private nextWasherId = 1;
 
+  private groundCollider!: RAPIER.Collider;
   private groundHandle = -1;
   private deckHandles = new Set<number>();
   private woodHandles = new Set<number>();
+  private groundContactIds = new Set<number>();
   private washerByCollider = new Map<number, ActiveWasherBody>();
   public washers: ActiveWasherBody[] = [];
 
@@ -78,23 +105,46 @@ export class PhysicsWorld {
   ): Promise<void> {
     await RAPIER.init();
     this.world = new RAPIER.World({ x: 0, y: -THROW_GRAVITY, z: 0 });
+    this.world.timestep = FIXED_DT;
+
+    // Millimeter-scale thin-disc precision settings (eliminates jitter & tunneling on 5.6 mm washers!)
+    this.world.integrationParameters.numSolverIterations = 8;
+    this.world.integrationParameters.numAdditionalFrictionIterations = 6;
+    this.world.integrationParameters.maxCcdSubsteps = 4;
+    this.world.integrationParameters.normalizedAllowedLinearError = 0.0003;
+    this.world.integrationParameters.normalizedPredictionDistance = 0.001;
+
     this.eventQueue = new RAPIER.EventQueue(true);
 
-    // 1. Ground plane (y = 0)
+    // 1. Ground plane (grass default; sand surface tunable via setGroundSurface)
     const groundBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
-    const groundCol = this.world.createCollider(
+    this.groundCollider = this.world.createCollider(
       RAPIER.ColliderDesc.cuboid(30, 0.25, 30)
         .setTranslation(0, -0.25, 0)
         .setFriction(0.92)
-        .setRestitution(0.12)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Max)
+        .setRestitution(0.08)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
         .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
       groundBody,
     );
-    this.groundHandle = groundCol.handle;
+    this.groundHandle = this.groundCollider.handle;
 
-    // 2. Both HolyBoards (exact Trimesh top decks with real 3 circular holes + 4 wood frame walls)
+    // 2. Both HolyBoards with exact welded TriMesh decks (FIX_INTERNAL_EDGES prevents triangle seam snags!)
     this.addBoardColliders(SOUTH_BOARD_Z, southBoardTrimesh);
     this.addBoardColliders(NORTH_BOARD_Z, northBoardTrimesh);
+  }
+
+  /** Adjusts ground bounce/friction between backyard lawn grass and lakeside beach sand! */
+  public setGroundSurface(surface: 'grass' | 'sand'): void {
+    if (!this.groundCollider) return;
+    if (surface === 'sand') {
+      this.groundCollider.setFriction(1.05);
+      this.groundCollider.setRestitution(0.04);
+    } else {
+      this.groundCollider.setFriction(0.92);
+      this.groundCollider.setRestitution(0.08);
+    }
   }
 
   private addBoardColliders(
@@ -105,23 +155,34 @@ export class PhysicsWorld {
       RAPIER.RigidBodyDesc.fixed().setTranslation(0, 0, centerZ),
     );
 
-    // Exact 3-hole top deck Trimesh
+    const deckFlags =
+      RAPIER.TriMeshFlags.FIX_INTERNAL_EDGES |
+      RAPIER.TriMeshFlags.MERGE_DUPLICATE_VERTICES |
+      RAPIER.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES |
+      RAPIER.TriMeshFlags.DELETE_DUPLICATE_TRIANGLES;
+
+    // Carpeted plywood deck:
+    // Multiply combine rule with washer orientation-based restitution gives:
+    //   - Flat face on 4mm marine carpet: e_eff ≈ 0.46 * 0.40 = 0.184 (soft ~5cm hop & clean skid)
+    //   - Sharp tilted steel edge punching through carpet to plywood: e_eff ≈ 0.84 * 0.40 = 0.336
+    // Strictly energy-conserving through Rapier's native contact solver!
     const deckCol = this.world.createCollider(
-      RAPIER.ColliderDesc.trimesh(trimesh.vertices, trimesh.indices)
-        .setFriction(0.76)
-        .setRestitution(0.22)
+      RAPIER.ColliderDesc.trimesh(trimesh.vertices, trimesh.indices, deckFlags)
+        .setFriction(0.7)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Max)
+        .setRestitution(0.4)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Multiply)
         .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
       body,
     );
     this.deckHandles.add(deckCol.handle);
 
-    // 4 outer wooden box rails (hollow interior so washers fall into holes onto the ground!)
+    // 4 outer pine/plywood box rails (hollow interior so scored washers fall through to ground!)
     const wallH = BOARD_HEIGHT - DECK_THICKNESS;
     const halfW = BOARD_WIDTH / 2;
     const halfL = BOARD_LENGTH / 2;
 
     const wallSpecs: Array<[number, number, number, number, number, number]> = [
-      // [hx, hy, hz, tx, ty, tz]
       [WALL_THICKNESS / 2, wallH / 2, halfL, -halfW + WALL_THICKNESS / 2, wallH / 2, 0],
       [WALL_THICKNESS / 2, wallH / 2, halfL, halfW - WALL_THICKNESS / 2, wallH / 2, 0],
       [halfW - WALL_THICKNESS, wallH / 2, WALL_THICKNESS / 2, 0, wallH / 2, halfL - WALL_THICKNESS / 2],
@@ -132,8 +193,10 @@ export class PhysicsWorld {
       const col = this.world.createCollider(
         RAPIER.ColliderDesc.cuboid(hx, hy, hz)
           .setTranslation(tx, ty, tz)
-          .setFriction(0.48)
-          .setRestitution(0.38)
+          .setFriction(0.38)
+          .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+          .setRestitution(0.42)
+          .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
           .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
         body,
       );
@@ -142,11 +205,10 @@ export class PhysicsWorld {
   }
 
   /**
-   * Computes exact release origin and initial 3D launch velocity for a given throwing side & 3-touch input.
-   * Calibrated so:
-   * - aimNormalized = 0 aims straight down the center line of the opposite board's 3 holes
-   * - powerNormalized ~0.34 targets Hole 1 (1pt), ~0.55 targets Hole 2 (3pt), ~0.77 targets Hole 3 (5pt)
-   * - flatnessNormalized = 0 gives a silky gyroscopic flat frisbee toss with predictable straight hop
+   * Computes exact release kinematics for a 22.5-degree underhand frisbee lob.
+   * Flat releases spin steadily at ~30 rad/s (razor flat); tilted releases carry
+   * realistic transverse precession wobble and edge tilt so Rapier's native 240Hz
+   * contact solver organically deflects them 10–30 cm off-line without artificial rocket bounces!
    */
   public computeThrowKinematics(
     throwFromSide: BoardSide,
@@ -158,8 +220,8 @@ export class PhysicsWorld {
     angularVelocity: THREE.Vector3;
     landingPoint: THREE.Vector3;
   } {
-    const dirZ = throwFromSide === 'south' ? -1 : 1; // South throws toward -Z (North board)
-    const sideSign = throwFromSide === 'south' ? 1 : -1; // Right hand is +X when facing -Z
+    const dirZ = throwFromSide === 'south' ? -1 : 1;
+    const sideSign = throwFromSide === 'south' ? 1 : -1;
 
     const frontEdgeZ = throwFromSide === 'south' ? SOUTH_FRONT_Z : NORTH_FRONT_Z;
     const origin = new THREE.Vector3(
@@ -168,29 +230,23 @@ export class PhysicsWorld {
       frontEdgeZ - dirZ * RELEASE_FORWARD_INSET,
     );
 
-    // Map powerNormalized [0..1] to target landing Z along target board
-    // Flat throw hops/skids forward ~0.22m on blue carpet, so:
-    //   power ~0.34 -> Hole 1 (1pt)
-    //   power ~0.55 -> Hole 2 (3pt)
-    //   power ~0.77 -> Hole 3 (5pt)
+    // Map powerNormalized [0..1] across target board length:
+    // Flat steel washer naturally hops ~5cm high and skips ~20-24cm forward on marine carpet!
     const targetFrontZ = throwFromSide === 'south' ? NORTH_FRONT_Z : SOUTH_FRONT_Z;
-    const pastFront = -0.55 + input.powerNormalized * 1.9;
+    const pastFront = -0.5 + input.powerNormalized * 1.85;
     const targetZ = targetFrontZ + dirZ * pastFront;
 
-    // Horizontal aim angle around the forward axis
     const forwardDist = Math.abs(targetZ - origin.z);
-    // Note: aimNormalized +1 = right from thrower's perspective (+sideSign in world X)
     const aimAngle = input.aimNormalized * MAX_AIM_ANGLE_RAD;
     const targetX = Math.tan(aimAngle) * forwardDist * sideSign;
-
     const landingPoint = new THREE.Vector3(targetX, BOARD_HEIGHT, targetZ);
 
-    // Exact projectile equation for elevation angle alpha = 18.5 degrees (athletic frisbee lob)
+    // Classic 22.5-degree athletic washer lob (lands cleanly at ~43 deg descent angle)
     const dx = landingPoint.x - origin.x;
     const dz = landingPoint.z - origin.z;
     const R = Math.hypot(dx, dz);
     const h = origin.y - BOARD_HEIGHT;
-    const alpha = (18.5 * Math.PI) / 180;
+    const alpha = (22.5 * Math.PI) / 180;
     const tanA = Math.tan(alpha);
 
     const denom = Math.max(0.25, 2 * (h + R * tanA));
@@ -198,27 +254,27 @@ export class PhysicsWorld {
     const vy = vh * tanA;
 
     const invR = R > 0.0001 ? 1 / R : 1;
-    const vx = (dx * invR) * vh;
-    const vz = (dz * invR) * vh;
+    const vx = dx * invR * vh;
+    const vz = dz * invR * vh;
 
-    // Flatness tilt & spin!
+    // Flatness release tilt & authentic spin-to-wobble ratio!
     const flatAbs = Math.min(1, Math.abs(input.flatnessNormalized));
     const tiltRad = (input.flatnessNormalized * MAX_FLATNESS_TILT_DEG * Math.PI) / 180;
 
-    // Pitch slightly nose-up on clean flat frisbee toss, or erratic pitch+roll when wobbly
-    const pitchRad = flatAbs < 0.14 ? 0.04 * dirZ : tiltRad * 0.48 * dirZ;
-    const rollRad = tiltRad * sideSign;
+    // Dead-flat (< 0.12): razor-horizontal frisbee spin!
+    // Tilted: realistic initial roll + slight nose pitch + transverse wobble angular velocity!
+    const pitchRad = flatAbs < 0.12 ? 0 : tiltRad * 0.35 * dirZ;
+    const rollRad = flatAbs < 0.12 ? 0 : tiltRad * sideSign;
+    const initialQuat = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(pitchRad, 0, rollRad, 'YXZ'),
+    );
 
-    const euler = new THREE.Euler(pitchRad, 0, rollRad, 'YXZ');
-    const initialQuat = new THREE.Quaternion().setFromEuler(euler);
-
-    // High gyroscopic spin on Y when flat; tumbling wobble when off-level!
-    const spinY = (26 - flatAbs * 14) * sideSign;
-    const wobbleSpeed = flatAbs > 0.12 ? flatAbs * 11.5 : 0;
+    const spinY = (30 - flatAbs * 14) * sideSign;
+    const wobbleMag = flatAbs < 0.12 ? 0 : flatAbs * 18.0;
     const angularVelocity = new THREE.Vector3(
-      wobbleSpeed * 0.72 * Math.sign(input.flatnessNormalized || 1),
+      wobbleMag * 0.55 * dirZ,
       spinY,
-      wobbleSpeed * 0.95 * (input.flatnessNormalized >= 0 ? 1 : -1),
+      wobbleMag * 0.82 * (input.flatnessNormalized >= 0 ? sideSign : -sideSign),
     );
 
     return {
@@ -230,9 +286,6 @@ export class PhysicsWorld {
     };
   }
 
-  /**
-   * Spawns a live physics washer in the world and returns its tracked handle.
-   */
   public spawnThrowWasher(
     team: TeamId,
     throwFromSide: BoardSide,
@@ -256,16 +309,31 @@ export class PhysicsWorld {
         y: kin.angularVelocity.y,
         z: kin.angularVelocity.z,
       })
-      .setLinearDamping(0.02)
-      .setAngularDamping(0.18)
-      .setCcdEnabled(true);
+      .setLinearDamping(0.015)
+      .setAngularDamping(0.05)
+      .setCcdEnabled(true)
+      .setSoftCcdPrediction(0.015)
+      .setAdditionalSolverIterations(4);
 
     const rigidBody = this.world.createRigidBody(bodyDesc);
+
+    // RoundCylinder matching exact 5.6 mm thick beveled steel washer + exact hollow-annulus mass & inertia!
     const col = this.world.createCollider(
-      RAPIER.ColliderDesc.cylinder(WASHER_HEIGHT / 2, WASHER_OUTER_RADIUS)
-        .setDensity(3.8)
-        .setFriction(0.56)
-        .setRestitution(0.24)
+      RAPIER.ColliderDesc.roundCylinder(
+        WASHER_HEIGHT / 2 - WASHER_BEVEL_RADIUS,
+        WASHER_OUTER_RADIUS - WASHER_BEVEL_RADIUS,
+        WASHER_BEVEL_RADIUS,
+      )
+        .setMassProperties(
+          WASHER_MASS,
+          { x: 0, y: 0, z: 0 },
+          { x: WASHER_IX, y: WASHER_IY, z: WASHER_IX },
+          { x: 0, y: 0, z: 0, w: 1 },
+        )
+        .setFriction(0.36)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+        .setRestitution(0.55)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Average)
         .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
       rigidBody,
     );
@@ -277,6 +345,7 @@ export class PhysicsWorld {
       id: this.nextWasherId++,
       team,
       rigidBody,
+      collider: col,
       colliderHandle: col.handle,
       mesh,
       targetBoardSide,
@@ -294,15 +363,12 @@ export class PhysicsWorld {
     return entry;
   }
 
-  /**
-   * Advances physics with fixed 120Hz substeps and syncs all Three.js washer meshes.
-   */
   public step(deltaSeconds: number): void {
     const clamped = Math.min(deltaSeconds, 0.05);
     this.accumulator += clamped;
 
     while (this.accumulator >= FIXED_DT) {
-      this.preStepWashers();
+      this.preStepWashers(FIXED_DT);
       this.world.timestep = FIXED_DT;
       this.world.step(this.eventQueue);
       this.processCollisions();
@@ -310,7 +376,6 @@ export class PhysicsWorld {
       this.accumulator -= FIXED_DT;
     }
 
-    // Sync meshes
     for (const w of this.washers) {
       const t = w.rigidBody.translation();
       const r = w.rigidBody.rotation();
@@ -319,15 +384,40 @@ export class PhysicsWorld {
     }
   }
 
-  private preStepWashers(): void {
+  /**
+   * 1. Exact analytical torque-free Euler gyroscopic precession (body-frame rotation preserving |L| and KE).
+   * 2. Physically-grounded carpet cushion vs sharp steel edge punch-through restitution via orientation |upY|.
+   *    (Zero artificial velocity hacks — 100% energy-conserving native Rapier3D contact response!)
+   */
+  private preStepWashers(dt: number): void {
     for (const w of this.washers) {
       if (w.settled) continue;
 
-      // In-flight gyroscopic stabilization when thrown flat!
-      if (!w.hasImpacted && w.flatnessError < 0.16) {
-        const av = w.rigidBody.angvel();
-        w.rigidBody.setAngvel({ x: av.x * 0.92, y: av.y, z: av.z * 0.92 }, true);
-      }
+      const rot = w.rigidBody.rotation();
+      const av = w.rigidBody.angvel();
+      tmpQuat.set(rot.x, rot.y, rot.z, rot.w);
+
+      // Exact analytical body-frame precession: w_dot = -I^-1 (w x I w)
+      // For axisymmetric steel washer (Ix = Iz, Iy ≈ 1.985*Ix), body-frame XZ rotates at angle GYRO_RATIO * wy * dt
+      tmpInvQuat.copy(tmpQuat).invert();
+      tmpOmega.set(av.x, av.y, av.z).applyQuaternion(tmpInvQuat);
+
+      const theta = GYRO_PRECESSION_RATIO * tmpOmega.y * dt;
+      const c = Math.cos(theta);
+      const s = Math.sin(theta);
+      const nx = tmpOmega.x * c + tmpOmega.z * s;
+      const nz = -tmpOmega.x * s + tmpOmega.z * c;
+      tmpOmega.set(nx, tmpOmega.y, nz).applyQuaternion(tmpQuat);
+      w.rigidBody.setAngvel({ x: tmpOmega.x, y: tmpOmega.y, z: tmpOmega.z }, false);
+
+      // Physical orientation-dependent restitution on marine carpet over 3/4" plywood:
+      // Flat face (|upY| ≈ 1) compresses carpet pile softly (e_washer = 0.46 -> e_eff = 0.184)
+      // Sharp tilted edge (|upY| < 0.90) punches through 4mm carpet onto rigid plywood (e_washer = 0.72 -> e_eff = 0.288)
+      tmpUp.set(0, 1, 0).applyQuaternion(tmpQuat);
+      const flatness = Math.abs(tmpUp.y); // 1 = flat, 0 = vertical edge
+      const tiltFactor = THREE.MathUtils.clamp((0.99 - flatness) / 0.16, 0, 1);
+      const orientationRestitution = 0.46 + tiltFactor * 0.26;
+      w.collider.setRestitution(orientationRestitution);
     }
   }
 
@@ -339,12 +429,11 @@ export class PhysicsWorld {
       const w2 = this.washerByCollider.get(h2);
 
       if (w1 && w2) {
-        // Washer-on-washer steel clink!
         const v1 = w1.rigidBody.linvel();
         const v2 = w2.rigidBody.linvel();
         const rel = Math.hypot(v1.x - v2.x, v1.y - v2.y, v1.z - v2.z);
-        if (rel > 0.35) {
-          this.callbacks.onImpactSound?.('washer', Math.min(1, rel / 4.5));
+        if (rel > 0.3) {
+          this.callbacks.onImpactSound?.('washer', Math.min(1, rel / 4.2));
         }
         return;
       }
@@ -359,18 +448,22 @@ export class PhysicsWorld {
       const isWood = this.woodHandles.has(otherHandle);
       const isGround = otherHandle === this.groundHandle;
 
-      if (!washer.hasImpacted && (isDeck || isWood || isGround)) {
+      if (isGround) {
+        this.groundContactIds.add(washer.id);
+        // Grass blades / loose beach sand instantly kill coin-edge rolling!
+        washer.rigidBody.setLinearDamping(3.8);
+        washer.rigidBody.setAngularDamping(5.2);
+      } else if (!washer.hasImpacted && (isDeck || isWood)) {
         washer.hasImpacted = true;
-        // Ramp damping slightly once on surfaces so washers settle naturally instead of sliding forever
-        washer.rigidBody.setLinearDamping(0.45);
-        washer.rigidBody.setAngularDamping(1.1);
-
-        if (isDeck) {
-          this.applyFlatnessBounceModifier(washer);
-        }
+        // Modest post-impact damping so arcs look crisp & Coulomb friction brings the washer to rest naturally
+        washer.rigidBody.setLinearDamping(0.14);
+        washer.rigidBody.setAngularDamping(0.65);
+      }
+      if (!washer.hasImpacted && isGround) {
+        washer.hasImpacted = true;
       }
 
-      if (speed > 0.45) {
+      if (speed > 0.4) {
         if (isDeck) {
           this.callbacks.onImpactSound?.('carpet', Math.min(1, speed / 5.5));
         } else if (isWood) {
@@ -382,68 +475,10 @@ export class PhysicsWorld {
     });
   }
 
-  /**
-   * Authentic washer-toss physics secret:
-   * - Dead-flat frisbee release: soft predictable straight-line hop across the blue carpet.
-   * - Tilted/wobbly release: angled edge digs into carpet and kicks sideways unpredictably!
-   */
-  private applyFlatnessBounceModifier(washer: ActiveWasherBody): void {
-    const lv = washer.rigidBody.linvel();
-    const av = washer.rigidBody.angvel();
-
-    if (washer.flatnessError < 0.15) {
-      // Silky flat frisbee landing: preserve forward trajectory, soft predictable ~0.22m hop & skid!
-      washer.rigidBody.setLinvel(
-        {
-          x: lv.x * 0.34,
-          y: Math.min(Math.abs(lv.y) * 0.38, 0.56),
-          z: lv.z * 0.35,
-        },
-        true,
-      );
-      washer.rigidBody.setAngvel({ x: av.x * 0.2, y: av.y * 0.45, z: av.z * 0.2 }, true);
-    } else if (washer.flatnessError > 0.26) {
-      // Wobbly/tilted landing: edge kick throws the washer off-line and makes it tumble!
-      const severity = (washer.flatnessError - 0.26) / 0.74; // 0..1
-      const deterministicJitter = Math.sin(washer.id * 17.3 + washer.flatnessSigned * 9.1);
-      const sideKick =
-        (washer.flatnessSigned * 1.55 + deterministicJitter * 0.55) * severity;
-      const popUp = (0.45 + severity * 0.95) * (0.7 + Math.abs(deterministicJitter) * 0.3);
-
-      washer.rigidBody.setLinvel(
-        {
-          x: lv.x + sideKick,
-          y: Math.max(Math.abs(lv.y) * 0.5, 0.52) + popUp,
-          z: lv.z * (0.55 + severity * 0.25),
-        },
-        true,
-      );
-      washer.rigidBody.setAngvel(
-        {
-          x: av.x + sideKick * 7.5,
-          y: av.y * 0.4,
-          z: av.z - washer.flatnessSigned * 14 * severity,
-        },
-        true,
-      );
-    } else {
-      // Mid-quality ("Clean") landing: slight natural hop with minor drift
-      washer.rigidBody.setLinvel(
-        {
-          x: lv.x * 0.45 + washer.flatnessSigned * 0.24,
-          y: Math.min(Math.abs(lv.y) * 0.48, 0.82),
-          z: lv.z * 0.42,
-        },
-        true,
-      );
-    }
-  }
-
   private postStepWashers(dt: number): void {
     for (const w of this.washers) {
       w.age += dt;
 
-      // Instant hole-drop celebration trigger as soon as a washer drops below deck inside a hole!
       if (w.holeTriggered === 0) {
         const hole = this.detectHoleForWasher(w);
         if (hole !== 0) {
@@ -455,14 +490,28 @@ export class PhysicsWorld {
 
       if (w.settled) continue;
 
+      const pos = w.rigidBody.translation();
       const lv = w.rigidBody.linvel();
       const av = w.rigidBody.angvel();
       const linSpeed = Math.hypot(lv.x, lv.y, lv.z);
       const angSpeed = Math.hypot(av.x, av.y, av.z);
 
-      if (w.age > 0.65 && linSpeed < 0.08 && angSpeed < 0.35) {
+      // Gentle carpet-pile resistance on upright edge-rolling or slow settling on the board
+      if (w.hasImpacted && !this.groundContactIds.has(w.id)) {
+        const rot = w.rigidBody.rotation();
+        tmpQuat.set(rot.x, rot.y, rot.z, rot.w);
+        tmpUp.set(0, 1, 0).applyQuaternion(tmpQuat);
+        if (Math.abs(tmpUp.y) < 0.65 && pos.y < BOARD_HEIGHT + 0.05) {
+          // Carpet pile resists coin-like upright edge rolling
+          w.rigidBody.setAngularDamping(2.6);
+        } else if (linSpeed < 0.45 && pos.y < BOARD_HEIGHT + 0.03) {
+          w.rigidBody.setAngularDamping(1.5);
+        }
+      }
+
+      if (w.age > 0.65 && linSpeed < 0.06 && angSpeed < 0.35) {
         w.stillTime += dt;
-        if (w.stillTime >= 0.42) {
+        if (w.stillTime >= 0.38) {
           w.settled = true;
           w.rigidBody.sleep();
         }
@@ -470,8 +519,7 @@ export class PhysicsWorld {
         w.stillTime = 0;
       }
 
-      // Hard safety timeout so a washer stuck rolling in grass can never hang a turn
-      if (w.age > 5.2) {
+      if (w.age > 5.0) {
         w.settled = true;
         w.rigidBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
         w.rigidBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
@@ -480,44 +528,34 @@ export class PhysicsWorld {
     }
   }
 
-  /**
-   * Evaluates whether a washer has genuinely dropped into one of the 3 holes of its target board.
-   */
   public detectHoleForWasher(washer: ActiveWasherBody): HoleValue {
     const pos = washer.rigidBody.translation();
-    // Must have dropped below the carpet deck surface into the hollow interior
     if (pos.y > BOARD_HEIGHT - 0.022) return 0;
 
     const holes = getBoardHoleWorldPositions(washer.targetBoardSide);
     for (const hole of holes) {
       const dist = Math.hypot(pos.x - hole.x, pos.z - hole.z);
-      if (dist <= HOLE_RADIUS + 0.028) {
+      if (dist <= HOLE_RADIUS + 0.025) {
         return hole.value;
       }
     }
     return 0;
   }
 
-  /**
-   * Checks whether a washer is currently teetering right on a hole rim (used for subtle dramatic slow-mo!).
-   */
   public isWasherNearHoleRim(washer: ActiveWasherBody): boolean {
     if (washer.settled || !washer.hasImpacted || washer.holeTriggered !== 0) return false;
     const pos = washer.rigidBody.translation();
-    if (pos.y < BOARD_HEIGHT - 0.02 || pos.y > BOARD_HEIGHT + 0.09) return false;
+    if (pos.y < BOARD_HEIGHT - 0.02 || pos.y > BOARD_HEIGHT + 0.07) return false;
     const holes = getBoardHoleWorldPositions(washer.targetBoardSide);
     for (const hole of holes) {
       const dist = Math.hypot(pos.x - hole.x, pos.z - hole.z);
-      if (dist <= HOLE_RADIUS + 0.065) {
+      if (dist <= HOLE_RADIUS + 0.06) {
         return true;
       }
     }
     return false;
   }
 
-  /**
-   * Clears all washers from the physics world (called between half-rounds when switching sides).
-   */
   public clearAllWashers(scene: THREE.Scene): void {
     for (const w of this.washers) {
       scene.remove(w.mesh);
@@ -525,5 +563,6 @@ export class PhysicsWorld {
       this.world.removeRigidBody(w.rigidBody);
     }
     this.washers = [];
+    this.groundContactIds.clear();
   }
 }

@@ -10,7 +10,9 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@dgreenheck/ez-tree": "^1.1.0",
     "@dimforge/rapier3d-compat": "^0.14.0",
+    "postprocessing": "^6.39.6",
     "three": "^0.172.0"
   },
   "devDependencies": {

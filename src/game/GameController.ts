@@ -1,4 +1,14 @@
 import * as THREE from 'three';
+import {
+  BloomEffect,
+  EffectComposer,
+  EffectPass,
+  RenderPass,
+  SMAAEffect,
+  ToneMappingEffect,
+  ToneMappingMode,
+  VignetteEffect,
+} from 'postprocessing';
 import { SoundEngine } from '../audio/SoundEngine';
 import { computeAiThrow } from './AiPlayer';
 import {
@@ -15,10 +25,10 @@ import type {
   HoleValue,
   PlayerNames,
   TeamId,
-  ThemeId,
 } from './types';
 import { PhysicsWorld, type ActiveWasherBody } from '../physics/PhysicsWorld';
 import { AimIndicator } from '../scene/AimIndicator';
+import { loadAllHolyBoardAssets } from '../scene/AssetLoader';
 import { CameraRig } from '../scene/CameraRig';
 import { CharacterRoster } from '../scene/Characters';
 import { EnvironmentManager } from '../scene/EnvironmentManager';
@@ -52,6 +62,7 @@ interface ConfettiPiece {
 export class HolyBoardGame {
   private container: HTMLElement;
   private renderer!: THREE.WebGLRenderer;
+  private composer!: EffectComposer;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
 
@@ -70,9 +81,8 @@ export class HolyBoardGame {
   private mode: GameMode = 'ai';
   private difficulty: AiDifficulty = 'pro';
   private names: PlayerNames = {
-    birthdayName: '',
     blueP1: 'You',
-    blueP2: 'Buddy',
+    blueP2: 'Teammate',
     redP1: 'Rival 1',
     redP2: 'Rival 2',
   };
@@ -115,37 +125,21 @@ export class HolyBoardGame {
 
   constructor(container: HTMLElement) {
     this.container = container;
-    this.parseUrlBirthdayParams();
-  }
-
-  private parseUrlBirthdayParams(): void {
-    const params = new URLSearchParams(window.location.search);
-    const bday = (params.get('bday') || '').trim();
-    const p1 = (params.get('p1') || '').trim();
-    const p2 = (params.get('p2') || '').trim();
-    if (bday) {
-      this.names.birthdayName = bday;
-      this.names.blueP1 = p1 || bday;
-    } else if (p1) {
-      this.names.blueP1 = p1;
-    }
-    if (p2) {
-      this.names.blueP2 = p2;
-    }
   }
 
   public async init(): Promise<void> {
-    // 1. Renderer tuned for crisp 60fps mobile & desktop WebGL2
+    // 1. Renderer configured for pmndrs/postprocessing AgX + Selective Mipmap Bloom pipeline!
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: false, // SMAA in postprocessing handles crisp AA with HalfFloat HDR!
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isMobile = window.innerWidth < 768;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.6 : 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.1;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.NoToneMapping; // Handled once in EffectPass via AgX!
     this.container.appendChild(this.renderer.domElement);
 
     // 2. Scene & Camera
@@ -154,24 +148,47 @@ export class HolyBoardGame {
       54,
       window.innerWidth / window.innerHeight,
       0.06,
-      160,
+      180,
     );
     this.scene.add(this.camera);
 
     this.cameraRig = new CameraRig(this.camera);
     this.cameraRig.updateAspect(window.innerWidth, window.innerHeight);
 
-    // 3. Boards (modeled faithfully after the user's photo!)
-    this.southBoard = createHolyBoardMesh('south');
+    // 3. Load Real Poly Haven HDRIs, Photoscanned PBR Textures & 9 Sculpted Blender GLBs!
+    const assets = await loadAllHolyBoardAssets(this.renderer);
+
+    // 4. Post-Processing Pipeline: Selective Mipmap Bloom + AgX Filmic Tone Mapping + Vignette + SMAA!
+    this.composer = new EffectComposer(this.renderer, {
+      frameBufferType: THREE.HalfFloatType,
+    });
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.composer.addPass(
+      new EffectPass(
+        this.camera,
+        new BloomEffect({
+          mipmapBlur: true,
+          luminanceThreshold: 1.08,
+          luminanceSmoothing: 0.25,
+          intensity: 0.44,
+        }),
+        new ToneMappingEffect({ mode: ToneMappingMode.AGX }),
+        new VignetteEffect({ offset: 0.38, darkness: 0.26 }),
+        new SMAAEffect(),
+      ),
+    );
+
+    // 5. Boards (Real photoscanned plywood + woven royal-blue marine carpet + ground contact shadows!)
+    this.southBoard = createHolyBoardMesh('south', assets);
     this.southBoard.group.position.set(0, 0, SOUTH_BOARD_Z);
     this.scene.add(this.southBoard.group);
 
-    this.northBoard = createHolyBoardMesh('north');
+    this.northBoard = createHolyBoardMesh('north', assets);
     this.northBoard.group.position.set(0, 0, NORTH_BOARD_Z);
     this.scene.add(this.northBoard.group);
 
-    // 4. Four 3D Environments (Golden Hour, Sunny BBQ, Night Glow, Cottage Lakeside Bonfire!)
-    this.env = new EnvironmentManager(this.scene, this.renderer, {
+    // 6. Four Photorealistic 3D Environments (Real HDRIs, Water.js, ez-tree, Blender Hero Props & Bonfire!)
+    this.env = new EnvironmentManager(this.scene, assets, {
       onNightModeChanged: (isNight) => {
         this.southBoard.setNightGlow(isNight);
         this.northBoard.setNightGlow(isNight);
@@ -179,7 +196,7 @@ export class HolyBoardGame {
       },
     });
 
-    // 5. Real Rapier3D Physics World using exact 3-hole Trimesh board geometry
+    // 7. Real 240Hz Rapier3D Physics World using exact welded 3-hole Trimesh board geometry
     this.physics = new PhysicsWorld({
       onImpactSound: (kind, intensity) => this.sound.playImpact(kind, intensity),
       onHoleDrop: (boardSide, holeVal, team) => {
@@ -206,9 +223,9 @@ export class HolyBoardGame {
       },
     );
 
-    // 6. Characters, First-Person Hands & 3D Aim Indicator
-    this.characters = new CharacterRoster(this.scene);
-    this.fpvHands = new FirstPersonHands(this.camera);
+    // 8. Grounded Blender Characters, Sculpted Anatomical First-Person Hands & Subtle Aim Indicator
+    this.characters = new CharacterRoster(this.scene, assets);
+    this.fpvHands = new FirstPersonHands(this.camera, assets);
     this.fpvHands.updateViewport(this.camera);
     this.aimIndicator = new AimIndicator(this.scene);
 
@@ -218,6 +235,7 @@ export class HolyBoardGame {
       onSelectTheme: (theme) => {
         this.sound.unlock();
         this.env.applyTheme(theme);
+        this.physics.setGroundSurface(theme === 'cottage' ? 'sand' : 'grass');
         this.sound.setAmbientTheme(theme);
       },
       onSelectMode: (mode) => {
@@ -276,6 +294,7 @@ export class HolyBoardGame {
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.renderer.setSize(w, h);
+    this.composer.setSize(w, h);
     this.cameraRig.updateAspect(w, h);
     this.fpvHands.updateViewport(this.camera);
   }
@@ -292,7 +311,7 @@ export class HolyBoardGame {
   }
 
   private getBlueTeamLabel(): string {
-    return this.names.birthdayName ? `${this.names.birthdayName}'s Crew` : 'Blue Crew';
+    return 'Blue Crew';
   }
 
   private startNewMatch(): void {
@@ -583,7 +602,6 @@ export class HolyBoardGame {
         blueScore: this.scores.blue,
         redScore: this.scores.red,
         stats: this.stats,
-        birthdayName: this.names.birthdayName,
       });
       return;
     }
@@ -703,8 +721,8 @@ export class HolyBoardGame {
     }
     this.cameraRig.update(rawDt);
 
-    // 3. Render!
-    this.renderer.render(this.scene, this.camera);
+    // 3. Render through AgX + Selective Mipmap Bloom + SMAA EffectComposer!
+    this.composer.render(rawDt);
   }
 
   private updatePhase(dt: number): void {

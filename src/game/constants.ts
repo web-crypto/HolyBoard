@@ -19,13 +19,16 @@ export const NORTH_BOARD_Z = NORTH_FRONT_Z - BOARD_LENGTH / 2; // -2.52
 export const HOLE_SPACING = 0.35;
 
 /** Circular hole cutout radius (meters). */
-export const HOLE_RADIUS = 0.062;
+export const HOLE_RADIUS = 0.058;
 
-/** Washer physical dimensions (meters). */
-export const WASHER_OUTER_RADIUS = 0.039;
-export const WASHER_INNER_RADIUS = 0.0175;
-export const WASHER_HEIGHT = 0.013;
-export const WASHER_MASS = 0.115; // ~4 oz hefty coated steel washer
+/**
+ * Authentic flat machined/powder-coated steel washer dimensions (12.8:1 aspect ratio, ~0.22" thick):
+ * Matches ASME 1" USS flat washer proportions scaled harmoniously with the 4.5" board holes.
+ */
+export const WASHER_OUTER_RADIUS = 0.036; // 72 mm OD
+export const WASHER_INNER_RADIUS = 0.0145; // 29 mm ID (real 2.5 : 1.0 bore ratio)
+export const WASHER_HEIGHT = 0.0056; // 5.6 mm (~0.22", realistic flat steel washer — NOT a fat donut!)
+export const WASHER_MASS = 0.078; // 78 g (~2.75 oz heavy steel)
 
 /** Local Z offsets of the 3 holes relative to a board's center, ordered [1pt, 3pt, 5pt] for a throw arriving from the front edge. */
 export function getBoardHoleWorldPositions(boardSide: 'south' | 'north'): Array<{ value: 1 | 3 | 5; x: number; z: number }> {

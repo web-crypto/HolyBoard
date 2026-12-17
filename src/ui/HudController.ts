@@ -40,10 +40,6 @@ export class HudController {
   private rulesModal = document.getElementById('rules-modal')!;
   private aiBanner = document.getElementById('ai-banner')!;
 
-  // Title birthday banner
-  private bdayBanner = document.getElementById('bday-banner')!;
-  private bdayNameSpan = document.getElementById('bday-name')!;
-
   // Top scoreboard
   private blueNameEl = document.getElementById('hud-blue-name')!;
   private redNameEl = document.getElementById('hud-red-name')!;
@@ -140,7 +136,7 @@ export class HudController {
       this.rulesModal.classList.add('hidden');
     });
 
-    // Customize / Birthday modal
+    // Customize team names modal
     document.getElementById('btn-open-customize')?.addEventListener('click', () => {
       this.customizeModal.classList.remove('hidden');
     });
@@ -153,28 +149,12 @@ export class HudController {
       this.cb.onUpdateNames(names);
       this.customizeModal.classList.add('hidden');
     });
-    document.getElementById('btn-copy-bday-link')?.addEventListener('click', () => {
-      const names = this.readCustomNamesFromInputs();
-      this.applyPlayerNames(names);
-      this.cb.onUpdateNames(names);
-      const url = new URL(window.location.href);
-      if (names.birthdayName) url.searchParams.set('bday', names.birthdayName);
-      else url.searchParams.delete('bday');
-      url.searchParams.set('p1', names.blueP1);
-      url.searchParams.set('p2', names.blueP2);
-      const linkBtn = document.getElementById('btn-copy-bday-link')!;
-      navigator.clipboard?.writeText(url.toString()).catch(() => {});
-      const prev = linkBtn.textContent;
-      linkBtn.textContent = '✓ LINK COPIED!';
-      window.setTimeout(() => (linkBtn.textContent = prev), 1800);
-    });
   }
 
   private readCustomNamesFromInputs(): PlayerNames {
     const val = (id: string, fallback: string) =>
       ((document.getElementById(id) as HTMLInputElement | null)?.value || '').trim() || fallback;
     return {
-      birthdayName: ((document.getElementById('input-bday') as HTMLInputElement | null)?.value || '').trim(),
       blueP1: val('input-blue-p1', 'You'),
       blueP2: val('input-blue-p2', 'Teammate'),
       redP1: val('input-red-p1', 'Rival 1'),
@@ -187,7 +167,6 @@ export class HudController {
       const el = document.getElementById(id) as HTMLInputElement | null;
       if (el) el.value = v;
     };
-    set('input-bday', names.birthdayName);
     set('input-blue-p1', names.blueP1);
     set('input-blue-p2', names.blueP2);
     set('input-red-p1', names.redP1);
@@ -195,16 +174,8 @@ export class HudController {
     this.applyPlayerNames(names);
   }
 
-  public applyPlayerNames(names: PlayerNames): void {
-    if (names.birthdayName) {
-      this.bdayBanner.classList.remove('hidden');
-      this.bdayNameSpan.textContent = names.birthdayName.toUpperCase();
-    } else {
-      this.bdayBanner.classList.add('hidden');
-    }
-    this.blueNameEl.textContent = names.birthdayName
-      ? `${names.birthdayName}'s Crew`
-      : 'Blue Crew';
+  public applyPlayerNames(_names: PlayerNames): void {
+    this.blueNameEl.textContent = 'Blue Crew';
     this.redNameEl.textContent = 'Red Squad';
   }
 
@@ -335,7 +306,7 @@ export class HudController {
     } else if (step === 'flatness') {
       this.dockPromptEl.textContent = 'TAP ON GREEN LINE FOR FLAT FRISBEE TOSS!';
     } else {
-      this.dockPromptEl.textContent = 'NICE RELEASE...';
+      this.dockPromptEl.textContent = '';
     }
   }
 
@@ -441,7 +412,6 @@ export class HudController {
     blueScore: number;
     redScore: number;
     stats: { fivesSunk: number; perfectFlats: number; totalThrows: number };
-    birthdayName: string;
   }): void {
     const badge = document.getElementById('victory-badge')!;
     const title = document.getElementById('victory-title')!;
@@ -452,12 +422,7 @@ export class HudController {
       params.winReason === 'do-re-mi' ? '⚡ WALK-OFF DO-RE-MI!' : '🏆 21 ON THE DOT!';
     title.textContent = `${params.winnerLabel.toUpperCase()} WINS!`;
     title.className = `victory-title ${params.winner}`;
-
-    if (params.birthdayName && params.winner === 'blue') {
-      sub.textContent = `🎂 Happy Birthday ${params.birthdayName}! Champion of the HolyBoard!`;
-    } else {
-      sub.textContent = `Final Score: ${params.blueScore} – ${params.redScore}`;
-    }
+    sub.textContent = `Final Score: ${params.blueScore} – ${params.redScore}`;
 
     statsEl.innerHTML = `
       <div class="v-stat"><span>${params.stats.perfectFlats}</span><small>Perfect Flats</small></div>

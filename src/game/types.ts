@@ -49,7 +49,6 @@ export interface HalfRoundResolution {
 }
 
 export interface PlayerNames {
-  birthdayName: string;
   blueP1: string;
   blueP2: string;
   redP1: string;

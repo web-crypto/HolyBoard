@@ -10,16 +10,16 @@ import {
 import type { BoardSide, TeamId } from '../game/types';
 
 /**
- * 3D Diegetic Glowing Aim Arrow & Ground Trajectory Ribbon!
- * Projects cleanly from the throwing board's front edge toward the opposite board,
- * rotating left <-> right during Phase 1 (Aim) and locking in during Phases 2 & 3.
+ * Subtle, refined 3D Aiming Pointer:
+ * - Compact, semi-transparent directional dashes starting cleanly ahead of the thrower's hands & HUD
+ * - Crisp small arrowhead resting softly just in front of the target board
+ * - Never blocks the board, hands, or bottom HUD!
  */
 export class AimIndicator {
   public group = new THREE.Group();
   private pivot = new THREE.Group();
-  private chevrons: THREE.Mesh[] = [];
+  private dashes: THREE.Mesh[] = [];
   private arrowTip: THREE.Mesh;
-  private guideLine: THREE.Mesh;
   private mat: THREE.MeshBasicMaterial;
   private tipMat: THREE.MeshBasicMaterial;
 
@@ -31,59 +31,41 @@ export class AimIndicator {
     this.mat = new THREE.MeshBasicMaterial({
       color: TEAM_COLORS.blue.hex,
       transparent: true,
-      opacity: 0.78,
+      opacity: 0.42,
       side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
 
     this.tipMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.65,
       side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
 
-    // Sleek glowing center guide beam stretching toward the target board
-    const beamLen = THROW_GAP + 0.9;
-    this.guideLine = new THREE.Mesh(new THREE.PlaneGeometry(0.042, beamLen), this.mat);
-    this.guideLine.rotation.x = -Math.PI / 2;
-    this.guideLine.position.set(0, BOARD_HEIGHT + 0.035, -beamLen / 2 - 0.15);
-    this.pivot.add(this.guideLine);
-
-    // Animated forward-flowing chevrons along the aim line!
-    const chevShape = new THREE.Shape();
-    chevShape.moveTo(0, 0.1);
-    chevShape.lineTo(0.11, -0.04);
-    chevShape.lineTo(0.065, -0.04);
-    chevShape.lineTo(0, 0.04);
-    chevShape.lineTo(-0.065, -0.04);
-    chevShape.lineTo(-0.11, -0.04);
-    chevShape.closePath();
-
-    const chevGeo = new THREE.ShapeGeometry(chevShape);
-    chevGeo.rotateX(-Math.PI / 2);
+    // Subtle thin dashed markers starting 1.55m forward (well past the bottom HUD & hands!)
+    const dashGeo = new THREE.PlaneGeometry(0.014, 0.14);
+    dashGeo.rotateX(-Math.PI / 2);
 
     for (let i = 0; i < 6; i++) {
-      const m = new THREE.Mesh(chevGeo, this.mat);
-      m.position.set(0, BOARD_HEIGHT + 0.045, -(0.65 + i * 0.65));
+      const m = new THREE.Mesh(dashGeo, this.mat);
+      m.position.set(0, 0.03, -(1.55 + i * 0.36));
       this.pivot.add(m);
-      this.chevrons.push(m);
+      this.dashes.push(m);
     }
 
-    // Crisp floating arrowhead right in front of the target board
+    // Small refined arrowhead just in front of the target board edge
     const tipShape = new THREE.Shape();
-    tipShape.moveTo(0, 0.16);
-    tipShape.lineTo(0.13, -0.08);
-    tipShape.lineTo(0, -0.02);
-    tipShape.lineTo(-0.13, -0.08);
+    tipShape.moveTo(0, 0.075);
+    tipShape.lineTo(0.055, -0.035);
+    tipShape.lineTo(0, -0.01);
+    tipShape.lineTo(-0.055, -0.035);
     tipShape.closePath();
     const tipGeo = new THREE.ShapeGeometry(tipShape);
     tipGeo.rotateX(-Math.PI / 2);
     this.arrowTip = new THREE.Mesh(tipGeo, this.tipMat);
-    this.arrowTip.position.set(0, BOARD_HEIGHT + 0.055, -(THROW_GAP + 0.3));
+    this.arrowTip.position.set(0, BOARD_HEIGHT + 0.02, -(THROW_GAP - 0.08));
     this.pivot.add(this.arrowTip);
 
     this.group.visible = false;
@@ -94,27 +76,26 @@ export class AimIndicator {
     this.group.visible = visible;
     const frontZ = side === 'south' ? SOUTH_FRONT_Z : NORTH_FRONT_Z;
     this.group.position.set(0, 0, frontZ);
-    // South throws toward -Z (rotY = 0); North throws toward +Z (rotY = PI)
     this.group.rotation.y = side === 'south' ? 0 : Math.PI;
     this.mat.color.setHex(TEAM_COLORS[team].hex);
   }
 
   public setAim(aimNormalized: number, locked: boolean): void {
-    // aimNormalized +1 = right from thrower's perspective -> negative rotation around Y when facing -Z!
     this.pivot.rotation.y = -aimNormalized * MAX_AIM_ANGLE_RAD;
-    this.mat.opacity = locked ? 0.38 : 0.82;
-    this.tipMat.opacity = locked ? 0.42 : 0.94;
+    this.mat.opacity = locked ? 0.18 : 0.44;
+    this.tipMat.opacity = locked ? 0.25 : 0.68;
   }
 
   public update(dt: number): void {
     if (!this.group.visible) return;
     this.elapsed += dt;
-    const totalLen = 3.9;
-    this.chevrons.forEach((ch, idx) => {
-      const offset = ((idx / this.chevrons.length) + this.elapsed * 0.42) % 1;
-      ch.position.z = -(0.45 + offset * totalLen);
-      const scale = 0.75 + Math.sin(offset * Math.PI) * 0.45;
-      ch.scale.setScalar(scale);
+    const startZ = 1.55;
+    const span = THROW_GAP - 0.25 - startZ;
+    this.dashes.forEach((d, idx) => {
+      const offset = ((idx / this.dashes.length) + this.elapsed * 0.28) % 1;
+      d.position.z = -(startZ + offset * span);
+      const fade = Math.sin(offset * Math.PI);
+      d.scale.set(1, 1, 0.6 + fade * 0.5);
     });
   }
 }

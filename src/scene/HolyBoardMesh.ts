@@ -13,6 +13,7 @@ import {
   createPlywoodTextures,
   createRopeTextures,
 } from './textures';
+import type { HolyBoardAssets } from './AssetLoader';
 
 export interface HolyBoardBuild {
   group: THREE.Group;
@@ -49,7 +50,10 @@ function getSharedBoardTextures() {
  * - White braided nylon rope carry handle + steel transport latches
  * - Subtle recessed LED rings & clean side point badges (1 / 3 / 5)
  */
-export function createHolyBoardMesh(side: 'south' | 'north'): HolyBoardBuild {
+export function createHolyBoardMesh(
+  side: 'south' | 'north',
+  assets?: HolyBoardAssets,
+): HolyBoardBuild {
   const group = new THREE.Group();
   const { carpet, plywood, rope } = getSharedBoardTextures();
 
@@ -128,21 +132,39 @@ export function createHolyBoardMesh(side: 'south' | 'north'): HolyBoardBuild {
 
   const carpetMat = new THREE.MeshStandardMaterial({
     map: carpet.map,
-    normalMap: carpet.normalMap,
-    normalScale: new THREE.Vector2(1.15, 1.15),
-    roughnessMap: carpet.roughnessMap,
+    normalMap: assets?.textures.carpet.normalMap ?? carpet.normalMap,
+    normalScale: new THREE.Vector2(1.25, 1.25),
+    roughnessMap: assets?.textures.carpet.roughnessMap ?? carpet.roughnessMap,
     roughness: 0.94,
     metalness: 0.02,
   });
 
   const woodMat = new THREE.MeshStandardMaterial({
-    map: plywood.map,
-    normalMap: plywood.normalMap,
-    normalScale: new THREE.Vector2(0.7, 0.7),
-    roughnessMap: plywood.roughnessMap,
-    roughness: 0.76,
-    metalness: 0.03,
+    map: assets?.textures.plywood.map ?? plywood.map,
+    normalMap: assets?.textures.plywood.normalMap ?? plywood.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: assets?.textures.plywood.roughnessMap ?? plywood.roughnessMap,
+    roughness: 0.78,
+    metalness: 0.02,
   });
+
+  // Ground contact shadow decal right under the wooden box perimeter so board sits heavy on grass/sand!
+  if (assets) {
+    const boardShadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(BOARD_WIDTH + 0.28, BOARD_LENGTH + 0.28),
+      new THREE.MeshBasicMaterial({
+        map: assets.sprites.contactShadow,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+      }),
+    );
+    boardShadow.rotation.x = -Math.PI / 2;
+    boardShadow.position.y = 0.004;
+    group.add(boardShadow);
+  }
 
   const deckMesh = new THREE.Mesh(deckVisualGeo, [carpetMat, woodMat]);
   deckMesh.castShadow = true;
@@ -152,7 +174,8 @@ export function createHolyBoardMesh(side: 'south' | 'north'): HolyBoardBuild {
   // --- 2. Exposed raw plywood inner rims + subtle recessed LED rings inside each hole ---
   const rawPlyRimMat = new THREE.MeshStandardMaterial({
     color: 0xe6c89a,
-    map: plywood.map,
+    map: assets?.textures.plywood.map ?? plywood.map,
+    normalMap: assets?.textures.plywood.normalMap ?? plywood.normalMap,
     roughness: 0.78,
     metalness: 0.02,
     side: THREE.DoubleSide,
@@ -348,7 +371,7 @@ export function createHolyBoardMesh(side: 'south' | 'north'): HolyBoardBuild {
   const setNightGlow = (enabled: boolean) => {
     nightMode = enabled;
     ledMaterials.forEach((m) => {
-      m.emissiveIntensity = enabled ? 2.4 : 0.14;
+      m.emissiveIntensity = enabled ? 3.2 : 0.14;
     });
   };
 

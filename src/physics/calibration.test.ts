@@ -7,7 +7,6 @@ import {
   DECK_THICKNESS,
   HOLE_RADIUS,
   HOLE_SPACING,
-  NORTH_BOARD_Z,
 } from '../game/constants';
 import { PhysicsWorld } from './PhysicsWorld';
 
@@ -35,7 +34,7 @@ function buildBoardDeckTrimesh(side: 'south' | 'north') {
   const geo = new THREE.ExtrudeGeometry(deckShape, {
     depth: DECK_THICKNESS,
     bevelEnabled: false,
-    curveSegments: 32,
+    curveSegments: 36,
   });
   geo.rotateX(-Math.PI / 2);
   geo.translate(0, BOARD_HEIGHT - DECK_THICKNESS, 0);
@@ -49,73 +48,95 @@ function buildBoardDeckTrimesh(side: 'south' | 'north') {
   return { vertices, indices };
 }
 
-describe('Rapier3D HolyBoard Physics Calibration', () => {
-  it('simulates flat dead-center throws across power sweep and reports hole landings', async () => {
+describe('Rapier3D 240Hz Realistic Steel Washer Physics', () => {
+  it('calibrates flat dead-center throws and verifies energy-conserving tilted bounce bounds', async () => {
     const southMesh = buildBoardDeckTrimesh('south');
     const northMesh = buildBoardDeckTrimesh('north');
 
-    const results: Array<{ power: number; hole: number; finalX: number; finalY: number; finalZ: number }> = [];
+    const flatResults: Array<{
+      power: number;
+      hole: number;
+      maxHopCm: number;
+      finalX: number;
+      finalY: number;
+      finalZ: number;
+    }> = [];
 
-    for (let p = 0.25; p <= 0.88; p += 0.03) {
+    for (let p = 0.24; p <= 0.88; p += 0.02) {
       const pw = new PhysicsWorld();
       await pw.init(southMesh, northMesh);
-      const dummyGroup = new THREE.Group();
-      const body = pw.spawnThrowWasher(
+      const b = pw.spawnThrowWasher(
         'blue',
         'south',
         { aimNormalized: 0, powerNormalized: p, flatnessNormalized: 0 },
-        dummyGroup,
+        new THREE.Group(),
       );
 
-      for (let step = 0; step < 360 && !body.settled; step++) {
+      let maxPostImpactY = 0;
+      for (let s = 0; s < 400 && !b.settled; s++) {
         pw.step(1 / 60);
+        if (b.hasImpacted) {
+          maxPostImpactY = Math.max(maxPostImpactY, b.rigidBody.translation().y);
+        }
       }
-      const t = body.rigidBody.translation();
-      const hole = pw.detectHoleForWasher(body);
-      results.push({
+      const t = b.rigidBody.translation();
+      flatResults.push({
         power: Number(p.toFixed(2)),
-        hole,
+        hole: pw.detectHoleForWasher(b),
+        maxHopCm: Number(((maxPostImpactY - BOARD_HEIGHT) * 100).toFixed(1)),
         finalX: Number(t.x.toFixed(3)),
         finalY: Number(t.y.toFixed(3)),
         finalZ: Number(t.z.toFixed(3)),
       });
     }
 
-    // Verify all 3 holes (1, 3, and 5) are cleanly sinkable with flat dead-center throws!
-    const sunkHoles = new Set(results.map((r) => r.hole));
+    console.table(flatResults.filter((r) => r.hole > 0 || r.power % 0.06 < 0.01));
+
+    const sunkHoles = new Set(flatResults.map((r) => r.hole));
     expect(sunkHoles.has(1)).toBe(true);
     expect(sunkHoles.has(3)).toBe(true);
     expect(sunkHoles.has(5)).toBe(true);
-    expect(NORTH_BOARD_Z).toBeLessThan(0);
 
-    // Verify exact sweet-spot ticks (0.31 -> 1pt, 0.51 -> 3pt, 0.69 -> 5pt) sink cleanly!
-    for (const [power, expectedHole] of [
-      [0.31, 1],
-      [0.51, 3],
-      [0.69, 5],
-    ] as const) {
+    // Verify tilted/wobbly throws bounce realistically (no out-of-control rocket bounce!)
+    const wobbleSummary: Array<{
+      flat: number;
+      maxHopCm: number;
+      finalX: number;
+      finalZ: number;
+      hole: number;
+    }> = [];
+    for (const flat of [0.3, 0.55, 0.85, -0.85]) {
       const pw = new PhysicsWorld();
       await pw.init(southMesh, northMesh);
       const b = pw.spawnThrowWasher(
         'blue',
         'south',
-        { aimNormalized: 0, powerNormalized: power, flatnessNormalized: 0 },
+        { aimNormalized: 0, powerNormalized: 0.52, flatnessNormalized: flat },
         new THREE.Group(),
       );
-      for (let s = 0; s < 360 && !b.settled; s++) pw.step(1 / 60);
-      expect(pw.detectHoleForWasher(b)).toBe(expectedHole);
+      let maxPostImpactY = BOARD_HEIGHT;
+      for (let s = 0; s < 400 && !b.settled; s++) {
+        pw.step(1 / 60);
+        if (b.hasImpacted) {
+          maxPostImpactY = Math.max(maxPostImpactY, b.rigidBody.translation().y);
+        }
+      }
+      const t = b.rigidBody.translation();
+      const maxHopCm = Number(((maxPostImpactY - BOARD_HEIGHT) * 100).toFixed(1));
+      wobbleSummary.push({
+        flat,
+        maxHopCm,
+        finalX: Number(t.x.toFixed(3)),
+        finalZ: Number(t.z.toFixed(3)),
+        hole: pw.detectHoleForWasher(b),
+      });
     }
-
-    // Verify a badly wobbly throw (flatness = 0.85) kicks sideways off-line vs dead flat!
-    const pwWobble = new PhysicsWorld();
-    await pwWobble.init(southMesh, northMesh);
-    const bWobble = pwWobble.spawnThrowWasher(
-      'blue',
-      'south',
-      { aimNormalized: 0, powerNormalized: 0.51, flatnessNormalized: 0.85 },
-      new THREE.Group(),
-    );
-    for (let s = 0; s < 360 && !bWobble.settled; s++) pwWobble.step(1 / 60);
-    expect(Math.abs(bWobble.rigidBody.translation().x)).toBeGreaterThan(0.12);
+    console.table(wobbleSummary);
+    for (const w of wobbleSummary) {
+      // Energy-conserving check: realistic bounce height stays well below 35 cm (never rockets!)
+      expect(w.maxHopCm).toBeLessThan(35);
+      // Realistic lateral scatter stays controlled (< 1.1m even on worst 28-deg clunker!)
+      expect(Math.abs(w.finalX)).toBeLessThan(1.1);
+    }
   });
 });

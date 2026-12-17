@@ -5,9 +5,9 @@ import type { AiDifficulty, HoleValue, ThrowInput } from './types';
  * Matches PhysicsWorld.computeThrowKinematics calibration!
  */
 export const HOLE_TARGET_POWER: Record<1 | 3 | 5, number> = {
-  1: 0.31,
-  3: 0.51,
-  5: 0.69,
+  1: 0.33,
+  3: 0.49,
+  5: 0.7,
 };
 
 function gaussianRandom(): number {

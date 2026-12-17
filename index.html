@@ -7,6 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
     <meta name="theme-color" content="#0d1b36" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="HolyBoard" />
@@ -30,9 +31,6 @@
     <!-- TITLE SCREEN OVERLAY (over live 3D yard / bonfire beach!) -->
     <section id="title-screen" class="overlay-screen">
       <div class="title-top">
-        <div id="bday-banner" class="bday-banner hidden">
-          🎂 HAPPY BIRTHDAY <span id="bday-name">BUDDY</span>! 🎉
-        </div>
         <div class="logo-lockup">
           <div class="logo-eyebrow">3-HOLE WASHER TOSS · 2v2</div>
           <h1 class="logo-title">HOLY<span>BOARD</span></h1>
@@ -73,7 +71,7 @@
         <button id="btn-play" class="btn-primary">PLAY MATCH</button>
 
         <div class="title-footer-row">
-          <button id="btn-open-customize" class="btn-ghost">🎂 Birthday &amp; Names</button>
+          <button id="btn-open-customize" class="btn-ghost">👥 Team Names</button>
           <button id="btn-open-rules" class="btn-ghost">📖 Rules</button>
         </div>
       </div>
@@ -127,10 +125,10 @@
       <div id="power-wrap" class="power-wrap glass hidden">
         <div class="power-title">PWR</div>
         <div class="power-track">
-          <!-- Empirically calibrated Rapier3D sweet-spot markers for 1, 3, and 5 pt holes -->
-          <div class="power-tick" style="bottom: 69%"><span>5</span></div>
-          <div class="power-tick" style="bottom: 51%"><span>3</span></div>
-          <div class="power-tick" style="bottom: 31%"><span>1</span></div>
+          <!-- Empirically calibrated 240Hz Rapier3D sweet-spot markers for 1, 3, and 5 pt holes -->
+          <div class="power-tick" style="bottom: 70%"><span>5</span></div>
+          <div class="power-tick" style="bottom: 49%"><span>3</span></div>
+          <div class="power-tick" style="bottom: 33%"><span>1</span></div>
           <div id="power-fill" class="power-fill"></div>
           <div id="power-knob" class="power-knob"></div>
         </div>
@@ -201,28 +199,21 @@
       </div>
     </div>
 
-    <!-- BIRTHDAY & NAMES CUSTOMIZE MODAL -->
+    <!-- TEAM NAMES CUSTOMIZE MODAL -->
     <div id="customize-modal" class="modal-backdrop hidden">
       <div class="modal-card glass wide">
         <div class="modal-header-row">
-          <h2>🎂 Birthday &amp; Teams</h2>
+          <h2>👥 Player Names</h2>
           <button id="btn-close-customize" class="icon-btn">✕</button>
         </div>
-        <p class="modal-sub small">
-          Personalize the game for your buddy and copy a ready-to-share birthday link!
-        </p>
         <div class="form-grid">
-          <label class="field full">
-            <span>Birthday VIP Name (optional)</span>
-            <input id="input-bday" type="text" placeholder="e.g. Jake" maxlength="18" />
-          </label>
           <label class="field">
             <span>Blue Side 1</span>
             <input id="input-blue-p1" type="text" value="You" maxlength="16" />
           </label>
           <label class="field">
             <span>Blue Side 2</span>
-            <input id="input-blue-p2" type="text" value="Buddy" maxlength="16" />
+            <input id="input-blue-p2" type="text" value="Teammate" maxlength="16" />
           </label>
           <label class="field">
             <span>Red Side 1</span>
@@ -235,7 +226,6 @@
         </div>
         <div class="modal-btn-row">
           <button id="btn-save-names" class="btn-primary">SAVE</button>
-          <button id="btn-copy-bday-link" class="btn-ghost">🔗 Copy B-Day Link</button>
         </div>
       </div>
     </div>
