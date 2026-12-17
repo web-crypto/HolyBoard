@@ -1,0 +1,2 @@
+# Exclude raw Blender source textures (already embedded inside garage_room.glb)
+assets/garage/textures/
