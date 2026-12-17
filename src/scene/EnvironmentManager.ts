@@ -9,6 +9,14 @@ import {
 } from '../game/constants';
 import type { ThemeId } from '../game/types';
 import type { HolyBoardAssets } from './AssetLoader';
+import { GarageEnvironment } from './environments/GarageEnvironment';
+import type {
+  CameraBounds,
+  EnvironmentSettingModule,
+  PostProcessingPreset,
+  RoomWallBounds,
+  SettingMetadata,
+} from './environments/types';
 
 interface SmokeParticle {
   sprite: THREE.Sprite;
@@ -48,7 +56,72 @@ interface EmberParticle {
 
 export interface EnvironmentUpdateCallbacks {
   onNightModeChanged?: (isNight: boolean) => void;
+  onSettingChanged?: (meta: SettingMetadata) => void;
 }
+
+const OUTDOOR_POST_PRESET: PostProcessingPreset = {
+  toneMappingExposure: 1.0,
+  bloomThreshold: 1.08,
+  bloomSmoothing: 0.25,
+  bloomIntensity: 0.44,
+  vignetteOffset: 0.38,
+  vignetteDarkness: 0.26,
+};
+
+const OUTDOOR_SETTING_METADATA: Record<Exclude<ThemeId, 'garage'>, SettingMetadata> = {
+  golden: {
+    id: 'golden',
+    label: 'Golden Hour',
+    icon: '🌅',
+    isEnclosed: false,
+    isNightGlow: false,
+    groundSurface: 'grass',
+    ambientAudio: 'golden',
+    cameraBounds: null,
+    roomWalls: null,
+    impactDustStyle: 'grass',
+    postProcessing: OUTDOOR_POST_PRESET,
+  },
+  sunny: {
+    id: 'sunny',
+    label: 'Sunny BBQ',
+    icon: '☀️',
+    isEnclosed: false,
+    isNightGlow: false,
+    groundSurface: 'grass',
+    ambientAudio: 'sunny',
+    cameraBounds: null,
+    roomWalls: null,
+    impactDustStyle: 'grass',
+    postProcessing: OUTDOOR_POST_PRESET,
+  },
+  night: {
+    id: 'night',
+    label: 'Night Glow',
+    icon: '🌙',
+    isEnclosed: false,
+    isNightGlow: true,
+    groundSurface: 'grass',
+    ambientAudio: 'night',
+    cameraBounds: null,
+    roomWalls: null,
+    impactDustStyle: 'grass_night',
+    postProcessing: OUTDOOR_POST_PRESET,
+  },
+  cottage: {
+    id: 'cottage',
+    label: 'Cottage Beach',
+    icon: '🔥',
+    isEnclosed: false,
+    isNightGlow: false,
+    groundSurface: 'sand',
+    ambientAudio: 'cottage',
+    cameraBounds: null,
+    roomWalls: null,
+    impactDustStyle: 'sand',
+    postProcessing: OUTDOOR_POST_PRESET,
+  },
+};
 
 const WATER_LEVEL = -0.14;
 const BONFIRE_POS = new THREE.Vector3(-0.92, 0, -4.65);
@@ -101,7 +174,20 @@ export function getCottageTerrainHeight(x: number, z: number): number {
   const waterDip = Math.max(rightDrop, shieldedNorthDrop);
   const dipH = waterDip > 0 ? -waterDip * waterDip * 1.35 : 0;
 
-  return Math.max(bluffH, southBermH) + dipH;
+  const baseHeight = Math.max(bluffH, southBermH) + dipH;
+
+  // Smooth level building pad around the timber cottage & front porch stairs (x ∈ [-13.5, -5.6], z ∈ [-5.2, +2.0])
+  // at y = 0.22, blending smoothly outward over 2.0 m so foundation & bottom step sit 100% embedded flush!
+  const padDx = x < -13.5 ? -13.5 - x : x > -5.6 ? x - -5.6 : 0;
+  const padDz = z < -5.2 ? -5.2 - z : z > 2.0 ? z - 2.0 : 0;
+  const padDist = Math.hypot(padDx, padDz);
+  if (padDist < 2.0) {
+    const t = padDist / 2.0;
+    const smooth = t * t * (3.0 - 2.0 * t);
+    return 0.22 * (1.0 - smooth) + baseHeight * smooth;
+  }
+
+  return baseHeight;
 }
 
 export class EnvironmentManager {
@@ -109,7 +195,11 @@ export class EnvironmentManager {
   private assets: HolyBoardAssets;
   private callbacks: EnvironmentUpdateCallbacks;
 
-  public currentTheme: ThemeId = 'golden';
+  public currentTheme: ThemeId = 'garage';
+
+  // Extensible setting registry (Garage Man Cave + future real-world hangout spots)
+  private registeredModules = new Map<ThemeId, EnvironmentSettingModule>();
+  private activeModule: EnvironmentSettingModule | null = null;
 
   // Core lighting
   private sunLight: THREE.DirectionalLight;
@@ -199,11 +289,40 @@ export class EnvironmentManager {
     this.scene.add(this.backyardGroup);
     this.scene.add(this.cottageGroup);
 
-    this.applyTheme('golden');
+    // Register self-contained real-world hangout setting modules (default primary setting: The Man Cave!)
+    this.registerSetting(new GarageEnvironment(assets));
+
+    this.applyTheme('garage');
   }
 
-  /** Returns exact ground Y at (x, z) for active theme (0 on backyard lawn, real beach height on cottage). */
+  /** Registers an extensible EnvironmentSettingModule (e.g., Garage Man Cave, Basement Bar, Pub). */
+  public registerSetting(module: EnvironmentSettingModule): void {
+    if (!module.root.parent) {
+      this.scene.add(module.root);
+    }
+    for (const theme of module.supportedThemes) {
+      this.registeredModules.set(theme, module);
+    }
+  }
+
+  public getSettingMetadata(theme: ThemeId = this.currentTheme): SettingMetadata {
+    const mod = this.registeredModules.get(theme);
+    if (mod) return mod.getMetadata(theme);
+    return OUTDOOR_SETTING_METADATA[theme as Exclude<ThemeId, 'garage'>] ?? OUTDOOR_SETTING_METADATA.golden;
+  }
+
+  public getCameraBounds(theme: ThemeId = this.currentTheme): CameraBounds | null {
+    return this.getSettingMetadata(theme).cameraBounds;
+  }
+
+  public getRoomWalls(theme: ThemeId = this.currentTheme): RoomWallBounds | null {
+    return this.getSettingMetadata(theme).roomWalls;
+  }
+
+  /** Returns exact ground Y at (x, z) for active theme (0 in garage/backyard, real beach height on cottage). */
   public getGroundHeight(x: number, z: number): number {
+    const mod = this.registeredModules.get(this.currentTheme);
+    if (mod) return mod.getGroundHeight(x, z);
     return this.currentTheme === 'cottage' ? getCottageTerrainHeight(x, z) : 0;
   }
 
@@ -1299,12 +1418,11 @@ export class EnvironmentManager {
     this.cottageGroup.add(beachCooler);
     this.addContactShadow(this.cottageGroup, -2.45, 0, 1.65, 0.95, 0.65, 0.5);
 
-    // 8. BLENDER-SCULPTED TIMBER COTTAGE CABIN (cleanly set back on pine bluff — zero camera orbit or stair clip!)
+    // 8. BLENDER-SCULPTED TIMBER COTTAGE CABIN (cleanly set on level pad y=0.22 -> embedded flush at y=0.14!)
     const cottage = this.assets.models.cottage.clone(true);
     const cotX = -10.1;
     const cotZ = -1.6;
-    const cotY = getCottageTerrainHeight(cotX, cotZ);
-    cottage.position.set(cotX, cotY - 0.18, cotZ);
+    cottage.position.set(cotX, 0.14, cotZ);
     cottage.rotation.y = 0.28;
     cottage.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
@@ -1317,14 +1435,14 @@ export class EnvironmentManager {
     });
     this.cottageGroup.add(cottage);
 
-    // 9. LUSH DENSE LOWER-BRANCHED EVERGREEN SHORELINE FOREST + OVERLAPPING EVERGREEN BUSHES (ZERO bare trunks on sand!)
+    // 9. LUSH UPRIGHT NORTHERN EVERGREEN SHORELINE FOREST + OVERLAPPING EVERGREEN BUSHES
     const pineSm = this.createEzTreeArchetype('Pine Small', 7.4, 4096, (t) => {
-      t.options.branch.start[1] = 0.03; // lush low boughs sweep right down into the mossy slope!
+      t.options.branch.start[1] = 0.24; // clean upright northern pine silhouette!
       t.options.leaves.size = 1.24;
       t.options.leaves.tint = 0x769c72;
     });
     const pineMd = this.createEzTreeArchetype('Pine Medium', 9.5, 5120, (t) => {
-      t.options.branch.start[1] = 0.04;
+      t.options.branch.start[1] = 0.28;
       t.options.leaves.size = 1.28;
       t.options.leaves.tint = 0x658a64;
     });
@@ -1453,6 +1571,8 @@ export class EnvironmentManager {
         const td = 0.35 + Math.pow(fRand(), 0.75) * 1.85;
         const tx = px + Math.cos(ta) * td;
         const tz = pz + Math.sin(ta) * td;
+        // Keep a wide clean perimeter around the cottage front steps (zero pale grass spikes in front of cabin!)
+        if (tx > -7.2 && Math.abs(tz + 1.6) < 3.5) continue;
         forestTuftTransforms.push({
           x: tx,
           y: getCottageTerrainHeight(tx, tz) - 0.01,
@@ -1470,8 +1590,8 @@ export class EnvironmentManager {
       const isSouth = t >= 95;
       const tx = isSouth ? -8.0 + fRand() * 10.2 : -11.4 + fRand() * 5.6;
       const tz = isSouth ? 6.9 + fRand() * 4.2 : -6.6 + fRand() * 14.5;
-      // Keep the sandy path immediately in front of the cottage porch stairs clean
-      if (!isSouth && tx > -6.6 && Math.abs(tz + 1.6) < 3.0) continue;
+      // Keep the sandy path & front yard within 3.5m of the cottage porch stairs completely clean!
+      if (!isSouth && tx > -7.2 && Math.abs(tz + 1.6) < 3.5) continue;
       const ty = getCottageTerrainHeight(tx, tz);
       if (ty < WATER_LEVEL + 0.14) continue;
       forestTuftTransforms.push({
@@ -1822,10 +1942,53 @@ export class EnvironmentManager {
   }
 
   /**
-   * Switches seamlessly between all 4 photorealistic themes with real Poly Haven HDRI skies & IBL!
+   * Switches seamlessly between The Man Cave garage & all 4 outdoor themes!
    */
   public applyTheme(theme: ThemeId): void {
     this.currentTheme = theme;
+
+    // Deactivate previously active extensible setting module if changing away
+    const nextModule = this.registeredModules.get(theme) ?? null;
+    if (this.activeModule && this.activeModule !== nextModule) {
+      this.activeModule.deactivate();
+    }
+    this.activeModule = nextModule;
+
+    const meta = this.getSettingMetadata(theme);
+
+    if (nextModule) {
+      this.backyardGroup.visible = false;
+      this.cottageGroup.visible = false;
+      this.stringLights.forEach((l) => (l.intensity = 0));
+
+      nextModule.activate(theme, {
+        scene: this.scene,
+        assets: this.assets,
+        sunLight: this.sunLight,
+        hemiLight: this.hemiLight,
+        fillLight: this.fillLight,
+        bonfireLight: this.bonfireLight,
+        porchLight: this.porchLight,
+      });
+
+      this.callbacks.onNightModeChanged?.(meta.isNightGlow);
+      this.callbacks.onSettingChanged?.(meta);
+      return;
+    }
+
+    // Restore outdoor shadow frustum & fill light position when leaving an enclosed indoor setting
+    const outdoorShadowExtent = 7.4;
+    this.sunLight.shadow.camera.near = 1;
+    this.sunLight.shadow.camera.far = 34;
+    this.sunLight.shadow.camera.left = -outdoorShadowExtent;
+    this.sunLight.shadow.camera.right = outdoorShadowExtent;
+    this.sunLight.shadow.camera.top = outdoorShadowExtent;
+    this.sunLight.shadow.camera.bottom = -outdoorShadowExtent;
+    this.sunLight.shadow.bias = -0.00025;
+    this.sunLight.shadow.normalBias = 0.016;
+    this.sunLight.shadow.camera.updateProjectionMatrix();
+    this.fillLight.position.set(-7, 6, 7);
+
     const isCottage = theme === 'cottage';
     const isNight = theme === 'night';
 
@@ -1920,11 +2083,19 @@ export class EnvironmentManager {
       this.scene.fog = new THREE.FogExp2(0x322a48, 0.0064);
     }
 
-    this.callbacks.onNightModeChanged?.(isNight);
+    this.callbacks.onNightModeChanged?.(meta.isNightGlow);
+    this.callbacks.onSettingChanged?.(meta);
   }
 
   public update(dt: number): void {
     this.elapsed += dt;
+
+    // Delegate cleanly to active extensible setting module (e.g. Garage Man Cave) & skip outdoor-only work!
+    if (this.activeModule) {
+      this.activeModule.update(dt, this.elapsed, this.currentTheme);
+      return;
+    }
+
     this.grassUniformTime.value = this.elapsed;
     this.sunnySkyTime.value = this.elapsed;
 

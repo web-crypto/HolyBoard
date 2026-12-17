@@ -1,0 +1,71 @@
+{
+  "version": 2,
+  "lightMapFile": "garage_lightmap.webp",
+  "aoMapFile": "garage_ao.webp",
+  "envHdrFile": "garage_env.hdr",
+  "pongEnvFile": "garage_pong_env.hdr",
+  "glbFile": "garage_room.glb",
+  "lightMapSoftKneeK": 4.0,
+  "lightMapSoftKneeStart": 3.4,
+  "lightMapIntensity": 3.4,
+  "aoMapIntensity": 0.78,
+  "aoDistanceMeters": 0.45,
+  "lightMapChannel": 1,
+  "aoMapChannel": 1,
+  "flipY": false,
+  "lightMapColorSpace": "srgb",
+  "lightMapResolution": [
+    2048,
+    2048
+  ],
+  "aoMapResolution": [
+    1024,
+    1024
+  ],
+  "envHdrResolution": [
+    1024,
+    512
+  ],
+  "pongEnvHdrResolution": [
+    512,
+    256
+  ],
+  "cyclesSamples": 224,
+  "roomBounds": {
+    "minX": -2.85,
+    "maxX": 3.55,
+    "minY": 0.0,
+    "maxY": 2.88,
+    "minZ": -4.25,
+    "maxZ": 4.25
+  },
+  "namedMaterials": {
+    "emissive": [
+      "BulbEmissive",
+      "FridgeGlow",
+      "FridgeGlow_LED",
+      "ArcadeScreenGlow",
+      "ArcadeMarqueeGlow",
+      "GarageDoorWindow",
+      "RedCupShade",
+      "WhiteCupShade"
+    ],
+    "glass": [
+      "FridgeGlass",
+      "CrtGlass"
+    ],
+    "gloss": [
+      "PongTableGloss"
+    ]
+  },
+  "irradianceStats": {
+    "p10": 0.0020725242327898743,
+    "p50": 0.14254358410835266,
+    "p90": 0.5566650629043579,
+    "p95": 0.8330575823783872,
+    "p99": 2.6017338657379163,
+    "max": 27.94064712524414,
+    "rawMaxBeforeDenoise": 27.979036331176758,
+    "coverageFrac": 0.5353314876556396
+  }
+}

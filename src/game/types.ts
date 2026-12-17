@@ -3,7 +3,8 @@ export type BoardSide = 'south' | 'north';
 export type HoleValue = 0 | 1 | 3 | 5;
 export type GameMode = 'ai' | 'pvp';
 export type AiDifficulty = 'chill' | 'pro' | 'legend';
-export type ThemeId = 'golden' | 'sunny' | 'night' | 'cottage';
+export type ThemeId = 'garage' | 'golden' | 'sunny' | 'night' | 'cottage';
+export type GroundSurface = 'grass' | 'sand' | 'carpet';
 export type ThrowArc = 'low' | 'mid' | 'high';
 
 export interface DoReMiResult {

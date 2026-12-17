@@ -226,6 +226,44 @@ body,
   gap: 5px;
 }
 
+.pill-btn.featured-setting {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 11px;
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  background: rgba(255, 200, 110, 0.09);
+  border-color: rgba(255, 204, 128, 0.28);
+}
+
+.pill-btn.featured-setting.active {
+  background: linear-gradient(135deg, rgba(255, 166, 68, 0.36) 0%, rgba(64, 232, 255, 0.28) 100%);
+  border-color: rgba(126, 236, 255, 0.92);
+  box-shadow:
+    0 0 18px rgba(72, 224, 255, 0.28),
+    inset 0 0 12px rgba(255, 186, 86, 0.16);
+}
+
+.setting-badge {
+  font-size: 0.56rem;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 206, 102, 0.2);
+  border: 1px solid rgba(255, 214, 122, 0.55);
+  color: #ffe8ad;
+}
+
+.pill-btn.featured-setting.active .setting-badge {
+  background: rgba(96, 238, 255, 0.24);
+  border-color: rgba(146, 245, 255, 0.78);
+  color: #e4fcff;
+}
+
 .seg-row {
   display: flex;
   gap: 6px;
@@ -321,6 +359,11 @@ body,
   .pill-btn {
     padding: 6px 7px;
     font-size: 0.76rem;
+  }
+
+  .pill-btn.featured-setting {
+    padding: 7px 10px;
+    font-size: 0.79rem;
   }
 
   .title-card .btn-primary {

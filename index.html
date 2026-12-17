@@ -28,7 +28,7 @@
       </div>
     </div>
 
-    <!-- TITLE SCREEN OVERLAY (over live 3D yard / bonfire beach!) -->
+    <!-- TITLE SCREEN OVERLAY (over live 3D Man Cave / yard / bonfire beach!) -->
     <section id="title-screen" class="overlay-screen">
       <div class="title-top">
         <div class="logo-lockup">
@@ -38,11 +38,15 @@
       </div>
 
       <div class="title-card glass">
-        <!-- Environment Theme Switcher (All 4 Live 3D Themes!) -->
+        <!-- Extensible Setting & Vibe Switcher (Featured Man Cave + 4 Outdoor Vibes!) -->
         <div class="setting-group">
-          <div class="setting-label">CHOOSE YOUR VIBE</div>
+          <div class="setting-label">CHOOSE YOUR SETTING</div>
+          <button class="pill-btn featured-setting active" data-theme="garage">
+            <span class="fs-name">🍺 The Man Cave</span>
+            <span class="setting-badge">GARAGE</span>
+          </button>
           <div class="theme-grid">
-            <button class="pill-btn active" data-theme="golden">🌅 Golden Hour</button>
+            <button class="pill-btn" data-theme="golden">🌅 Golden Hour</button>
             <button class="pill-btn" data-theme="sunny">☀️ Sunny BBQ</button>
             <button class="pill-btn" data-theme="night">🌙 Night Glow</button>
             <button class="pill-btn" data-theme="cottage">🔥 Cottage Beach</button>
@@ -93,7 +97,7 @@
           <div class="score-center">
             <div class="target-tag">TO 21</div>
             <div class="hud-icon-row">
-              <button id="btn-cycle-theme" class="icon-btn" title="Switch Theme">🌅</button>
+              <button id="btn-cycle-theme" class="icon-btn" title="Switch Setting">🍺</button>
               <button id="btn-mute" class="icon-btn" title="Mute / Unmute">🔊</button>
               <button id="btn-home" class="icon-btn" title="Main Menu">⌂</button>
             </div>

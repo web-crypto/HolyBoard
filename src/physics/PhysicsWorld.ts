@@ -25,7 +25,15 @@ import {
   WASHER_OUTER_RADIUS,
   getBoardHoleWorldPositions,
 } from '../game/constants';
-import type { BoardSide, HoleValue, TeamId, ThrowArc, ThrowInput } from '../game/types';
+import type {
+  BoardSide,
+  GroundSurface,
+  HoleValue,
+  TeamId,
+  ThrowArc,
+  ThrowInput,
+} from '../game/types';
+import type { RoomWallBounds } from '../scene/environments/types';
 
 export interface ActiveWasherBody {
   id: number;
@@ -138,6 +146,9 @@ export class PhysicsWorld {
 
   private groundCollider!: RAPIER.Collider;
   private groundHandle = -1;
+  private groundSurface: GroundSurface = 'grass';
+  private roomWallBody: RAPIER.RigidBody | null = null;
+  private roomWallHandles = new Set<number>();
   private deckHandles = new Set<number>();
   private woodHandles = new Set<number>();
   private cupHandles = new Set<number>();
@@ -194,16 +205,73 @@ export class PhysicsWorld {
     this.addBoardColliders(NORTH_BOARD_Z, canonicalDeck, false);
   }
 
-  /** Adjusts ground bounce/friction between backyard lawn grass and lakeside beach sand! */
-  public setGroundSurface(surface: 'grass' | 'sand'): void {
+  /** Adjusts ground bounce/friction across backyard lawn grass, lakeside beach sand, and indoor garage carpet! */
+  public setGroundSurface(surface: GroundSurface): void {
+    this.groundSurface = surface;
     if (!this.groundCollider) return;
     if (surface === 'sand') {
       this.groundCollider.setFriction(1.05);
       this.groundCollider.setRestitution(0.04);
+    } else if (surface === 'carpet') {
+      // Low-pile residential garage carpet over concrete slab: crisp short skid + concrete-under-rug bounce!
+      this.groundCollider.setFriction(0.86);
+      this.groundCollider.setRestitution(0.14);
     } else {
       this.groundCollider.setFriction(0.92);
       this.groundCollider.setRestitution(0.08);
     }
+  }
+
+  /**
+   * Toggles 4 fixed interior room-wall colliders for enclosed indoor venues (e.g., The Man Cave garage)
+   * so wild misses rebound off the drywall realistically instead of flying out of the room!
+   * Pass null for open outdoor settings.
+   */
+  public setRoomWalls(bounds: RoomWallBounds | null): void {
+    if (!this.world) return;
+    if (this.roomWallBody) {
+      this.world.removeRigidBody(this.roomWallBody);
+      this.roomWallBody = null;
+      this.roomWallHandles.clear();
+    }
+    if (!bounds) return;
+
+    const wallThick = 0.2;
+    const halfThick = wallThick / 2;
+    const wallH = Math.max(2.6, bounds.ceilingY + 0.4);
+    const halfH = wallH / 2;
+    const centerX = (bounds.minX + bounds.maxX) / 2;
+    const centerZ = (bounds.minZ + bounds.maxZ) / 2;
+    const halfW = (bounds.maxX - bounds.minX) / 2 + wallThick;
+    const halfD = (bounds.maxZ - bounds.minZ) / 2 + wallThick;
+
+    const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+    const specs: Array<[number, number, number, number, number, number]> = [
+      // West wall (interior face at bounds.minX)
+      [halfThick, halfH, halfD, bounds.minX - halfThick, halfH, centerZ],
+      // East wall (interior face at bounds.maxX)
+      [halfThick, halfH, halfD, bounds.maxX + halfThick, halfH, centerZ],
+      // North wall (interior face at bounds.minZ)
+      [halfW, halfH, halfThick, centerX, halfH, bounds.minZ - halfThick],
+      // South wall (interior face at bounds.maxZ)
+      [halfW, halfH, halfThick, centerX, halfH, bounds.maxZ + halfThick],
+    ];
+
+    for (const [hx, hy, hz, tx, ty, tz] of specs) {
+      const col = this.world.createCollider(
+        RAPIER.ColliderDesc.cuboid(hx, hy, hz)
+          .setTranslation(tx, ty, tz)
+          .setFriction(0.45)
+          .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+          .setRestitution(0.25)
+          .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+          .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
+        body,
+      );
+      this.roomWallHandles.add(col.handle);
+    }
+
+    this.roomWallBody = body;
   }
 
   private addBoardColliders(
@@ -623,18 +691,24 @@ export class PhysicsWorld {
       const isDeck = this.deckHandles.has(otherHandle);
       const isWood = this.woodHandles.has(otherHandle);
       const isCup = this.cupHandles.has(otherHandle);
+      const isRoomWall = this.roomWallHandles.has(otherHandle);
       const isGround = otherHandle === this.groundHandle;
 
       if (isGround) {
         this.groundContactIds.add(washer.id);
-        // Grass blades / loose beach sand (or bottom of catch cup) quickly kill coin-edge rolling!
-        washer.rigidBody.setLinearDamping(3.8);
-        washer.rigidBody.setAngularDamping(5.2);
-      } else if (!washer.hasImpacted && (isDeck || isWood || isCup)) {
+        // Low-pile indoor garage carpet gives wild misses a crisp short skid; grass/sand/in-cup stop fast!
+        if (this.groundSurface === 'carpet' && washer.latchedHole === 0) {
+          washer.rigidBody.setLinearDamping(2.4);
+          washer.rigidBody.setAngularDamping(3.6);
+        } else {
+          washer.rigidBody.setLinearDamping(3.8);
+          washer.rigidBody.setAngularDamping(5.2);
+        }
+      } else if (!washer.hasImpacted && (isDeck || isWood || isCup || isRoomWall)) {
         washer.hasImpacted = true;
         // Lively post-impact board damping: crisp carpet-nap linear drag + lively rim spin & curving edge-rolls!
-        washer.rigidBody.setLinearDamping(0.46);
-        washer.rigidBody.setAngularDamping(0.26);
+        washer.rigidBody.setLinearDamping(isRoomWall ? 0.65 : 0.46);
+        washer.rigidBody.setAngularDamping(isRoomWall ? 0.45 : 0.26);
       }
       if (!washer.hasImpacted && isGround) {
         washer.hasImpacted = true;
@@ -694,6 +768,8 @@ export class PhysicsWorld {
           this.callbacks.onImpactSound?.('carpet', Math.min(1, speed / 5.5));
         } else if (isWood) {
           this.callbacks.onImpactSound?.('wood', Math.min(1, speed / 5.0));
+        } else if (isRoomWall) {
+          this.callbacks.onImpactSound?.('wood', Math.min(0.85, speed / 5.2));
         } else if (isCup) {
           this.callbacks.onImpactSound?.('wood', Math.min(0.65, speed / 6.0));
         } else if (isGround) {

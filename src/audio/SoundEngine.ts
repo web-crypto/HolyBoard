@@ -7,6 +7,7 @@ import type { CollisionSoundKind } from '../physics/PhysicsWorld';
  * - Tactile 3-touch lock tones + Perfect Flat harmonic shimmer + Do-Re-Mi Watch tension cue
  * - Celebratory Do-Re-Mi / 21 fanfares & bust slide
  * - Theme-matched ambient soundscapes with smooth cross-fades & mute compliance:
+ *   - Garage Man Cave: subtle 60/120Hz mini-fridge hum + quiet indoor room tone + rare muffled arcade attract bleep
  *   - Cottage: crackling bonfire + gentle lapping lake shoreline whisper
  *   - Night Glow: warm soft night crickets + quiet night air
  *   - Golden Hour / Sunny BBQ: gentle summer breeze
@@ -18,7 +19,7 @@ export class SoundEngine {
   public muted = false;
 
   // Ambient nodes
-  private currentAmbientTheme: ThemeId = 'golden';
+  private currentAmbientTheme: ThemeId = 'garage';
   private fireGain: GainNode | null = null;
   private fireCrackleBus: GainNode | null = null;
   private lakeGain: GainNode | null = null;
@@ -26,8 +27,12 @@ export class SoundEngine {
   private nightAirGain: GainNode | null = null;
   private breezeGain: GainNode | null = null;
   private breezeFilter: BiquadFilterNode | null = null;
+  private fridgeHumGain: GainNode | null = null;
+  private garageRoomGain: GainNode | null = null;
+  private garageArcadeBus: GainNode | null = null;
   private ambientTimer: number | null = null;
   private cricketCooldown = 0;
+  private arcadeCooldown = 4600;
 
   public unlock(): void {
     if (!this.ctx) {
@@ -234,7 +239,56 @@ export class SoundEngine {
     this.breezeGain.connect(ctx.destination);
     breezeSrc.start(0, 2.3);
 
-    // Single lightweight scheduler for organic Cottage crackles & Night Glow crickets
+    // 5. GARAGE MAN CAVE: subtle 60/120 Hz mini-fridge compressor hum + warm quiet room tone + muffled arcade bus
+    const fridgeLp = ctx.createBiquadFilter();
+    fridgeLp.type = 'lowpass';
+    fridgeLp.frequency.value = 220;
+
+    const hum60 = ctx.createOscillator();
+    hum60.type = 'sine';
+    hum60.frequency.value = 60;
+    const hum60Gain = ctx.createGain();
+    hum60Gain.gain.value = 0.72;
+
+    const hum120 = ctx.createOscillator();
+    hum120.type = 'sine';
+    hum120.frequency.value = 120;
+    const hum120Gain = ctx.createGain();
+    hum120Gain.gain.value = 0.28;
+
+    this.fridgeHumGain = ctx.createGain();
+    this.fridgeHumGain.gain.value = 0;
+
+    hum60.connect(hum60Gain);
+    hum120.connect(hum120Gain);
+    hum60Gain.connect(fridgeLp);
+    hum120Gain.connect(fridgeLp);
+    fridgeLp.connect(this.fridgeHumGain);
+    this.fridgeHumGain.connect(ctx.destination);
+    hum60.start();
+    hum120.start();
+
+    const roomToneSrc = ctx.createBufferSource();
+    roomToneSrc.buffer = this.pinkNoiseBuffer;
+    roomToneSrc.loop = true;
+
+    const roomToneLp = ctx.createBiquadFilter();
+    roomToneLp.type = 'lowpass';
+    roomToneLp.frequency.value = 320;
+
+    this.garageRoomGain = ctx.createGain();
+    this.garageRoomGain.gain.value = 0;
+
+    roomToneSrc.connect(roomToneLp);
+    roomToneLp.connect(this.garageRoomGain);
+    this.garageRoomGain.connect(ctx.destination);
+    roomToneSrc.start(0, 1.9);
+
+    this.garageArcadeBus = ctx.createGain();
+    this.garageArcadeBus.gain.value = 0;
+    this.garageArcadeBus.connect(ctx.destination);
+
+    // Single lightweight scheduler for Cottage crackles, Night Glow crickets & rare Man Cave arcade bleeps
     if (this.ambientTimer === null) {
       this.ambientTimer = window.setInterval(() => {
         if (this.muted || !this.ctx || this.ctx.state !== 'running') {
@@ -250,6 +304,13 @@ export class SoundEngine {
             this.playSoftCricketChirp();
             // Natural organic pause between chirps (~0.85s to 2.2s)
             this.cricketCooldown = 850 + Math.random() * 1350;
+          }
+        } else if (this.currentAmbientTheme === 'garage') {
+          this.arcadeCooldown -= 210;
+          if (this.arcadeCooldown <= 0) {
+            this.playMuffledArcadeBleep();
+            // Rare atmospheric background attract-mode bleep (~5.8s to 11.8s)
+            this.arcadeCooldown = 5800 + Math.random() * 6000;
           }
         }
       }, 210);
@@ -269,10 +330,16 @@ export class SoundEngine {
       node.gain.setTargetAtTime(target, now, tau);
     };
 
+    const isGarage = active && theme === 'garage';
     const isCottage = active && theme === 'cottage';
     const isNight = active && theme === 'night';
     const isGolden = active && theme === 'golden';
     const isSunny = active && theme === 'sunny';
+
+    // Garage Man Cave: subtle 60/120Hz mini-fridge hum + quiet indoor room tone + rare muffled arcade bleep
+    fade(this.fridgeHumGain, isGarage ? 0.011 : 0.0);
+    fade(this.garageRoomGain, isGarage ? 0.008 : 0.0);
+    fade(this.garageArcadeBus, isGarage ? 1.0 : 0.0);
 
     // Cottage: warm bonfire + crackling + subtle lakeside water lap
     fade(this.fireGain, isCottage ? 0.135 : 0.0);
@@ -288,6 +355,41 @@ export class SoundEngine {
     if (this.breezeFilter && (isSunny || isGolden)) {
       this.breezeFilter.frequency.setTargetAtTime(isSunny ? 640 : 490, now, 0.5);
     }
+  }
+
+  /** Rare, ultra-subtle muffled retro arcade cabinet attract bleep across the garage. */
+  private playMuffledArcadeBleep(): void {
+    if (!this.ctx || !this.garageArcadeBus) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+
+    const motifs = [
+      [523.25, 659.25, 783.99],
+      [440.0, 587.33],
+      [659.25, 587.33, 659.25],
+      [392.0, 523.25, 659.25],
+    ];
+    const notes = motifs[Math.floor(Math.random() * motifs.length)];
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 920;
+    lp.connect(this.garageArcadeBus);
+
+    notes.forEach((freq, idx) => {
+      const t0 = now + idx * 0.075;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(0.0075, t0 + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.068);
+      osc.connect(gain);
+      gain.connect(lp);
+      osc.start(t0);
+      osc.stop(t0 + 0.075);
+    });
   }
 
   private playFireCrackle(): void {
@@ -459,7 +561,22 @@ export class SoundEngine {
       this.tone(2940, 'sine', 0.12, 0.11 * clamped, now);
       this.tone(4480, 'sine', 0.08, 0.06 * clamped, now);
     } else if (kind === 'ground') {
-      this.tone(92, 'sine', 0.08, 0.14 * clamped, now);
+      if (this.currentAmbientTheme === 'garage') {
+        // Dense indoor carpet-over-concrete garage slab thump!
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(118 + clamped * 36, now);
+        osc.frequency.exponentialRampToValueAtTime(46, now + 0.075);
+        g.gain.setValueAtTime(0.18 * clamped, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+        osc.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.095);
+      } else {
+        this.tone(92, 'sine', 0.08, 0.14 * clamped, now);
+      }
       if (this.whiteNoiseBuffer) {
         const src = this.ctx.createBufferSource();
         src.buffer = this.whiteNoiseBuffer;
@@ -472,6 +589,13 @@ export class SoundEngine {
           filt.Q.value = 1.1;
           g.gain.setValueAtTime(0.095 * clamped, now);
           g.gain.exponentialRampToValueAtTime(0.0008, now + 0.11);
+        } else if (this.currentAmbientTheme === 'garage') {
+          // Crisp short low-pile indoor carpet scuff
+          filt.type = 'bandpass';
+          filt.frequency.value = 640 + clamped * 180;
+          filt.Q.value = 1.0;
+          g.gain.setValueAtTime(0.048 * clamped, now);
+          g.gain.exponentialRampToValueAtTime(0.0008, now + 0.06);
         } else {
           // Soft backyard lawn turf thud/brush
           filt.type = 'lowpass';
@@ -490,6 +614,31 @@ export class SoundEngine {
       this.tone(240, 'triangle', 0.09, 0.22, now);
       this.tone(360, 'triangle', 0.08, 0.16, now + 0.055);
       this.tone(175, 'sine', 0.12, 0.2, now + 0.095);
+    }
+
+    // Subtle +24 ms (0.18×) enclosed-garage early wall reflection on indoor wood, washer, carpet & hole impacts
+    if (this.currentAmbientTheme === 'garage') {
+      this.playGarageSlapback(kind, clamped, now + 0.024);
+    }
+  }
+
+  private playGarageSlapback(
+    kind: CollisionSoundKind,
+    intensity: number,
+    echoTime: number,
+  ): void {
+    const scale = 0.18;
+    if (kind === 'wood') {
+      this.tone(395 + intensity * 145, 'triangle', 0.065, 0.18 * intensity * scale, echoTime);
+      this.tone(810, 'sine', 0.04, 0.11 * intensity * scale, echoTime);
+    } else if (kind === 'washer') {
+      this.tone(1820, 'sine', 0.14, 0.15 * intensity * scale, echoTime);
+      this.tone(2860, 'sine', 0.1, 0.11 * intensity * scale, echoTime);
+    } else if (kind === 'carpet') {
+      this.tone(118 + intensity * 30, 'sine', 0.075, 0.2 * intensity * scale, echoTime);
+    } else if (kind === 'hole') {
+      this.tone(232, 'triangle', 0.085, 0.22 * scale, echoTime);
+      this.tone(348, 'triangle', 0.075, 0.16 * scale, echoTime + 0.055);
     }
   }
 

@@ -6,7 +6,8 @@ import {
   SOUTH_BOARD_Z,
   SOUTH_FRONT_Z,
 } from '../game/constants';
-import type { BoardSide } from '../game/types';
+import type { BoardSide, TeamId } from '../game/types';
+import type { CameraBounds } from './environments/types';
 
 export type CameraMode =
   | 'title_orbit'
@@ -38,6 +39,7 @@ export class CameraRig {
   private desiredLook = new THREE.Vector3();
 
   private activeSide: BoardSide = 'south';
+  private activeTeam: TeamId = 'blue';
   private elapsed = 0;
   private modeTime = 0;
 
@@ -52,6 +54,8 @@ export class CameraRig {
   private hasTrackedWasher = false;
   private doReMiHolePos = new THREE.Vector3();
   private isPortrait = false;
+  private baseFov = 46;
+  private indoorBounds: CameraBounds | null = null;
 
   // Tactile landing micro-pulse state
   private pulseStrength = 0;
@@ -76,8 +80,72 @@ export class CameraRig {
     this.isPortrait = aspect < 0.78;
     this.camera.aspect = aspect;
     // Slightly wider vertical FOV on narrow portrait phones so hands + full opposite board frame cleanly!
-    this.camera.fov = this.isPortrait ? 58 : aspect < 1.1 ? 52 : 46;
+    this.baseFov = this.isPortrait ? 58 : aspect < 1.1 ? 52 : 46;
+    this.camera.fov = this.getTargetFov();
     this.camera.updateProjectionMatrix();
+  }
+
+  /**
+   * Configures enclosed-room safety bounds and indoor camera paths (null = open outdoor world).
+   * Immediately snaps/clamps currentPos inside bounds when entering an indoor room so the camera
+   * never clips or flies through drywall!
+   */
+  public setIndoorBounds(bounds: CameraBounds | null): void {
+    const enteringIndoor = bounds !== null && this.indoorBounds === null;
+    this.indoorBounds = bounds;
+
+    if (bounds) {
+      if (this.mode === 'title_orbit' && bounds.titleOrbit && (enteringIndoor || this.elapsed < 0.05)) {
+        const to = bounds.titleOrbit;
+        const ang = this.elapsed * 0.17 + to.startAngle;
+        const camY = this.isPortrait ? to.camYPortrait : to.camYDesktop;
+        const lookY = this.isPortrait ? to.lookYPortrait : to.lookYDesktop;
+        this.currentPos.set(
+          to.centerX + Math.sin(ang) * to.radX,
+          camY,
+          to.centerZ + Math.cos(ang) * to.radZ,
+        );
+        this.currentLook.set(to.lookX, lookY, to.lookZ);
+      } else if (this.mode === 'victory' && bounds.victoryOrbit && enteringIndoor) {
+        const vo = bounds.victoryOrbit;
+        const ang = this.elapsed * 0.42;
+        this.currentPos.set(
+          vo.centerX + Math.sin(ang) * vo.radX,
+          vo.camY,
+          vo.centerZ + Math.cos(ang) * vo.radZ,
+        );
+        this.currentLook.set(vo.lookX, vo.lookY, vo.lookZ);
+      }
+      this.clampToIndoorBounds(this.currentPos);
+      this.clampToIndoorBounds(this.zoomStartPos);
+      this.camera.position.copy(this.currentPos);
+      this.camera.lookAt(this.currentLook);
+    }
+
+    const nextFov = this.getTargetFov();
+    if (Math.abs(this.camera.fov - nextFov) > 0.01) {
+      this.camera.fov = nextFov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private getTargetFov(): number {
+    if (!this.indoorBounds) return this.baseFov;
+    if (this.mode === 'title_orbit' && this.indoorBounds.titleOrbit?.fovBoost) {
+      return this.baseFov + this.indoorBounds.titleOrbit.fovBoost;
+    }
+    if (this.mode === 'victory' && this.indoorBounds.victoryOrbit?.fovBoost) {
+      return this.baseFov + this.indoorBounds.victoryOrbit.fovBoost;
+    }
+    return this.baseFov;
+  }
+
+  private clampToIndoorBounds(v: THREE.Vector3): void {
+    const b = this.indoorBounds;
+    if (!b) return;
+    v.x = THREE.MathUtils.clamp(v.x, b.minX, b.maxX);
+    v.y = THREE.MathUtils.clamp(v.y, b.minY, b.maxY);
+    v.z = THREE.MathUtils.clamp(v.z, b.minZ, b.maxZ);
   }
 
   public getFpvPose(side: BoardSide): { pos: THREE.Vector3; look: THREE.Vector3 } {
@@ -132,8 +200,9 @@ export class CameraRig {
     }
   }
 
-  public startStepOnBoard(side: BoardSide): void {
+  public startStepOnBoard(side: BoardSide, team: TeamId = 'blue'): void {
     this.activeSide = side;
+    this.activeTeam = team;
     this.mode = 'step_on_board';
     this.modeTime = 0;
     this.hasTrackedWasher = false;
@@ -192,8 +261,9 @@ export class CameraRig {
     this.hasTrackedWasher = false;
   }
 
-  public setAiSpectate(side: BoardSide): void {
+  public setAiSpectate(side: BoardSide, team: TeamId = 'red'): void {
     this.activeSide = side;
+    this.activeTeam = team;
     this.mode = 'ai_spectate';
     this.modeTime = 0;
     this.hasTrackedWasher = false;
@@ -216,29 +286,59 @@ export class CameraRig {
     this.elapsed += dt;
     this.modeTime += dt;
 
+    // Smooth FOV transition between indoor showcase modes (title/victory) and exact baseFov in gameplay/FPV
+    const targetFov = this.getTargetFov();
+    if (Math.abs(this.camera.fov - targetFov) > 0.02) {
+      const fovLerp = 1 - Math.exp(-5.0 * dt);
+      this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, fovLerp);
+      this.camera.updateProjectionMatrix();
+    }
+
     const dirZ = this.activeSide === 'south' ? -1 : 1; // direction toward target board
     const targetBoardZ = this.activeSide === 'south' ? NORTH_BOARD_Z : SOUTH_BOARD_Z;
     const activeBoardZ = this.activeSide === 'south' ? SOUTH_BOARD_Z : NORTH_BOARD_Z;
 
     if (this.mode === 'title_orbit') {
-      // Sweeping wide showcase showing both boards, all 4 players, and cottage bonfire/lake!
-      // On narrow mobile portrait, aim slightly lower so the entire yard, players & lake sit above .title-card.
-      const ang = this.elapsed * 0.19 + 0.65;
-      const radX = this.isPortrait ? 6.15 : 5.8;
-      const radZ = this.isPortrait ? 5.95 : 5.6;
-      const camY = this.isPortrait ? 2.45 : 2.55;
-      const lookY = this.isPortrait ? 0.36 : 0.72;
-      this.desiredPos.set(
-        Math.sin(ang) * radX,
-        camY + Math.sin(this.elapsed * 0.4) * 0.22,
-        Math.cos(ang) * radZ,
-      );
-      this.desiredLook.set(-0.22, lookY, 0);
+      const indoorOrbit = this.indoorBounds?.titleOrbit;
+      if (indoorOrbit) {
+        const ang = this.elapsed * 0.17 + indoorOrbit.startAngle;
+        const camY = this.isPortrait ? indoorOrbit.camYPortrait : indoorOrbit.camYDesktop;
+        const lookY = this.isPortrait ? indoorOrbit.lookYPortrait : indoorOrbit.lookYDesktop;
+        this.desiredPos.set(
+          indoorOrbit.centerX + Math.sin(ang) * indoorOrbit.radX,
+          camY + Math.sin(this.elapsed * 0.4) * 0.1,
+          indoorOrbit.centerZ + Math.cos(ang) * indoorOrbit.radZ,
+        );
+        this.desiredLook.set(indoorOrbit.lookX, lookY, indoorOrbit.lookZ);
+      } else {
+        // Sweeping wide outdoor showcase showing both boards, all 4 players, and cottage bonfire/lake!
+        const ang = this.elapsed * 0.19 + 0.65;
+        const radX = this.isPortrait ? 6.15 : 5.8;
+        const radZ = this.isPortrait ? 5.95 : 5.6;
+        const camY = this.isPortrait ? 2.45 : 2.55;
+        const lookY = this.isPortrait ? 0.36 : 0.72;
+        this.desiredPos.set(
+          Math.sin(ang) * radX,
+          camY + Math.sin(this.elapsed * 0.4) * 0.22,
+          Math.cos(ang) * radZ,
+        );
+        this.desiredLook.set(-0.22, lookY, 0);
+      }
       this.lerpCamera(dt, 2.8);
     } else if (this.mode === 'step_on_board') {
       // Cool 3rd-person low-mid angle behind & slightly beside the thrower stepping onto the board!
-      const sideX = this.activeSide === 'south' ? 1.55 : -1.55;
-      this.desiredPos.set(sideX, 1.55, activeBoardZ - dirZ * 1.45);
+      // Indoors, shoot from the thrower's vacated open side so the idle opponent's back NEVER blocks the frame!
+      const indoorStep = this.indoorBounds?.stepOnBoard;
+      const sideMag = indoorStep ? indoorStep.sideX : 1.55;
+      const backOff = indoorStep ? indoorStep.backOffset : 1.45;
+      const camY = indoorStep?.camY ?? 1.55;
+      const openSign = indoorStep
+        ? (this.activeSide === 'south' ? -1 : 1) * (this.activeTeam === 'blue' ? 1 : -1)
+        : this.activeSide === 'south'
+          ? 1
+          : -1;
+      const sideX = openSign * sideMag;
+      this.desiredPos.set(sideX, camY, activeBoardZ - dirZ * backOff);
       this.desiredLook.set(0, 0.78, activeBoardZ + dirZ * 0.45);
       this.lerpCamera(dt, 4.2);
     } else if (this.mode === 'zoom_to_fpv') {
@@ -247,6 +347,7 @@ export class CameraRig {
       const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
       const fpv = this.getFpvPose(this.activeSide);
       this.currentPos.lerpVectors(this.zoomStartPos, fpv.pos, ease);
+      this.clampToIndoorBounds(this.currentPos);
       this.currentLook.lerpVectors(this.zoomStartLook, fpv.look, ease);
       this.camera.position.copy(this.currentPos);
       this.camera.lookAt(this.currentLook);
@@ -347,31 +448,62 @@ export class CameraRig {
       this.lerpCamera(dt, 5.8);
     } else if (this.mode === 'ai_spectate') {
       // Broadcast shoulder angle watching the AI opponent throw from the same side!
-      const sideX = this.activeSide === 'south' ? -1.45 : 1.45;
-      this.desiredPos.set(sideX, 1.65, activeBoardZ - dirZ * 1.15);
+      // Indoors, frame from the thrower's vacated open side so the idle opponent doesn't block the thrower.
+      const indoorAi = this.indoorBounds?.aiSpectate;
+      const sideMag = indoorAi ? indoorAi.sideX : 1.45;
+      const backOff = indoorAi ? indoorAi.backOffset : 1.15;
+      const camY = indoorAi?.camY ?? 1.65;
+      const openSign = indoorAi
+        ? (this.activeSide === 'south' ? -1 : 1) * (this.activeTeam === 'blue' ? 1 : -1)
+        : this.activeSide === 'south'
+          ? -1
+          : 1;
+      const sideX = openSign * sideMag;
+      this.desiredPos.set(sideX, camY, activeBoardZ - dirZ * backOff);
       this.desiredLook.set(0, 0.72, targetBoardZ * 0.45);
       this.lerpCamera(dt, 4.0);
     } else if (this.mode === 'side_swap') {
-      // Smooth wide arc gliding to the opposite side!
+      // Smooth wide arc gliding to the opposite side (tightened cleanly inside walls indoors!)
       const fpv = this.getFpvPose(this.activeSide);
-      this.desiredPos.set(
-        this.activeSide === 'south' ? 2.6 : -2.6,
-        2.15,
-        fpv.pos.z * 0.85,
-      );
+      const indoorSwap = this.indoorBounds?.sideSwap;
+      if (indoorSwap) {
+        this.desiredPos.set(
+          this.activeSide === 'south' ? indoorSwap.southX : indoorSwap.northX,
+          indoorSwap.camY,
+          fpv.pos.z * indoorSwap.zScale,
+        );
+      } else {
+        this.desiredPos.set(
+          this.activeSide === 'south' ? 2.6 : -2.6,
+          2.15,
+          fpv.pos.z * 0.85,
+        );
+      }
       this.desiredLook.set(0, 0.65, 0);
       this.lerpCamera(dt, 3.2);
     } else if (this.mode === 'victory') {
+      const indoorVic = this.indoorBounds?.victoryOrbit;
       const ang = this.elapsed * 0.42;
-      this.desiredPos.set(Math.sin(ang) * 4.5, 2.05, Math.cos(ang) * 4.8);
-      this.desiredLook.set(0, 0.9, 0);
+      if (indoorVic) {
+        this.desiredPos.set(
+          indoorVic.centerX + Math.sin(ang) * indoorVic.radX,
+          indoorVic.camY,
+          indoorVic.centerZ + Math.cos(ang) * indoorVic.radZ,
+        );
+        this.desiredLook.set(indoorVic.lookX, indoorVic.lookY, indoorVic.lookZ);
+      } else {
+        this.desiredPos.set(Math.sin(ang) * 4.5, 2.05, Math.cos(ang) * 4.8);
+        this.desiredLook.set(0, 0.9, 0);
+      }
       this.lerpCamera(dt, 3.0);
     }
   }
 
   private lerpCamera(dt: number, speed: number): void {
+    this.clampToIndoorBounds(this.desiredPos);
     const a = 1 - Math.exp(-speed * dt);
     this.currentPos.lerp(this.desiredPos, a);
+    this.clampToIndoorBounds(this.currentPos);
     this.currentLook.lerp(this.desiredLook, a);
 
     this.tmpFinalPos.copy(this.currentPos);
@@ -393,6 +525,7 @@ export class CameraRig {
       }
     }
 
+    this.clampToIndoorBounds(this.tmpFinalPos);
     this.camera.position.copy(this.tmpFinalPos);
     this.camera.lookAt(this.tmpFinalLook);
   }

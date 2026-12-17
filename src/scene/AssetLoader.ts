@@ -27,6 +27,25 @@ export interface LoadedHdri {
   envMap: THREE.Texture;
 }
 
+export interface GarageBakeMeta {
+  lightMapSoftKneeK?: number;
+  lightMapIntensity?: number;
+  aoMapIntensity?: number;
+  envIntensity?: number;
+  exposure?: number;
+  pongEnvFile?: string;
+  [key: string]: unknown;
+}
+
+export interface LoadedGarageAssets {
+  room: THREE.Group | null;
+  lightMap: THREE.Texture | null;
+  aoMap: THREE.Texture | null;
+  env: LoadedHdri;
+  pongEnvMap: THREE.Texture | null;
+  meta: GarageBakeMeta | null;
+}
+
 export interface HolyBoardAssets {
   models: LoadedModels;
   textures: {
@@ -45,6 +64,7 @@ export interface HolyBoardAssets {
     flameTongue: THREE.CanvasTexture;
     waterNormals: THREE.CanvasTexture;
   };
+  garage: LoadedGarageAssets;
   getHdri: (theme: ThemeId) => Promise<LoadedHdri>;
 }
 
@@ -108,6 +128,138 @@ function loadGlb(filename: string): Promise<THREE.Group> {
       (err) => reject(new Error(`Failed loading ${filename}: ${String(err)}`)),
     );
   });
+}
+
+function loadOptionalGlb(url: string): Promise<THREE.Group | null> {
+  return new Promise((resolve) => {
+    gltfLoader.load(
+      url,
+      (gltf) => {
+        // Baked static room geometry receives dynamic shadows from players/boards/washers
+        // without wasting mobile shadow-map rasterization on static walls or blocking ceiling light!
+        gltf.scene.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            const m = obj as THREE.Mesh;
+            m.castShadow = false;
+            m.receiveShadow = true;
+          }
+        });
+        resolve(gltf.scene);
+      },
+      undefined,
+      () => resolve(null),
+    );
+  });
+}
+
+/** Loads a UV2 baked map (lightMap or aoMap) with mandatory Three.js 0.172 glTF TEXCOORD_1 settings. */
+function loadUv2Map(url: string, isSRGB: boolean): Promise<THREE.Texture | null> {
+  return new Promise((resolve) => {
+    textureLoader.load(
+      url,
+      (tex) => {
+        tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.channel = 1; // Mandatory in three@0.172 for glTF TEXCOORD_1 (uv1)!
+        tex.flipY = false; // glTF UV origin is top-left!
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        resolve(tex);
+      },
+      undefined,
+      () => resolve(null),
+    );
+  });
+}
+
+async function loadOptionalJson<T>(url: string): Promise<T | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+function loadOptionalHdrEnv(
+  url: string,
+  pmrem: THREE.PMREMGenerator,
+): Promise<LoadedHdri | null> {
+  return new Promise((resolve) => {
+    rgbeLoader.load(
+      url,
+      (hdrTex) => {
+        hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+        const envRT = pmrem.fromEquirectangular(hdrTex);
+        resolve({
+          background: hdrTex,
+          envMap: envRT.texture,
+        });
+      },
+      undefined,
+      () => resolve(null),
+    );
+  });
+}
+
+/**
+ * Fallback indoor PMREM light-room cubemap (warm overhead string lights + icy-cyan East fridge
+ * + cool blue West arcade glow) used only if garage_env.hdr has not been baked yet.
+ */
+function createFallbackGarageEnv(pmrem: THREE.PMREMGenerator): LoadedHdri {
+  const lightRoom = new THREE.Scene();
+  lightRoom.background = new THREE.Color(0x16120e);
+
+  const shellMat = new THREE.MeshBasicMaterial({
+    color: 0x3b3128,
+    side: THREE.BackSide,
+  });
+  const shell = new THREE.Mesh(new THREE.BoxGeometry(6.4, 2.88, 8.5), shellMat);
+  shell.position.set(0.35, 1.44, 0);
+  lightRoom.add(shell);
+
+  // Warm 2700K ceiling string-light reflection cards
+  const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.6, 2.3, 1.1) });
+  for (const [x, z] of [
+    [-1.4, -2.2],
+    [1.4, -2.2],
+    [0.0, 0.0],
+    [-1.4, 2.2],
+    [1.4, 2.2],
+  ]) {
+    const card = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.35), warmMat);
+    card.position.set(x, 2.72, z);
+    card.rotation.x = Math.PI / 2;
+    lightRoom.add(card);
+  }
+
+  // Icy-cyan mini-fridge reflection card on East wall (+X)
+  const cyanMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 4.4, 5.2) });
+  const fridgeCard = new THREE.Mesh(new THREE.PlaneGeometry(0.75, 0.9), cyanMat);
+  fridgeCard.position.set(3.42, 0.65, -0.95);
+  fridgeCard.rotation.y = -Math.PI / 2;
+  lightRoom.add(fridgeCard);
+
+  // Subtle retro blue arcade reflection card on West wall (-X)
+  const arcadeMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.6, 1.3, 2.4) });
+  const arcadeCard = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.6), arcadeMat);
+  arcadeCard.position.set(-2.72, 1.28, -0.22);
+  arcadeCard.rotation.y = Math.PI / 2;
+  lightRoom.add(arcadeCard);
+
+  const envRT = pmrem.fromScene(lightRoom, 0.04);
+  shell.geometry.dispose();
+  shellMat.dispose();
+  warmMat.dispose();
+  cyanMat.dispose();
+  arcadeMat.dispose();
+
+  return {
+    background: envRT.texture,
+    envMap: envRT.texture,
+  };
 }
 
 /** Soft radial ground contact-shadow decal texture (eliminates any floating look!). */
@@ -306,9 +458,14 @@ export async function loadAllHolyBoardAssets(
     const existing = hdriCache.get(theme);
     if (existing) return existing;
 
+    const url =
+      theme === 'garage'
+        ? './assets/garage/garage_env.hdr'
+        : `./assets/hdris/${theme}.hdr`;
+
     const promise = new Promise<LoadedHdri>((resolve, reject) => {
       rgbeLoader.load(
-        `./assets/hdris/${theme}.hdr`,
+        url,
         (hdrTex) => {
           hdrTex.mapping = THREE.EquirectangularReflectionMapping;
           const envRT = pmrem.fromEquirectangular(hdrTex);
@@ -318,16 +475,47 @@ export async function loadAllHolyBoardAssets(
           });
         },
         undefined,
-        (err) => reject(err),
+        (err) => {
+          if (theme === 'garage') {
+            resolve(createFallbackGarageEnv(pmrem));
+          } else {
+            reject(err);
+          }
+        },
       );
     });
     hdriCache.set(theme, promise);
     return promise;
   };
 
-  // Pre-load default golden HDRI, all photoscanned PBR textures, and all 9 Blender GLB models in parallel!
+  const loadGarageAssets = async (): Promise<LoadedGarageAssets> => {
+    const [room, lightMap, aoMap, env, meta] = await Promise.all([
+      loadOptionalGlb('./assets/garage/garage_room.glb'),
+      loadUv2Map('./assets/garage/garage_lightmap.webp', true),
+      loadUv2Map('./assets/garage/garage_ao.webp', false),
+      getHdri('garage'),
+      loadOptionalJson<GarageBakeMeta>('./assets/garage/garage_bake_meta.json'),
+    ]);
+
+    let pongEnvMap: THREE.Texture | null = null;
+    if (meta?.pongEnvFile) {
+      const pongEnv = await loadOptionalHdrEnv(`./assets/garage/${meta.pongEnvFile}`, pmrem);
+      pongEnvMap = pongEnv?.envMap ?? null;
+    }
+
+    return {
+      room,
+      lightMap,
+      aoMap,
+      env,
+      pongEnvMap,
+      meta,
+    };
+  };
+
+  // Pre-load default Man Cave garage bundle, all photoscanned PBR textures, and all 9 Blender GLB models in parallel!
   const [
-    ,
+    garage,
     grass,
     sand,
     woodPlanks,
@@ -345,7 +533,7 @@ export async function loadAllHolyBoardAssets(
     fpvHands,
     playerCharacter,
   ] = await Promise.all([
-    getHdri('golden'),
+    loadGarageAssets(),
     loadPBRSet('grass', 14, 14, true),
     loadPBRSet('sand', 14, 14, true),
     loadPBRSet('wood_planks', 3, 1, true),
@@ -364,7 +552,8 @@ export async function loadAllHolyBoardAssets(
     loadGlb('player_character.glb'),
   ]);
 
-  // Warm other 3 HDRIs silently in the background so switching themes is instant!
+  // Warm outdoor HDRIs silently in the background so switching themes is instant!
+  void getHdri('golden');
   void getHdri('cottage');
   void getHdri('sunny');
   void getHdri('night');
@@ -397,6 +586,7 @@ export async function loadAllHolyBoardAssets(
       flameTongue: createFlameTongueTexture(),
       waterNormals: createWaterNormalsTexture(),
     },
+    garage,
     getHdri,
   };
 }

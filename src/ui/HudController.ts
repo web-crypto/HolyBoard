@@ -97,7 +97,7 @@ export class HudController {
   // Floating popups
   private calloutEl = document.getElementById('floating-callout')!;
   private calloutTimeout: number | null = null;
-  private currentTheme: ThemeId = 'golden';
+  private currentTheme: ThemeId = 'garage';
 
   constructor(callbacks: HudCallbacks) {
     this.cb = callbacks;
@@ -162,7 +162,7 @@ export class HudController {
       });
     });
 
-    const themeOrder: ThemeId[] = ['golden', 'sunny', 'night', 'cottage'];
+    const themeOrder: ThemeId[] = ['garage', 'golden', 'sunny', 'night', 'cottage'];
     document.getElementById('btn-cycle-theme')?.addEventListener('click', (e) => {
       e.stopPropagation();
       const idx = themeOrder.indexOf(this.currentTheme);
@@ -250,6 +250,7 @@ export class HudController {
       b.classList.toggle('active', b.dataset.theme === theme);
     });
     const themeIcons: Record<ThemeId, string> = {
+      garage: '🍺',
       golden: '🌅',
       sunny: '☀️',
       night: '🌙',

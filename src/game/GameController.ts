@@ -35,6 +35,7 @@ import { loadAllHolyBoardAssets } from '../scene/AssetLoader';
 import { CameraRig } from '../scene/CameraRig';
 import { CharacterRoster } from '../scene/Characters';
 import { EnvironmentManager } from '../scene/EnvironmentManager';
+import type { SettingMetadata } from '../scene/environments/types';
 import { createHolyBoardMesh, type HolyBoardBuild } from '../scene/HolyBoardMesh';
 import { FirstPersonHands } from '../scene/FirstPersonHands';
 import { createWasherMesh, setWashersNightGlow } from '../scene/WasherMesh';
@@ -95,6 +96,8 @@ export class HolyBoardGame {
   private container: HTMLElement;
   private renderer!: THREE.WebGLRenderer;
   private composer!: EffectComposer;
+  private bloomEffect!: BloomEffect;
+  private vignetteEffect!: VignetteEffect;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
 
@@ -235,17 +238,19 @@ export class HolyBoardGame {
       frameBufferType: THREE.HalfFloatType,
     });
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomEffect = new BloomEffect({
+      mipmapBlur: true,
+      luminanceThreshold: 0.96,
+      luminanceSmoothing: 0.3,
+      intensity: 0.54,
+    });
+    this.vignetteEffect = new VignetteEffect({ offset: 0.34, darkness: 0.34 });
     this.composer.addPass(
       new EffectPass(
         this.camera,
-        new BloomEffect({
-          mipmapBlur: true,
-          luminanceThreshold: 1.08,
-          luminanceSmoothing: 0.25,
-          intensity: 0.44,
-        }),
+        this.bloomEffect,
         new ToneMappingEffect({ mode: ToneMappingMode.AGX }),
-        new VignetteEffect({ offset: 0.38, darkness: 0.26 }),
+        this.vignetteEffect,
         new SMAAEffect(),
       ),
     );
@@ -357,8 +362,7 @@ export class HolyBoardGame {
       onSelectTheme: (theme) => {
         this.sound.unlock();
         this.env.applyTheme(theme);
-        this.physics.setGroundSurface(theme === 'cottage' ? 'sand' : 'grass');
-        this.sound.setAmbientTheme(theme);
+        this.applySettingState(this.env.getSettingMetadata(theme));
       },
       onSelectMode: (mode) => {
         this.mode = mode;
@@ -389,7 +393,9 @@ export class HolyBoardGame {
     });
 
     this.hud.hydrateCustomInputs(this.names);
-    this.hud.highlightThemeButtons('golden');
+    const initialMeta = this.env.getSettingMetadata();
+    this.applySettingState(initialMeta);
+    this.hud.highlightThemeButtons(initialMeta.id);
     this.setSelectedArc('mid', false);
     this.hud.showTitle();
 
@@ -418,6 +424,39 @@ export class HolyBoardGame {
     // Start render loop
     this.lastFrameMs = performance.now();
     requestAnimationFrame((t) => this.loop(t));
+  }
+
+  private applySettingState(meta: SettingMetadata): void {
+    this.cameraRig.setIndoorBounds(meta.cameraBounds);
+    this.physics.setGroundSurface(meta.groundSurface);
+    this.physics.setRoomWalls(meta.roomWalls);
+    this.sound.setAmbientTheme(meta.ambientAudio);
+
+    // Per-setting AgX exposure, selective Bloom & Vignette tuning
+    const pp = meta.postProcessing;
+    this.renderer.toneMappingExposure = pp.toneMappingExposure;
+    this.bloomEffect.luminanceMaterial.threshold = pp.bloomThreshold;
+    this.bloomEffect.luminanceMaterial.smoothing = pp.bloomSmoothing;
+    this.bloomEffect.intensity = pp.bloomIntensity;
+    this.vignetteEffect.offset = pp.vignetteOffset;
+    this.vignetteEffect.darkness = pp.vignetteDarkness;
+
+    // Enhance painted steel washer reflections inside The Man Cave so warm amber & cyan fridge glint crisply!
+    const washerEnvIntensity = meta.id === 'garage' ? 1.25 : 1.0;
+    for (const w of this.physics.washers) {
+      this.applyWasherEnvIntensity(w.mesh, washerEnvIntensity);
+    }
+  }
+
+  private applyWasherEnvIntensity(washerMesh: THREE.Group, intensity: number): void {
+    washerMesh.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mat = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial;
+        if (mat && 'envMapIntensity' in mat) {
+          mat.envMapIntensity = intensity;
+        }
+      }
+    });
   }
 
   private onResize(): void {
@@ -593,7 +632,7 @@ export class HolyBoardGame {
       this.hud.setThrowStep('hidden');
       this.hud.setAiTurnBanner(false);
       this.hud.showPassPrompt(this.getActivePlayerName(), this.activeTeam, this.activeSide);
-      this.cameraRig.startStepOnBoard(this.activeSide);
+      this.cameraRig.startStepOnBoard(this.activeSide, this.activeTeam);
       return;
     }
 
@@ -618,12 +657,12 @@ export class HolyBoardGame {
       this.hud.setAiTurnBanner(false);
       this.phase = 'step_onto_board';
       this.phaseTimer = 0.88; // Watch them step up onto the board, toes behind edge!
-      this.cameraRig.startStepOnBoard(this.activeSide);
+      this.cameraRig.startStepOnBoard(this.activeSide, this.activeTeam);
     } else {
       this.hud.setAiTurnBanner(true, `${this.getActivePlayerName()} stepping up...`);
       this.phase = 'ai_thinking';
       this.phaseTimer = 1.05;
-      this.cameraRig.setAiSpectate(this.activeSide);
+      this.cameraRig.setAiSpectate(this.activeSide, this.activeTeam);
     }
   }
 
@@ -730,6 +769,7 @@ export class HolyBoardGame {
     if (this.phase !== 'throwing') return;
     this.stats.totalThrows++;
     const washerMesh = createWasherMesh(team);
+    this.applyWasherEnvIntensity(washerMesh, this.env.currentTheme === 'garage' ? 1.25 : 1.0);
     this.scene.add(washerMesh);
 
     const turnArr = this.getCurrentTurnThrows();
@@ -818,7 +858,7 @@ export class HolyBoardGame {
       } else {
         this.phase = 'ai_thinking';
         this.phaseTimer = this.skipAiRequested ? 0.2 : 0.72;
-        this.cameraRig.setAiSpectate(this.activeSide);
+        this.cameraRig.setAiSpectate(this.activeSide, this.activeTeam);
       }
       return;
     }
@@ -1233,9 +1273,11 @@ export class HolyBoardGame {
     intensity: number,
   ): void {
     const power = THREE.MathUtils.clamp(intensity, 0.25, 1.0);
-    const theme = this.env.currentTheme;
-    const isSand = kind === 'ground' && theme === 'cottage';
-    const isNight = theme === 'night';
+    const meta = this.env.getSettingMetadata();
+    const dustStyle = meta.impactDustStyle;
+    const isSand = kind === 'ground' && dustStyle === 'sand';
+    const isIndoorCarpet = kind === 'ground' && dustStyle === 'carpet_beige';
+    const isNight = meta.isNightGlow;
 
     let grainPalette: number[];
     let grainCount: number;
@@ -1256,6 +1298,16 @@ export class HolyBoardGame {
       puffEndScale = 0.19;
       grainSpeed = 1.25 * power;
       grainSize = 0.0055;
+    } else if (isIndoorCarpet) {
+      // Subtle muted warm-beige indoor garage carpet lint & dust burst
+      grainPalette = [0xc9b8a0, 0xb29e86, 0x9b8972, 0xd8c8b2];
+      grainCount = Math.round(5 + power * 4);
+      puffColor = 0xcabaa4;
+      puffCount = 3;
+      puffOpacity = 0.2 * power;
+      puffEndScale = 0.115;
+      grainSpeed = 0.72 * power;
+      grainSize = 0.0034;
     } else if (kind === 'ground') {
       // Backyard grass turf & dry soil specks
       grainPalette = isNight ? [0x3d552c, 0x4e4435, 0x2f4323] : [0x6b913f, 0x4e702d, 0x786248];

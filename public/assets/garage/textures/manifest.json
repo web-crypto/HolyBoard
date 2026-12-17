@@ -1,0 +1,661 @@
+{
+  "schema_version": 1,
+  "drywall_albedo_hex": "#dcd6cc",
+  "normal_map_convention": "OpenGL (+X right, +Y up, +Z out)",
+  "textures": {
+    "west_mario_mural.png": {
+      "file": "west_mario_mural.png",
+      "width": 2048,
+      "height": 1024,
+      "aspect_ratio": 2.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 3359414,
+      "tier": "rectified_photo",
+      "wall": "west",
+      "recommended_world_size_m": [
+        3.85,
+        2.0
+      ],
+      "notes": "Hand-painted THE MAN CAVE Mario/Luigi/Piranha Plant mural from Photo 3; feathered into #dcd6cc drywall."
+    },
+    "west_simpsons_mural.png": {
+      "file": "west_simpsons_mural.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 1141144,
+      "tier": "rectified_photo",
+      "wall": "west",
+      "recommended_world_size_m": [
+        2.6,
+        2.6
+      ],
+      "character_uv_v_band": [
+        0.12,
+        0.78
+      ],
+      "notes": "Hand-painted Homer/Bart/Otto mural from Photo 3; foreground steel pipes & arcade cleaned to #dcd6cc drywall; 1:1 physical aspect inside 1024x1024."
+    },
+    "coors_bottle_cutout.png": {
+      "file": "coors_bottle_cutout.png",
+      "width": 1024,
+      "height": 384,
+      "aspect_ratio": 2.6667,
+      "mode": "RGBA",
+      "has_alpha": true,
+      "bytes": 687846,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        2.45,
+        0.92
+      ],
+      "rotZ_deg": 31.0,
+      "notes": "RGBA horizontal cutout (base left, cap right) for 12mm beveled 3D MDF mesh rotated +31 deg Z."
+    },
+    "coors_beer_splash.png": {
+      "file": "coors_beer_splash.png",
+      "width": 512,
+      "height": 512,
+      "aspect_ratio": 1.0,
+      "mode": "RGBA",
+      "has_alpha": true,
+      "bytes": 69028,
+      "tier": "hybrid_artwork",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.58,
+        0.68
+      ],
+      "notes": "RGBA hand-painted yellow pouring beer splash w/ bold black outlines below Coors cap."
+    },
+    "door_purple_plaque.png": {
+      "file": "door_purple_plaque.png",
+      "width": 512,
+      "height": 680,
+      "aspect_ratio": 0.7529,
+      "mode": "RGBA",
+      "has_alpha": true,
+      "bytes": 345450,
+      "tier": "hybrid_artwork",
+      "wall": "north_door",
+      "recommended_world_size_m": [
+        0.54,
+        0.72
+      ],
+      "notes": "RGBA ornate scalloped plum-purple Man Cave door plaque."
+    },
+    "door_red_sign.png": {
+      "file": "door_red_sign.png",
+      "width": 512,
+      "height": 340,
+      "aspect_ratio": 1.5059,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 153749,
+      "tier": "procedural_hero",
+      "wall": "north_door",
+      "recommended_world_size_m": [
+        0.42,
+        0.28
+      ],
+      "notes": "Red warning sign mounted lower on the white entry door."
+    },
+    "lemieux_print.png": {
+      "file": "lemieux_print.png",
+      "width": 512,
+      "height": 720,
+      "aspect_ratio": 0.7111,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 497732,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.42,
+        0.6
+      ],
+      "notes": "Monochrome Mario Lemieux #66 Penguins portrait print."
+    },
+    "north_tins_left.png": {
+      "file": "north_tins_left.png",
+      "width": 512,
+      "height": 1024,
+      "aspect_ratio": 0.5,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 735698,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.36,
+        1.05
+      ],
+      "notes": "4-tin vertical vintage gallery stack below Lemieux (bottles, Ice Cold Coke, Man Cave, green/red tin)."
+    },
+    "north_tins_upper.png": {
+      "file": "north_tins_upper.png",
+      "width": 1024,
+      "height": 512,
+      "aspect_ratio": 2.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 766966,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        2.1,
+        0.92
+      ],
+      "notes": "Upper beer/whiskey tin cluster above Coors bottle (pub prints, Jack Daniel's, Jim Beam, Coors, Jays, Budweiser)."
+    },
+    "north_tins_right.png": {
+      "file": "north_tins_right.png",
+      "width": 768,
+      "height": 1024,
+      "aspect_ratio": 0.75,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 1078053,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        1.2,
+        1.6
+      ],
+      "notes": "Right-side vintage tin gallery + ICE pin-up poster cluster."
+    },
+    "nw_coke_framed.png": {
+      "file": "nw_coke_framed.png",
+      "width": 1024,
+      "height": 640,
+      "aspect_ratio": 1.6,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 816624,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.88,
+        0.54
+      ],
+      "notes": "Framed vintage Coca-Cola art upper-left of entry door."
+    },
+    "nw_hockey_poster.png": {
+      "file": "nw_hockey_poster.png",
+      "width": 512,
+      "height": 640,
+      "aspect_ratio": 0.8,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 441887,
+      "tier": "rectified_photo",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.56,
+        0.68
+      ],
+      "notes": "Glossy red/orange hockey player poster lower-left of entry door."
+    },
+    "east_posters_left.png": {
+      "file": "east_posters_left.png",
+      "width": 1024,
+      "height": 512,
+      "aspect_ratio": 2.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 694659,
+      "tier": "rectified_photo",
+      "wall": "east",
+      "recommended_world_size_m": [
+        2.45,
+        0.82
+      ],
+      "notes": "4 dark thriller/action movie posters left of Pepsi chalkboard (UV slices U=[0..0.24, 0.25..0.48, 0.50..0.72, 0.74..1.0])."
+    },
+    "east_scarface.png": {
+      "file": "east_scarface.png",
+      "width": 1024,
+      "height": 700,
+      "aspect_ratio": 1.4629,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 857990,
+      "tier": "rectified_photo",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.94,
+        0.64
+      ],
+      "notes": "Rectified Scarface landscape poster w/ crisp sharpened title block."
+    },
+    "east_anchorman.png": {
+      "file": "east_anchorman.png",
+      "width": 768,
+      "height": 1024,
+      "aspect_ratio": 0.75,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 906601,
+      "tier": "rectified_photo",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.78,
+        1.0
+      ],
+      "notes": "Rectified Anchorman portrait poster w/ crisp sharpened title block."
+    },
+    "east_borat.png": {
+      "file": "east_borat.png",
+      "width": 720,
+      "height": 1024,
+      "aspect_ratio": 0.7031,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 828982,
+      "tier": "rectified_photo",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.68,
+        0.96
+      ],
+      "notes": "Rectified Borat portrait poster w/ crisp sharpened title block."
+    },
+    "cardboard_box.png": {
+      "file": "cardboard_box.png",
+      "width": 1024,
+      "height": 640,
+      "aspect_ratio": 1.6,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 847900,
+      "tier": "rectified_photo",
+      "wall": "north_floor",
+      "recommended_world_size_m": [
+        2.24,
+        1.04
+      ],
+      "notes": "Leaning kraft brown cardboard box w/ crisp black shipping icons & twin cutouts; pong table occlusion removed."
+    },
+    "arcade_screen.png": {
+      "file": "arcade_screen.png",
+      "width": 512,
+      "height": 512,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 161548,
+      "tier": "procedural_hero",
+      "wall": "west_arcade",
+      "recommended_world_size_m": [
+        0.52,
+        0.44
+      ],
+      "notes": "Glowing retro CRT attract screen for ArcadeScreenGlow emissive material."
+    },
+    "arcade_marquee.png": {
+      "file": "arcade_marquee.png",
+      "width": 512,
+      "height": 160,
+      "aspect_ratio": 3.2,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 28565,
+      "tier": "procedural_hero",
+      "wall": "west_arcade",
+      "recommended_world_size_m": [
+        0.62,
+        0.19
+      ],
+      "notes": "Glowing TOURNAMENT arcade marquee for ArcadeMarqueeGlow emissive material."
+    },
+    "sticker_cabinet.png": {
+      "file": "sticker_cabinet.png",
+      "width": 512,
+      "height": 640,
+      "aspect_ratio": 0.8,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 300896,
+      "tier": "procedural_hero",
+      "wall": "west_nw",
+      "recommended_world_size_m": [
+        0.64,
+        0.78
+      ],
+      "notes": "White sticker-bombed Monster/Rockstar/skate cabinet door matching Photo 3."
+    },
+    "couch_stripe.png": {
+      "file": "couch_stripe.png",
+      "width": 512,
+      "height": 512,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 396676,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "notes": "Tileable vintage dark-brown, taupe & burgundy ribbed/striped upholstery fabric."
+    },
+    "couch_stripe_nor.png": {
+      "file": "couch_stripe_nor.png",
+      "width": 512,
+      "height": 512,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 40920,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "colorspace": "Non-Color",
+      "notes": "OpenGL tangent-space normal map matching couch_stripe.png."
+    },
+    "pong_tabletop.png": {
+      "file": "pong_tabletop.png",
+      "width": 2048,
+      "height": 1024,
+      "aspect_ratio": 2.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 134422,
+      "tier": "procedural_hero",
+      "wall": "east_prop",
+      "recommended_world_size_m": [
+        2.5,
+        0.9
+      ],
+      "notes": "Clean zero-glare painted K-R-A-Z Beer Pong tabletop (U=South->North, V=West->East)."
+    },
+    "pong_tabletop_rough.png": {
+      "file": "pong_tabletop_rough.png",
+      "width": 2048,
+      "height": 1024,
+      "aspect_ratio": 2.0,
+      "mode": "L",
+      "has_alpha": false,
+      "bytes": 176101,
+      "tier": "procedural_hero",
+      "colorspace": "Non-Color",
+      "notes": "Clearcoat micro-roughness map w/ subtle cup-rack rings & matte fold seam for PongTableGloss."
+    },
+    "coke_5c_header.png": {
+      "file": "coke_5c_header.png",
+      "width": 1024,
+      "height": 340,
+      "aspect_ratio": 3.0118,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 271206,
+      "tier": "procedural_hero",
+      "wall": "north",
+      "recommended_world_size_m": [
+        1.04,
+        0.34
+      ],
+      "notes": "Drink Coca-Cola IN BOTTLES 5c framed header above entry door."
+    },
+    "coke_sold_here.png": {
+      "file": "coke_sold_here.png",
+      "width": 1024,
+      "height": 180,
+      "aspect_ratio": 5.6889,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 179481,
+      "tier": "procedural_hero",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.8,
+        0.14
+      ],
+      "notes": "Crimson Coca-Cola SOLD HERE tin sign."
+    },
+    "puck_stops_here.png": {
+      "file": "puck_stops_here.png",
+      "width": 1024,
+      "height": 160,
+      "aspect_ratio": 6.4,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 135082,
+      "tier": "procedural_hero",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.8,
+        0.12
+      ],
+      "notes": "Dark-navy THE PUCK STOPS HERE hockey plaque."
+    },
+    "whiteboard_hockey.png": {
+      "file": "whiteboard_hockey.png",
+      "width": 1024,
+      "height": 440,
+      "aspect_ratio": 2.3273,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 310198,
+      "tier": "procedural_hero",
+      "wall": "north",
+      "recommended_world_size_m": [
+        1.1,
+        0.46
+      ],
+      "notes": "Black-framed hockey/beer dry-erase scoreboard."
+    },
+    "penguins_street.png": {
+      "file": "penguins_street.png",
+      "width": 1024,
+      "height": 160,
+      "aspect_ratio": 6.4,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 157498,
+      "tier": "procedural_hero",
+      "wall": "north",
+      "recommended_world_size_m": [
+        0.92,
+        0.13
+      ],
+      "notes": "Gold-yellow PITTSBURGH PENGUINS AVE street sign."
+    },
+    "pong_house_rules.png": {
+      "file": "pong_house_rules.png",
+      "width": 768,
+      "height": 1024,
+      "aspect_ratio": 0.75,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 869424,
+      "tier": "procedural_hero",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.56,
+        0.76
+      ],
+      "notes": "Vintage yellow BEER PONG HOUSE RULES poster."
+    },
+    "pong_cup_sign.png": {
+      "file": "pong_cup_sign.png",
+      "width": 1024,
+      "height": 736,
+      "aspect_ratio": 1.3913,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 795733,
+      "tier": "procedural_hero",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.78,
+        0.56
+      ],
+      "notes": "Aged cream BEER PONG red Solo-cup pyramid poster."
+    },
+    "pong_racks.png": {
+      "file": "pong_racks.png",
+      "width": 768,
+      "height": 1024,
+      "aspect_ratio": 0.75,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 793253,
+      "tier": "procedural_hero",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.64,
+        0.82
+      ],
+      "notes": "Vintage teal BEER PONG RACKS 16-formation chart poster."
+    },
+    "pepsi_chalkboard.png": {
+      "file": "pepsi_chalkboard.png",
+      "width": 768,
+      "height": 1024,
+      "aspect_ratio": 0.75,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 656257,
+      "tier": "procedural_hero",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.52,
+        0.7
+      ],
+      "notes": "Distressed vintage PEPSI tin & charcoal chalkboard sign."
+    },
+    "coke_red_strip.png": {
+      "file": "coke_red_strip.png",
+      "width": 1024,
+      "height": 300,
+      "aspect_ratio": 3.4133,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 255519,
+      "tier": "procedural_hero",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.54,
+        0.16
+      ],
+      "notes": "Bright red Coca-Cola tin strip mounted on wood planks."
+    },
+    "dartboard.png": {
+      "file": "dartboard.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGBA",
+      "has_alpha": true,
+      "bytes": 610809,
+      "tier": "procedural_hero",
+      "wall": "east",
+      "recommended_world_size_m": [
+        0.46,
+        0.46
+      ],
+      "notes": "RGBA regulation bristle dartboard with exact clockwise numbering & wire spider."
+    },
+    "beige_carpet_diff.png": {
+      "file": "beige_carpet_diff.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 1915298,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "recommended_repeat": [
+        6,
+        8
+      ],
+      "notes": "Seamless warm beige/taupe low-pile flecked residential garage carpet diffuse."
+    },
+    "beige_carpet_nor.png": {
+      "file": "beige_carpet_nor.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 2177529,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "colorspace": "Non-Color",
+      "notes": "OpenGL tangent-space carpet loop-pile normal map."
+    },
+    "beige_carpet_rough.png": {
+      "file": "beige_carpet_rough.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "L",
+      "has_alpha": false,
+      "bytes": 367945,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "colorspace": "Non-Color",
+      "notes": "Matte low-pile carpet roughness map (0.88..0.98)."
+    },
+    "drywall_diff.png": {
+      "file": "drywall_diff.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 758459,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "recommended_repeat": [
+        4,
+        2
+      ],
+      "notes": "Seamless #dcd6cc garage drywall with subtle taped mud seams & orange-peel paint stipple."
+    },
+    "drywall_nor.png": {
+      "file": "drywall_nor.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 816773,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "colorspace": "Non-Color",
+      "notes": "OpenGL tangent-space orange-peel paint roller & mud-seam normal map."
+    },
+    "concrete_curb_diff.png": {
+      "file": "concrete_curb_diff.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 1633558,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "recommended_repeat": [
+        4,
+        1
+      ],
+      "notes": "Seamless scuffed residential garage foundation concrete & steps diffuse."
+    },
+    "concrete_curb_nor.png": {
+      "file": "concrete_curb_nor.png",
+      "width": 1024,
+      "height": 1024,
+      "aspect_ratio": 1.0,
+      "mode": "RGB",
+      "has_alpha": false,
+      "bytes": 1227655,
+      "tier": "pbr_surface",
+      "tileable": true,
+      "colorspace": "Non-Color",
+      "notes": "OpenGL tangent-space concrete aggregate & trowel normal map."
+    }
+  }
+}
