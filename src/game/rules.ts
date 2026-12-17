@@ -15,6 +15,52 @@ export function otherTeam(team: TeamId): TeamId {
 }
 
 /**
+ * Returns true if the second thrower landing in `hole` cancels an uncancelled
+ * washer that the first thrower already placed in that exact same hole.
+ */
+export function doesThrowCancelOpponent(
+  firstThrows: ReadonlyArray<HoleValue>,
+  secondThrowsBefore: ReadonlyArray<HoleValue>,
+  hole: HoleValue,
+): boolean {
+  if (hole === 0) return false;
+  const oppCount = firstThrows.filter((v) => v === hole).length;
+  if (oppCount === 0) return false;
+  const myPriorCount = secondThrowsBefore.filter((v) => v === hole).length;
+  return myPriorCount < oppCount;
+}
+
+/**
+ * Computes per-throw cancellation flags (1-for-1 in matching holes only) so the live
+ * scoreboard dots can cross out cancelled washers immediately as Turn 2 unfolds.
+ */
+export function computeCancelledThrowIndices(
+  blueThrows: ReadonlyArray<HoleValue>,
+  redThrows: ReadonlyArray<HoleValue>,
+): { blueCancelled: boolean[]; redCancelled: boolean[] } {
+  const blueCancelled = blueThrows.map(() => false);
+  const redCancelled = redThrows.map(() => false);
+
+  for (const hole of HOLE_VALUES) {
+    const blueIdxs: number[] = [];
+    const redIdxs: number[] = [];
+    blueThrows.forEach((v, i) => {
+      if (v === hole) blueIdxs.push(i);
+    });
+    redThrows.forEach((v, i) => {
+      if (v === hole) redIdxs.push(i);
+    });
+    const pairs = Math.min(blueIdxs.length, redIdxs.length);
+    for (let k = 0; k < pairs; k++) {
+      blueCancelled[blueIdxs[k]] = true;
+      redCancelled[redIdxs[k]] = true;
+    }
+  }
+
+  return { blueCancelled, redCancelled };
+}
+
+/**
  * Checks whether 3 throws in a single turn constitute a "Do-Re-Mi":
  * - Straight: one washer in each hole (1, 3, 5) in any order
  * - Triple: all three washers in the exact same hole (1-1-1, 3-3-3, or 5-5-5)

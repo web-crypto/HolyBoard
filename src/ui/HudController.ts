@@ -1,4 +1,5 @@
 import { MAX_FLATNESS_TILT_DEG } from '../game/constants';
+import { computeCancelledThrowIndices } from '../game/rules';
 import type {
   AiDifficulty,
   BoardSide,
@@ -301,8 +302,16 @@ export class HudController {
     this.blueScoreEl.textContent = String(params.blueScore);
     this.redScoreEl.textContent = String(params.redScore);
 
-    this.renderThrowDots(this.blueDotsEl, params.blueThrows, 'blue');
-    this.renderThrowDots(this.redDotsEl, params.redThrows, 'red');
+    // Cross out cancelled same-hole washers live on the top HUD (skip while defending a Do-Re-Mi walk-off)
+    const { blueCancelled, redCancelled } = params.pendingDoReMiTeam
+      ? {
+          blueCancelled: params.blueThrows.map(() => false),
+          redCancelled: params.redThrows.map(() => false),
+        }
+      : computeCancelledThrowIndices(params.blueThrows, params.redThrows);
+
+    this.renderThrowDots(this.blueDotsEl, params.blueThrows, 'blue', blueCancelled);
+    this.renderThrowDots(this.redDotsEl, params.redThrows, 'red', redCancelled);
 
     const sideLabel = params.activeSide === 'south' ? 'SOUTH → NORTH' : 'NORTH → SOUTH';
     this.turnBannerEl.innerHTML = `<span class="team-dot ${params.activeTeam}"></span> ${escapeHtml(params.activePlayerLabel)} · <span class="muted">${sideLabel}</span>`;
@@ -366,13 +375,20 @@ export class HudController {
     });
   }
 
-  private renderThrowDots(container: HTMLElement, throws: HoleValue[], team: TeamId): void {
+  private renderThrowDots(
+    container: HTMLElement,
+    throws: HoleValue[],
+    team: TeamId,
+    cancelled: boolean[],
+  ): void {
     let html = '';
     for (let i = 0; i < 3; i++) {
       if (i < throws.length) {
         const v = throws[i];
         if (v > 0) {
-          html += `<span class="w-dot scored ${team}">${v}</span>`;
+          const cancelCls = cancelled[i] ? ' cancelled' : '';
+          const titleAttr = cancelled[i] ? ' title="Cancelled"' : '';
+          html += `<span class="w-dot scored ${team}${cancelCls}"${titleAttr}>${v}</span>`;
         } else {
           html += `<span class="w-dot missed">×</span>`;
         }
@@ -482,7 +498,7 @@ export class HudController {
 
   public showCallout(
     text: string,
-    variant: 'info' | 'gold' | 'green' | 'warn' | 'doremi' | 'knockin' = 'info',
+    variant: 'info' | 'gold' | 'green' | 'warn' | 'doremi' | 'knockin' | 'cancel' = 'info',
     durationMs = 1550,
   ): void {
     if (this.calloutTimeout !== null) {
@@ -516,15 +532,28 @@ export class HudController {
 
     rowsEl.innerHTML = res.holes
       .map((h) => {
-        const cancelText = h.cancelled > 0 ? `${h.cancelled} cancelled` : 'No cancel';
-        const blueNet = h.blueNetPoints > 0 ? `+${h.blueNetPoints}` : '—';
-        const redNet = h.redNetPoints > 0 ? `+${h.redNetPoints}` : '—';
+        const hasCancel = h.cancelled > 0;
+        const cancelText = hasCancel
+          ? h.cancelled === 1
+            ? '🚫 CANCELLED'
+            : `🚫 ${h.cancelled}× CANCEL`
+          : '—';
+        const blueNet = h.blueNetPoints > 0 ? `+${h.blueNetPoints}` : hasCancel ? '0' : '—';
+        const redNet = h.redNetPoints > 0 ? `+${h.redNetPoints}` : hasCancel ? '0' : '—';
+        const blueCountHtml =
+          hasCancel && h.blueNetPoints === 0
+            ? `<s class="t-cancelled-count">${h.blueCount} in</s>`
+            : `${h.blueCount} in`;
+        const redCountHtml =
+          hasCancel && h.redNetPoints === 0
+            ? `<s class="t-cancelled-count">${h.redCount} in</s>`
+            : `${h.redCount} in`;
         return `
-          <div class="tally-row">
+          <div class="tally-row${hasCancel ? ' has-cancel' : ''}">
             <span class="t-hole">HOLE ${h.hole} <small>(${h.hole}pt)</small></span>
-            <span class="t-val blue">${h.blueCount} in · <b>${blueNet}</b></span>
-            <span class="t-cancel">${cancelText}</span>
-            <span class="t-val red">${h.redCount} in · <b>${redNet}</b></span>
+            <span class="t-val blue">${blueCountHtml} · <b>${blueNet}</b></span>
+            <span class="t-cancel${hasCancel ? ' cancelled' : ''}">${cancelText}</span>
+            <span class="t-val red">${redCountHtml} · <b>${redNet}</b></span>
           </div>
         `;
       })

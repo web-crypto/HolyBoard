@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { applyScoreDelta, detectDoReMi, resolveHalfRound } from './rules';
+import {
+  applyScoreDelta,
+  computeCancelledThrowIndices,
+  detectDoReMi,
+  doesThrowCancelOpponent,
+  resolveHalfRound,
+} from './rules';
 
 describe('HolyBoard Rules Engine', () => {
   it('detects straight 1-3-5 Do-Re-Mi in any order', () => {
@@ -121,5 +127,22 @@ describe('HolyBoard Rules Engine', () => {
     expect(res.winner).toBeNull();
     expect(res.blueScore.after).toBe(18);
     expect(res.redScore.after).toBe(18);
+  });
+
+  it('identifies live same-hole cancellations during Turn 2 accurately', () => {
+    // Thrower 1 sank [3, 3, 1]
+    expect(doesThrowCancelOpponent([3, 3, 1], [], 3)).toBe(true); // 1st 3 cancels
+    expect(doesThrowCancelOpponent([3, 3, 1], [3], 3)).toBe(true); // 2nd 3 cancels
+    expect(doesThrowCancelOpponent([3, 3, 1], [3, 3], 3)).toBe(false); // 3rd 3 scores +3!
+    expect(doesThrowCancelOpponent([3, 3, 1], [], 5)).toBe(false); // Hole 5 didn't match
+    expect(doesThrowCancelOpponent([3, 3, 1], [], 1)).toBe(true); // Hole 1 cancels
+    expect(doesThrowCancelOpponent([3, 3, 1], [], 0)).toBe(false); // Miss never cancels
+  });
+
+  it('marks exact 1-for-1 cancelled throw dot indices across both teams', () => {
+    const { blueCancelled, redCancelled } = computeCancelledThrowIndices([3, 5, 3], [3, 1, 5]);
+    // Blue has two 3s & one 5; Red has one 3, one 1, one 5 -> first 3 and the 5 cancel!
+    expect(blueCancelled).toEqual([true, true, false]);
+    expect(redCancelled).toEqual([true, false, true]);
   });
 });

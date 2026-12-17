@@ -18,7 +18,7 @@ import {
   TEAM_COLORS,
   getBoardHoleWorldPositions,
 } from './constants';
-import { detectDoReMi, otherTeam, resolveHalfRound } from './rules';
+import { detectDoReMi, doesThrowCancelOpponent, otherTeam, resolveHalfRound } from './rules';
 import type {
   AiDifficulty,
   BoardSide,
@@ -148,6 +148,7 @@ export class HolyBoardGame {
   private settlePostTimer = 0;
   private waitingForSecondaryWashers = 0;
   private knockInOccurredThisThrow = false;
+  private holeDropCancelFiredThisThrow = false;
   private slowMoActive = false;
   private currentTimeScale = 1.0;
   private doReMiWatch: DoReMiWatchState | null = null;
@@ -301,7 +302,6 @@ export class HolyBoardGame {
       onHoleDrop: (boardSide, holeVal, team, washer) => {
         const board = boardSide === 'south' ? this.southBoard : this.northBoard;
         const idx: 0 | 1 | 2 = holeVal === 1 ? 0 : holeVal === 3 ? 1 : 2;
-        board.flashHole(idx, TEAM_COLORS[team].hex);
 
         const holeSpec = getBoardHoleWorldPositions(boardSide).find((h) => h.value === holeVal);
         const holeX = holeSpec?.x ?? 0;
@@ -309,24 +309,51 @@ export class HolyBoardGame {
 
         const isKnockIn = Boolean(washer && washer !== this.activeWasher);
         if (isKnockIn) {
-          this.knockInOccurredThisThrow = true;
-          this.sound.playKnockInChime(holeVal);
-          this.hud.showCallout(
-            `💥 KNOCK-IN! +${holeVal} FOR ${team.toUpperCase()}!`,
-            'knockin',
-            1950,
+          const prevCancelledPairs = Math.min(
+            this.firstThrows.filter((v) => v === holeVal).length,
+            this.secondThrows.filter((v) => v === holeVal).length,
           );
+          this.knockInOccurredThisThrow = true;
+          // Immediately re-sync live board scores so scoreboard dots update & knock-in cancels/Do-Re-Mi count!
+          this.syncLiveThrowsFromPhysics();
+          this.checkKnockInCompletedFirstDoReMi();
+
+          const nextCancelledPairs = Math.min(
+            this.firstThrows.filter((v) => v === holeVal).length,
+            this.secondThrows.filter((v) => v === holeVal).length,
+          );
+          const knockInCancelled = !this.pendingDoReMiTeam && nextCancelledPairs > prevCancelledPairs;
+
+          board.flashHole(idx, knockInCancelled ? 0xff6a3d : TEAM_COLORS[team].hex);
+          if (knockInCancelled) {
+            this.sound.playCancelSound(holeVal);
+            this.hud.showCallout(`🚫 KNOCK-IN · CANCELLED ${holeVal}!`, 'cancel', 1950);
+          } else {
+            this.sound.playKnockInChime(holeVal);
+            this.hud.showCallout(
+              `💥 KNOCK-IN! +${holeVal} FOR ${team.toUpperCase()}!`,
+              'knockin',
+              1950,
+            );
+          }
           this.characters.triggerTeamCelebrate(team, 1.55);
           this.spawnConfetti(holeX, BOARD_HEIGHT + 0.32, holeZ, holeVal === 5 ? 44 : 28, team);
           if (holeVal === 5) {
             this.stats.fivesSunk++;
           }
-          // Immediately re-sync live board scores so scoreboard dots update & knock-in Do-Re-Mi counts!
-          this.syncLiveThrowsFromPhysics();
-          this.checkKnockInCompletedFirstDoReMi();
           this.syncScoreboard();
         } else {
-          this.sound.playScoreChime(holeVal);
+          const isCancel =
+            this.turnInHalf === 2 &&
+            !this.pendingDoReMiTeam &&
+            doesThrowCancelOpponent(this.firstThrows, this.secondThrows, holeVal);
+          board.flashHole(idx, isCancel ? 0xff6a3d : TEAM_COLORS[team].hex);
+          if (isCancel) {
+            this.holeDropCancelFiredThisThrow = true;
+            this.sound.playCancelSound(holeVal);
+          } else {
+            this.sound.playScoreChime(holeVal);
+          }
           this.characters.triggerTeamCelebrate(team, 1.35);
           if (holeVal === 5) {
             this.stats.fivesSunk++;
@@ -539,6 +566,7 @@ export class HolyBoardGame {
     this.doReMiCloseupReleased = false;
     this.doReMiSlowMoElapsed = 0;
     this.knockInOccurredThisThrow = false;
+    this.holeDropCancelFiredThisThrow = false;
     this.waitingForSecondaryWashers = 0;
     this.cellyElapsed = 0;
     this.cellyContactFired = false;
@@ -782,6 +810,7 @@ export class HolyBoardGame {
     this.settlePostTimer = 0;
     this.waitingForSecondaryWashers = 0;
     this.knockInOccurredThisThrow = false;
+    this.holeDropCancelFiredThisThrow = false;
     this.slowMoActive = false;
     this.currentTimeScale = 1.0;
 
@@ -814,8 +843,18 @@ export class HolyBoardGame {
     const washer = this.activeWasher;
     if (!washer) return;
 
+    // Re-sync earlier live washers FIRST (while activeWasher is still set so it is skipped),
+    // so cancel detection reflects any earlier knock-ins accurately before recording this throw!
+    this.syncLiveThrowsFromPhysics();
+
     const scoredHole = this.physics.detectHoleForWasher(washer);
     const turnArr = this.getCurrentTurnThrows();
+    const isCancel =
+      this.turnInHalf === 2 &&
+      !this.pendingDoReMiTeam &&
+      scoredHole > 0 &&
+      doesThrowCancelOpponent(this.firstThrows, turnArr, scoredHole);
+
     turnArr.push(scoredHole);
     this.activeWasher = null;
     this.doReMiTargetHolePos = null;
@@ -825,13 +864,15 @@ export class HolyBoardGame {
     this.currentTimeScale = 1.0;
     this.setCharactersLookAt(null);
 
-    // Always re-sync BOTH firstThrows and secondThrows from every live physics washer
-    // so no dunk or late-settling knock-in can ever be missed!
-    this.syncLiveThrowsFromPhysics();
     this.checkKnockInCompletedFirstDoReMi();
 
-    // Crisp result callout (avoid overwriting an awesome knock-in banner with a mundane 0/miss!)
-    if (scoredHole === 5) {
+    // Crisp result callout — call out cancellations immediately instead of "+1/+3/+5"!
+    if (isCancel && scoredHole > 0) {
+      if (!this.holeDropCancelFiredThisThrow) {
+        this.sound.playCancelSound(scoredHole as 1 | 3 | 5);
+      }
+      this.hud.showCallout(`🚫 CANCELLED ${scoredHole}!`, 'cancel', 1750);
+    } else if (scoredHole === 5) {
       this.hud.showCallout('🔥 +5 POINTER!!', 'gold');
     } else if (scoredHole === 3) {
       this.hud.showCallout('+3 MIDDLE HOLE!', 'green');

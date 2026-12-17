@@ -661,6 +661,19 @@ export class SoundEngine {
     }
   }
 
+  /** Crisp, unmistakable metallic wipe-out sting when a throw cancels an opponent's same-hole washer. */
+  public playCancelSound(holeValue: 1 | 3 | 5): void {
+    this.vibrate([22, 26, 38]);
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const base = holeValue === 5 ? 698.46 : holeValue === 3 ? 622.25 : 554.37;
+    // Metallic clash + descending "cancelled" double-hit (distinct from rising score chime)
+    this.tone(1980, 'sine', 0.09, 0.1, now + 0.03);
+    this.tone(base, 'triangle', 0.17, 0.18, now + 0.05);
+    this.tone(base * 0.749, 'triangle', 0.28, 0.19, now + 0.15); // crisp descending fourth
+    this.tone(base * 0.5, 'sine', 0.26, 0.12, now + 0.16);
+  }
+
   public playDoReMiWatchCue(): void {
     this.vibrate([12, 24, 18]);
     if (this.muted || !this.ctx) return;
