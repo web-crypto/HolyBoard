@@ -1,4 +1,4 @@
-import type { ThemeId } from '../game/types';
+import type { ThemeId, ThrowArc } from '../game/types';
 import type { CollisionSoundKind } from '../physics/PhysicsWorld';
 
 /**
@@ -391,6 +391,22 @@ export class SoundEngine {
     this.tone(3320, 'sine', 0.07, 0.05, now + 0.008);
   }
 
+  public playArcSelect(arc: ThrowArc): void {
+    this.vibrate(9);
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (arc === 'low') {
+      this.tone(440, 'triangle', 0.065, 0.1, now);
+      this.tone(392, 'sine', 0.075, 0.08, now + 0.025);
+    } else if (arc === 'mid') {
+      this.tone(587.33, 'triangle', 0.075, 0.1, now);
+      this.tone(659.25, 'sine', 0.07, 0.07, now + 0.025);
+    } else {
+      this.tone(698.46, 'triangle', 0.075, 0.1, now);
+      this.tone(932.33, 'sine', 0.095, 0.09, now + 0.03);
+    }
+  }
+
   public playThrowWhoosh(flatnessError: number): void {
     if (this.muted || !this.ctx || !this.whiteNoiseBuffer) return;
     const now = this.ctx.currentTime;
@@ -503,6 +519,129 @@ export class SoundEngine {
     // Rising high-stakes harmonic pulse (A5 -> E6)
     this.tone(880, 'triangle', 0.22, 0.12, now);
     this.tone(1318.51, 'sine', 0.34, 0.13, now + 0.09);
+  }
+
+  /** Hype metallic spark + celebratory upward chime when a sitting washer gets knocked into a hole! */
+  public playKnockInChime(holeValue: 1 | 3 | 5 = 3): void {
+    this.vibrate([22, 24, 34, 24, 52]);
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Crisp bright steel clash accent
+    this.tone(2240, 'sine', 0.11, 0.12, now);
+    this.tone(3380, 'sine', 0.09, 0.08, now + 0.01);
+
+    const chord =
+      holeValue === 5
+        ? [587.33, 739.99, 880, 1174.66, 1479.98]
+        : holeValue === 3
+          ? [523.25, 659.25, 783.99, 1046.5]
+          : [493.88, 659.25, 783.99];
+    chord.forEach((freq, i) => {
+      this.tone(freq, i === chord.length - 1 ? 'sine' : 'triangle', 0.28, 0.17, now + 0.03 + i * 0.052);
+    });
+  }
+
+  /** Crisp low cinematic suspense swell as Throw #3 closes in during Do-Re-Mi Watch slow-mo! */
+  public playDoReMiSuspense(): void {
+    this.vibrate([16, 95, 26]);
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const ctx = this.ctx;
+
+    // Warm cinematic sub-fifth swell (C2 + G2) through a gently opening lowpass filter
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(125, now);
+    lp.frequency.exponentialRampToValueAtTime(420, now + 0.65);
+    lp.frequency.exponentialRampToValueAtTime(140, now + 1.45);
+    lp.Q.value = 1.6;
+
+    const swellGain = ctx.createGain();
+    swellGain.gain.setValueAtTime(0.0001, now);
+    swellGain.gain.linearRampToValueAtTime(0.2, now + 0.55);
+    swellGain.gain.exponentialRampToValueAtTime(0.0008, now + 1.5);
+
+    const sub1 = ctx.createOscillator();
+    sub1.type = 'sine';
+    sub1.frequency.setValueAtTime(65.41, now);
+    sub1.frequency.linearRampToValueAtTime(69.3, now + 0.9);
+
+    const sub2 = ctx.createOscillator();
+    sub2.type = 'triangle';
+    sub2.frequency.setValueAtTime(98.0, now);
+    sub2.frequency.linearRampToValueAtTime(103.83, now + 0.9);
+
+    sub1.connect(lp);
+    sub2.connect(lp);
+    lp.connect(swellGain);
+    swellGain.connect(ctx.destination);
+
+    sub1.start(now);
+    sub2.start(now);
+    sub1.stop(now + 1.55);
+    sub2.stop(now + 1.55);
+
+    // Subtle dramatic heartbeat pulse + delicate upper tension shimmer
+    const beat = (t0: number, amp: number) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(76, t0);
+      o.frequency.exponentialRampToValueAtTime(40, t0 + 0.13);
+      g.gain.setValueAtTime(amp, t0);
+      g.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.15);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start(t0);
+      o.stop(t0 + 0.16);
+    };
+    beat(now, 0.15);
+    beat(now + 0.38, 0.19);
+    this.tone(1046.5, 'sine', 0.85, 0.045, now + 0.18);
+  }
+
+  /** Meaty knuckle-bump thump + jubilant Do-Re-Mi celebration fanfare on fist-bump contact! */
+  public playFistBumpCelly(): void {
+    this.vibrate([36, 26, 30, 26, 95]);
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const ctx = this.ctx;
+
+    // 1. Punchy low knuckle-bump thud
+    const thudOsc = ctx.createOscillator();
+    const thudGain = ctx.createGain();
+    thudOsc.type = 'sine';
+    thudOsc.frequency.setValueAtTime(160, now);
+    thudOsc.frequency.exponentialRampToValueAtTime(46, now + 0.14);
+    thudGain.gain.setValueAtTime(0.32, now);
+    thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    thudOsc.connect(thudGain);
+    thudGain.connect(ctx.destination);
+    thudOsc.start(now);
+    thudOsc.stop(now + 0.17);
+
+    // 2. Crisp tactile bump pop transient
+    if (this.whiteNoiseBuffer) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 920;
+      bp.Q.value = 1.4;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.22, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(ctx.destination);
+      src.start(now, 0.2, 0.08);
+    }
+
+    // 3. Jubilant Do-Re-Mi fanfare burst right out of the fist bump!
+    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98];
+    notes.forEach((freq, i) => {
+      this.tone(freq, i >= 4 ? 'sine' : 'triangle', 0.38, 0.19, now + 0.04 + i * 0.062);
+    });
   }
 
   public playDoReMiFanfare(): void {

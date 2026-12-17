@@ -9,12 +9,40 @@ import {
   THROW_GAP,
   getBoardHoleWorldPositions,
 } from '../game/constants';
-import type { BoardSide, TeamId } from '../game/types';
+import type { BoardSide, TeamId, ThrowArc } from '../game/types';
+
+interface ArcVisualProfile {
+  startY: number;
+  endY: number;
+  arcLift: number;
+  tipPitch: number;
+}
+
+const ARC_PROFILES: Record<ThrowArc, ArcVisualProfile> = {
+  low: {
+    startY: 0.14,
+    endY: BOARD_HEIGHT + 0.025,
+    arcLift: 0.06,
+    tipPitch: -0.08,
+  },
+  mid: {
+    startY: 0.25,
+    endY: BOARD_HEIGHT + 0.032,
+    arcLift: 0.36,
+    tipPitch: -0.26,
+  },
+  high: {
+    startY: 0.38,
+    endY: BOARD_HEIGHT + 0.04,
+    arcLift: 0.88,
+    tipPitch: -0.56,
+  },
+};
 
 /**
- * Subtle, refined 3D Aiming Pointer + Do-Re-Mi Watch Target Hole Halo:
- * - Compact, semi-transparent directional dashes starting cleanly ahead of the thrower's hands & HUD
- * - Crisp small arrowhead resting softly just in front of the target board
+ * Subtle, refined 3D Curved Shot-Arc Aiming Pointer + Do-Re-Mi Watch Target Hole Halo:
+ * - Sleek semi-transparent 3D dashes that gently arch upward to match Low Skid / Classic / High Lob
+ * - Crisp small arrowhead resting softly just in front of the target board, pitched to the descent angle
  * - Optional pulsing golden ring around the exact target hole during Do-Re-Mi Watch!
  */
 export class AimIndicator {
@@ -30,6 +58,13 @@ export class AimIndicator {
   private targetHoleMat: THREE.MeshBasicMaterial;
 
   private elapsed = 0;
+  private arcSwitchPulse = 0;
+  private isLocked = false;
+  private targetProfile: ArcVisualProfile = ARC_PROFILES.mid;
+  private currentStartY = ARC_PROFILES.mid.startY;
+  private currentEndY = ARC_PROFILES.mid.endY;
+  private currentArcLift = ARC_PROFILES.mid.arcLift;
+  private currentTipPitch = ARC_PROFILES.mid.tipPitch;
 
   constructor(scene: THREE.Scene) {
     this.group.add(this.pivot);
@@ -37,26 +72,26 @@ export class AimIndicator {
     this.mat = new THREE.MeshBasicMaterial({
       color: TEAM_COLORS.blue.hex,
       transparent: true,
-      opacity: 0.42,
-      side: THREE.DoubleSide,
+      opacity: 0.44,
       depthWrite: false,
     });
 
     this.tipMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.65,
+      opacity: 0.68,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
 
-    // Subtle thin dashed markers starting 1.55m forward (well past the bottom HUD & hands!)
-    const dashGeo = new THREE.PlaneGeometry(0.014, 0.14);
-    dashGeo.rotateX(-Math.PI / 2);
+    // Slim 3D bar dashes stay clearly legible from FPV across flat low-skid AND steep high-lob tangents!
+    const dashGeo = new THREE.BoxGeometry(0.017, 0.007, 0.13);
+    const dashCount = 9;
 
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < dashCount; i++) {
       const m = new THREE.Mesh(dashGeo, this.mat);
-      m.position.set(0, 0.03, -(1.55 + i * 0.36));
+      m.position.set(0, 0.16, -(1.38 + i * 0.25));
+      m.renderOrder = 2;
       this.pivot.add(m);
       this.dashes.push(m);
     }
@@ -71,7 +106,8 @@ export class AimIndicator {
     const tipGeo = new THREE.ShapeGeometry(tipShape);
     tipGeo.rotateX(-Math.PI / 2);
     this.arrowTip = new THREE.Mesh(tipGeo, this.tipMat);
-    this.arrowTip.position.set(0, BOARD_HEIGHT + 0.02, -(THROW_GAP - 0.08));
+    this.arrowTip.position.set(0, BOARD_HEIGHT + 0.03, -(THROW_GAP - 0.08));
+    this.arrowTip.renderOrder = 2;
     this.pivot.add(this.arrowTip);
 
     this.group.visible = false;
@@ -92,6 +128,19 @@ export class AimIndicator {
     this.targetHoleHalo.visible = false;
     this.targetHoleHalo.renderOrder = 3;
     scene.add(this.targetHoleHalo);
+  }
+
+  public setArc(arc: ThrowArc, instant = false): void {
+    this.targetProfile = ARC_PROFILES[arc];
+    if (instant) {
+      this.currentStartY = this.targetProfile.startY;
+      this.currentEndY = this.targetProfile.endY;
+      this.currentArcLift = this.targetProfile.arcLift;
+      this.currentTipPitch = this.targetProfile.tipPitch;
+      this.arcSwitchPulse = 0;
+    } else {
+      this.arcSwitchPulse = 1.0;
+    }
   }
 
   public setTargetHoleHint(throwFromSide: BoardSide, hole: 1 | 3 | 5 | null): void {
@@ -118,9 +167,15 @@ export class AimIndicator {
   }
 
   public setAim(aimNormalized: number, locked: boolean): void {
+    this.isLocked = locked;
     this.pivot.rotation.y = -aimNormalized * MAX_AIM_ANGLE_RAD;
-    this.mat.opacity = locked ? 0.18 : 0.44;
-    this.tipMat.opacity = locked ? 0.25 : 0.68;
+    this.updateOpacity();
+  }
+
+  private updateOpacity(): void {
+    const boost = this.arcSwitchPulse * 0.24;
+    this.mat.opacity = Math.min(0.85, (this.isLocked ? 0.28 : 0.48) + boost);
+    this.tipMat.opacity = Math.min(0.95, (this.isLocked ? 0.38 : 0.72) + boost);
   }
 
   public update(dt: number): void {
@@ -133,14 +188,45 @@ export class AimIndicator {
       this.targetHoleMat.opacity = 0.45 + pulse * 0.42;
     }
 
+    // Smoothly morph the 3D arc height & tangent whenever the player toggles LOW / CLASSIC / HIGH
+    const morph = 1 - Math.exp(-12.0 * dt);
+    this.currentStartY += (this.targetProfile.startY - this.currentStartY) * morph;
+    this.currentEndY += (this.targetProfile.endY - this.currentEndY) * morph;
+    this.currentArcLift += (this.targetProfile.arcLift - this.currentArcLift) * morph;
+    this.currentTipPitch += (this.targetProfile.tipPitch - this.currentTipPitch) * morph;
+
+    if (this.arcSwitchPulse > 0.001) {
+      this.arcSwitchPulse = Math.max(0, this.arcSwitchPulse - dt * 2.1);
+      this.updateOpacity();
+    }
+
     if (!this.group.visible) return;
-    const startZ = 1.55;
-    const span = THROW_GAP - 0.25 - startZ;
+
+    // Span cleanly past bottom HUD & FPV hands up to just before the target board front edge
+    const startZ = 1.38;
+    const endZ = THROW_GAP - 0.18;
+    const span = endZ - startZ;
+
     this.dashes.forEach((d, idx) => {
-      const offset = ((idx / this.dashes.length) + this.elapsed * 0.28) % 1;
-      d.position.z = -(startZ + offset * span);
-      const fade = Math.sin(offset * Math.PI);
-      d.scale.set(1, 1, 0.6 + fade * 0.5);
+      const u = ((idx / this.dashes.length) + this.elapsed * 0.25) % 1;
+      const forward = startZ + u * span;
+      const y =
+        THREE.MathUtils.lerp(this.currentStartY, this.currentEndY, u) +
+        this.currentArcLift * 4 * u * (1 - u);
+
+      // Analytical slope dy / d(forward) so each dash aligns tangentially along the 3D parabola
+      const dyDu =
+        this.currentEndY - this.currentStartY + this.currentArcLift * 4 * (1 - 2 * u);
+      const slope = dyDu / span;
+
+      d.position.set(0, y, -forward);
+      d.rotation.x = Math.atan(slope);
+
+      const fade = Math.sin(u * Math.PI);
+      d.scale.set(1, 1, 0.55 + fade * 0.55);
     });
+
+    this.arrowTip.position.set(0, this.currentEndY, -(THROW_GAP - 0.08));
+    this.arrowTip.rotation.x = this.currentTipPitch;
   }
 }

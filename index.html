@@ -125,11 +125,12 @@
       <!-- Right-Side Vertical Power Bar (Step 2 & 3) -->
       <div id="power-wrap" class="power-wrap glass hidden">
         <div class="power-title">PWR</div>
+        <div id="power-arc-badge" class="power-arc-badge">MID</div>
         <div class="power-track">
-          <!-- Empirically calibrated 240Hz Rapier3D sweet-spot markers for 1, 3, and 5 pt holes -->
-          <div class="power-tick" data-hole="5" style="bottom: 70%"><span>5</span></div>
+          <!-- Dynamically calibrated 240Hz Rapier3D sweet-spot markers for 1, 3, and 5 pt holes -->
+          <div class="power-tick" data-hole="5" style="bottom: 81%"><span>5</span></div>
           <div class="power-tick" data-hole="3" style="bottom: 49%"><span>3</span></div>
-          <div class="power-tick" data-hole="1" style="bottom: 33%"><span>1</span></div>
+          <div class="power-tick" data-hole="1" style="bottom: 32%"><span>1</span></div>
           <div id="power-fill" class="power-fill"></div>
           <div id="power-knob" class="power-knob"></div>
         </div>
@@ -155,6 +156,28 @@
               <div class="fw-hole"></div>
             </div>
           </div>
+        </div>
+
+        <!-- Tactile Shot Arc Selector (active during Aim & Power) -->
+        <div id="arc-selector" class="arc-selector glass hidden" role="radiogroup" aria-label="Shot Arc">
+          <button type="button" class="arc-pill" data-arc="low" aria-pressed="false">
+            <svg class="arc-ico" viewBox="0 0 28 12" aria-hidden="true">
+              <path d="M2 10 Q14 7.5 26 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+            </svg>
+            <span>LOW SKID</span>
+          </button>
+          <button type="button" class="arc-pill active" data-arc="mid" aria-pressed="true">
+            <svg class="arc-ico" viewBox="0 0 28 12" aria-hidden="true">
+              <path d="M2 10 Q14 3 26 10" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+            </svg>
+            <span>CLASSIC</span>
+          </button>
+          <button type="button" class="arc-pill" data-arc="high" aria-pressed="false">
+            <svg class="arc-ico" viewBox="0 0 28 12" aria-hidden="true">
+              <path d="M2 10.5 Q14 -1.2 26 10.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+            </svg>
+            <span>HIGH LOB</span>
+          </button>
         </div>
 
         <div class="step-pills">
@@ -244,7 +267,7 @@
           <li><b>Same-Hole Cancellation:</b> Only washers in the <i>same hole</i> cancel 1-for-1 (e.g., 1+5 vs 3+3 means BOTH teams score +6!).</li>
           <li><b>21 On The Dot:</b> Go over 21 and you bounce back by the exact amount you went over (19 + 5 → 3 over → drops to 18).</li>
           <li><b>Do-Re-Mi Walk-Off:</b> Land <b>1-3-5</b> (one in each hole) OR <b>3 in the same hole</b> to win instantly — can <b>ONLY</b> be cancelled by an opponent's Do-Re-Mi!</li>
-          <li><b>3-Touch Frisbee Toss:</b> Tap <b>Aim</b> → Tap <b>Power</b> → Tap <b>Flatness</b> on the green level line for a clean flat skip!</li>
+          <li><b>3-Touch Frisbee Toss:</b> Pick your arc (<b>Low Skid</b>, <b>Classic</b>, or <b>High Lob</b>), then tap <b>Aim</b> → <b>Power</b> → <b>Flatness</b> on the green level line!</li>
         </ul>
       </div>
     </div>

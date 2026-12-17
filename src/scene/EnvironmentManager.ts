@@ -72,20 +72,36 @@ export function getCottageTerrainHeight(x: number, z: number): number {
     return -0.42 + smoothRise * (2.65 + Math.max(0, hill));
   }
 
+  // Smooth fade so the NW cottage headland tapers organically into the north cove before z = -13.6
+  const northBayFade = z < -7.8 ? 1.0 - Math.min(1, (-7.8 - z) / 4.4) : 1.0;
+
+  // Gentle wooded pine bluff rising behind the cottage on the left (-X < -4.2)
+  let bluffH = 0;
+  if (x < -4.2) {
+    const t = Math.min(1, (-4.2 - x) / 7.5);
+    const smoothT = t * t * (3.0 - 2.0 * t);
+    bluffH = (smoothT * 0.96 + Math.sin(z * 0.35) * 0.14 * smoothT) * northBayFade;
+  }
+
+  // Subtle wooded berm rising behind the south beach end (z > 6.8, tapering cleanly before east lake!)
+  let southBermH = 0;
+  if (z > 6.8 && x < 2.15) {
+    const tz = Math.min(1, (z - 6.8) / 7.4);
+    const smoothTz = tz * tz * (3.0 - 2.0 * tz);
+    const lakeTaper = Math.min(1, Math.max(0, (2.15 - x) / 2.2));
+    southBermH = smoothTz * lakeTaper * (0.58 + Math.sin(x * 0.42) * 0.08);
+  }
+
   // Playable sandy beach peninsula sloping gently into the reflective lake on +X > 2.05 and -Z < -5.35
   const rightDrop = x > 2.05 ? Math.min(1, (x - 2.05) / 4.8) : 0;
   const northDrop = z < -5.35 ? Math.min(1, (-5.35 - z) / 4.8) : 0;
-  const waterDip = Math.max(rightDrop, northDrop);
-  if (waterDip > 0) {
-    return -waterDip * waterDip * 1.35;
-  }
+  // Shield the NW pine headland (-X < -4.2) so bluff trees stay solidly on dry wooded ground
+  const bluffShield = (x < -4.2 ? Math.min(1, (-4.2 - x) / 3.0) : 0) * northBayFade;
+  const shieldedNorthDrop = northDrop * (1.0 - bluffShield * 0.88);
+  const waterDip = Math.max(rightDrop, shieldedNorthDrop);
+  const dipH = waterDip > 0 ? -waterDip * waterDip * 1.35 : 0;
 
-  // Gentle pine bluff rising behind the cottage on the left (-X < -4.2)
-  if (x < -4.2) {
-    const t = Math.min(1, (-4.2 - x) / 7.5);
-    return t * 0.95 + Math.sin(z * 0.35) * 0.14 * t;
-  }
-  return 0;
+  return Math.max(bluffH, southBermH) + dipH;
 }
 
 export class EnvironmentManager {
@@ -173,8 +189,8 @@ export class EnvironmentManager {
     this.bonfireLight.position.set(BONFIRE_POS.x, 1.05, BONFIRE_POS.z);
     this.scene.add(this.bonfireLight);
 
-    this.porchLight = new THREE.PointLight(0xffaa44, 0, 12, 1.5);
-    this.porchLight.position.set(-3.8, 2.2, -1.6);
+    this.porchLight = new THREE.PointLight(0xffaa44, 0, 14, 1.45);
+    this.porchLight.position.set(-5.6, 2.2, -1.6);
     this.scene.add(this.porchLight);
 
     this.buildBackyardWorld();
@@ -888,8 +904,8 @@ export class EnvironmentManager {
       toneMapped: false,
     });
     const crescentMoon = new THREE.Sprite(moonMat);
-    crescentMoon.position.set(6.4, 11.6, -64.5);
-    crescentMoon.scale.set(4.1, 4.1, 1);
+    crescentMoon.position.set(6.4, 8.2, -64.5);
+    crescentMoon.scale.set(4.0, 4.0, 1);
     this.nightSkyGroup.add(crescentMoon);
 
     this.backyardGroup.add(this.nightSkyGroup);
@@ -948,7 +964,7 @@ export class EnvironmentManager {
     }
     beachGeo.computeVertexNormals();
 
-    // Real Poly Haven Beach Sand + Glossy Wet-Sand Shoreline + Rich Dark Mossy Granite/Forest Far Ridge!
+    // Real Poly Haven Beach Sand -> Pine-Needle Forest Floor (cottage bluff & south woods) + Glossy Wet Shoreline + Mossy Granite Far Ridge!
     const sandMat = new THREE.MeshStandardMaterial({
       map: sandTex.map,
       normalMap: sandTex.normalMap,
@@ -959,16 +975,18 @@ export class EnvironmentManager {
     });
     const rockMapTex = rockTex.map ?? sandTex.map;
     const forestMapTex = this.assets.textures.grass.map ?? sandTex.map;
+    const barkMapTex = this.assets.textures.bark.map ?? rockMapTex;
     sandMat.onBeforeCompile = (shader) => {
       shader.uniforms.uFarRockMap = { value: rockMapTex };
       shader.uniforms.uFarForestMap = { value: forestMapTex };
+      shader.uniforms.uPineDuffMap = { value: barkMapTex };
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
         .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <common>',
-          '#include <common>\nuniform sampler2D uFarRockMap;\nuniform sampler2D uFarForestMap;\nvarying vec3 vWorldPos;',
+          '#include <common>\nuniform sampler2D uFarRockMap;\nuniform sampler2D uFarForestMap;\nuniform sampler2D uPineDuffMap;\nvarying vec3 vWorldPos;',
         )
         .replace(
           '#include <color_fragment>',
@@ -978,30 +996,64 @@ export class EnvironmentManager {
           float aboveWater = vWorldPos.y - (${WATER_LEVEL.toFixed(3)});
           float wetBand = 1.0 - smoothstep(-0.04, 0.24, aboveWater);
 
-          // Distant Canadian Shield shoreline across the lake: rich dark mossy granite + boreal forest floor!
-          float farIsland = smoothstep(11.8, 15.8, max(vWorldPos.x, -vWorldPos.z));
-          if (farIsland > 0.001) {
-            vec2 rockUv = vWorldPos.xz * 0.19;
-            vec2 forestUv = vWorldPos.xz * 0.14;
+          // Organic shoreline edge noise so sand-to-forest transitions curve like a real Muskoka cove!
+          float edgeWobble = sin(vWorldPos.z * 0.46 + 0.7) * 0.52
+                           + cos(vWorldPos.z * 1.12 - vWorldPos.x * 0.34) * 0.26
+                           + sin(vWorldPos.x * 0.58 + vWorldPos.z * 0.31) * 0.28;
+          float southWobble = sin(vWorldPos.x * 0.44 + 1.1) * 0.56
+                            + cos(vWorldPos.x * 0.92 - vWorldPos.z * 0.28) * 0.26;
+
+          // Smooth golden beach sand -> pine-needle duff -> mossy boreal forest floor on cottage bluff (x < -3.4) & south woods (z > 6.5)
+          float bluffMask = smoothstep(-3.15, -5.05, vWorldPos.x + edgeWobble * 0.55);
+          float southMask = smoothstep(5.85, 8.10, vWorldPos.z + southWobble * 0.55);
+          float dryGround = smoothstep(-0.04, 0.16, aboveWater);
+          float nearForest = max(bluffMask, southMask) * dryGround;
+
+          // Distant Canadian Shield shoreline across the lake (z < -13.5 || x > 13.5)
+          float farIsland = smoothstep(12.2, 15.2, max(vWorldPos.x, -vWorldPos.z));
+
+          if (nearForest > 0.001 || farIsland > 0.001) {
+            vec2 rockUv = vWorldPos.xz * 0.22;
+            vec2 forestUv = vWorldPos.xz * 0.17;
+            vec2 duffUv = vWorldPos.xz * 0.34;
             vec3 rockSample = texture2D(uFarRockMap, rockUv).rgb;
             vec3 forestSample = texture2D(uFarForestMap, forestUv).rgb;
-            float mossMask = clamp(
-              smoothstep(0.18, 1.15, aboveWater) * 0.65 +
-              (sin(vWorldPos.x * 0.42 + cos(vWorldPos.z * 0.37)) * 0.5 + 0.5) * 0.45,
+            vec3 duffSample = texture2D(uPineDuffMap, duffUv).rgb;
+
+            // Rich dark fallen pine-needle humus + boreal woodland moss patches (deep linear RGB!)
+            float mossPatch = clamp(
+              (sin(vWorldPos.x * 0.52 + cos(vWorldPos.z * 0.47)) * 0.5 + 0.5) * 0.65 +
+              (cos(vWorldPos.x * 1.18 - vWorldPos.z * 0.86) * 0.5 + 0.5) * 0.35,
               0.0,
               1.0
             );
-            // Deep linear RGB values so the far slope reads as rich dark mossy granite & forest floor, never flat grey!
-            vec3 darkGranite = rockSample * vec3(0.24, 0.25, 0.23) + vec3(0.015, 0.018, 0.016);
-            vec3 darkMossForest = forestSample * vec3(0.16, 0.29, 0.14) + vec3(0.012, 0.028, 0.012);
-            vec3 farEarth = mix(darkGranite, darkMossForest, mossMask);
-            // Deepen dark mossy crevices & waterline bank shadow so trunks & bushes blend seamlessly!
-            float macroCrevice = 0.72 + 0.36 * (sin(vWorldPos.x * 0.68) * cos(vWorldPos.z * 0.55) * 0.5 + 0.5);
-            farEarth *= macroCrevice;
-            diffuseColor.rgb = mix(diffuseColor.rgb, farEarth, farIsland);
+            float duffCrevice = 0.74 + 0.34 * (sin(vWorldPos.x * 0.78 + vWorldPos.z * 0.62) * 0.5 + 0.5);
+
+            vec3 pineNeedles = mix(duffSample, rockSample, 0.35) * vec3(0.22, 0.145, 0.085) + vec3(0.018, 0.011, 0.006);
+            vec3 borealMoss = forestSample * vec3(0.125, 0.225, 0.105) + vec3(0.010, 0.020, 0.009);
+            vec3 nearWoodsEarth = mix(pineNeedles, borealMoss, smoothstep(0.28, 0.78, mossPatch) * 0.72) * duffCrevice;
+
+            if (nearForest > 0.001) {
+              // Warm dry pine-needle scatter fringe right along the sand-to-woods border
+              float needleFringe = smoothstep(0.02, 0.45, nearForest) * (1.0 - smoothstep(0.50, 0.92, nearForest));
+              vec3 sandWithNeedles = mix(diffuseColor.rgb, pineNeedles * 1.35, needleFringe * 0.55);
+              diffuseColor.rgb = mix(sandWithNeedles, nearWoodsEarth, smoothstep(0.14, 0.88, nearForest));
+            }
+
+            if (farIsland > 0.001) {
+              float farMossMask = clamp(
+                smoothstep(0.16, 1.15, aboveWater) * 0.58 + mossPatch * 0.46,
+                0.0,
+                1.0
+              );
+              vec3 darkGranite = rockSample * vec3(0.20, 0.21, 0.20) + vec3(0.014, 0.016, 0.015);
+              vec3 darkBoreal = mix(pineNeedles * 0.92, borealMoss * 0.95, 0.58);
+              vec3 farEarth = mix(darkGranite, darkBoreal, farMossMask) * duffCrevice;
+              diffuseColor.rgb = mix(diffuseColor.rgb, farEarth, farIsland);
+            }
           }
 
-          diffuseColor.rgb *= mix(1.0, 0.48, wetBand);
+          diffuseColor.rgb *= mix(1.0, 0.48, wetBand * (1.0 - nearForest * 0.65));
           // Subtle macro beach variation to avoid tiling
           float duneVar = sin(vWorldPos.x * 0.35 + vWorldPos.z * 0.25) * 0.06;
           diffuseColor.rgb *= (1.0 + duneVar);
@@ -1012,9 +1064,14 @@ export class EnvironmentManager {
           /* glsl */ `
           #include <roughnessmap_fragment>
           float wetR = 1.0 - smoothstep(-0.02, 0.22, vWorldPos.y - (${WATER_LEVEL.toFixed(3)}));
-          float farR = smoothstep(12.2, 16.0, max(vWorldPos.x, -vWorldPos.z));
-          roughnessFactor = mix(roughnessFactor, 0.96, farR);
-          roughnessFactor = mix(roughnessFactor, 0.16, wetR * (1.0 - farR * 0.45));
+          float farR = smoothstep(12.2, 15.2, max(vWorldPos.x, -vWorldPos.z));
+          float woodsR = max(
+            smoothstep(-3.15, -5.05, vWorldPos.x),
+            smoothstep(5.85, 8.10, vWorldPos.z)
+          ) * smoothstep(-0.04, 0.16, vWorldPos.y - (${WATER_LEVEL.toFixed(3)}));
+          float earthMatte = max(farR, woodsR);
+          roughnessFactor = mix(roughnessFactor, 0.96, earthMatte);
+          roughnessFactor = mix(roughnessFactor, 0.16, wetR * (1.0 - earthMatte * 0.6));
           `,
         );
     };
@@ -1170,6 +1227,8 @@ export class EnvironmentManager {
       roughness: 0.95,
     });
     const farShoreLedges: Array<[number, number, number, number, number]> = [
+      [-19.8, -15.8, 1.85, 0.76, 1.25],
+      [-16.0, -15.6, 1.75, 0.74, 1.15],
       [-12.2, -15.4, 1.5, 0.72, 1.1],
       [-8.4, -15.2, 1.8, 0.65, 1.2],
       [-4.6, -15.1, 1.6, 0.78, 1.05],
@@ -1183,6 +1242,9 @@ export class EnvironmentManager {
       [15.2, -0.8, 1.55, 0.68, 1.65],
       [15.4, 5.2, 1.4, 0.74, 1.6],
       [15.3, 10.6, 1.5, 0.7, 1.5],
+      [15.4, 15.6, 1.65, 0.72, 1.7],
+      [15.3, 20.6, 1.7, 0.75, 1.65],
+      [15.5, 25.4, 1.75, 0.74, 1.6],
     ];
     const farRockGeo = new THREE.IcosahedronGeometry(1.0, 2);
     for (const [fx, fz, sx, sy, sz] of farShoreLedges) {
@@ -1211,20 +1273,25 @@ export class EnvironmentManager {
     // Layered Volumetric Camera-Facing Flame Tongue Billboards + Wispy Woodsmoke + Soft Round Sparks!
     this.buildVolumetricBonfireFX(BONFIRE_POS);
 
-    // 7. Blender-Sculpted Curved-Slat Muskoka Chairs + Red Cooler cleanly spaced away from cottage porch!
+    // 7. Authentic Blender-Sculpted Muskoka Chairs neatly angled around the roaring bonfire on solid beach sand!
+    //    Model front is local -Z (from Blender +Y), so rotY = atan2(-(tx - cx), -(tz - cz)) faces BONFIRE_POS cleanly.
+    const chair1X = -2.52;
+    const chair1Z = -4.92;
     const chair1 = this.assets.models.muskokaChair.clone(true);
-    chair1.position.set(-2.55, 0, -5.05);
-    chair1.rotation.y = 1.28;
-    this.tintChairWood(chair1, 0x2e5878);
+    chair1.position.set(chair1X, 0, chair1Z);
+    chair1.rotation.y = Math.atan2(-(BONFIRE_POS.x - chair1X), -(BONFIRE_POS.z - chair1Z));
+    this.tintChairWood(chair1, 0x3b769e);
     this.cottageGroup.add(chair1);
-    this.addContactShadow(this.cottageGroup, -2.55, 0, -5.05, 1.25, 1.25, 0.55);
+    this.addContactShadow(this.cottageGroup, chair1X, 0, chair1Z, 1.18, 1.18, 0.55);
 
+    const chair2X = -2.48;
+    const chair2Z = -3.45;
     const chair2 = this.assets.models.muskokaChair.clone(true);
-    chair2.position.set(-2.68, 0, -3.55);
-    chair2.rotation.y = 2.28;
-    this.tintChairWood(chair2, 0x99352a);
+    chair2.position.set(chair2X, 0, chair2Z);
+    chair2.rotation.y = Math.atan2(-(BONFIRE_POS.x - chair2X), -(BONFIRE_POS.z - chair2Z));
+    this.tintChairWood(chair2, 0xb54032);
     this.cottageGroup.add(chair2);
-    this.addContactShadow(this.cottageGroup, -2.68, 0, -3.55, 1.25, 1.25, 0.55);
+    this.addContactShadow(this.cottageGroup, chair2X, 0, chair2Z, 1.18, 1.18, 0.55);
 
     const beachCooler = this.assets.models.cooler.clone(true);
     beachCooler.position.set(-2.45, 0, 1.65);
@@ -1232,9 +1299,9 @@ export class EnvironmentManager {
     this.cottageGroup.add(beachCooler);
     this.addContactShadow(this.cottageGroup, -2.45, 0, 1.65, 0.95, 0.65, 0.5);
 
-    // 8. BLENDER-SCULPTED TIMBER COTTAGE CABIN (cleanly set back on pine bluff — zero stair collision!)
+    // 8. BLENDER-SCULPTED TIMBER COTTAGE CABIN (cleanly set back on pine bluff — zero camera orbit or stair clip!)
     const cottage = this.assets.models.cottage.clone(true);
-    const cotX = -8.4;
+    const cotX = -10.1;
     const cotZ = -1.6;
     const cotY = getCottageTerrainHeight(cotX, cotZ);
     cottage.position.set(cotX, cotY - 0.18, cotZ);
@@ -1250,7 +1317,7 @@ export class EnvironmentManager {
     });
     this.cottageGroup.add(cottage);
 
-    // 9. LUSH DENSE LOWER-BRANCHED EVERGREEN SHORELINE FOREST + OVERLAPPING EVERGREEN BUSHES (ZERO trunk cutoffs!)
+    // 9. LUSH DENSE LOWER-BRANCHED EVERGREEN SHORELINE FOREST + OVERLAPPING EVERGREEN BUSHES (ZERO bare trunks on sand!)
     const pineSm = this.createEzTreeArchetype('Pine Small', 7.4, 4096, (t) => {
       t.options.branch.start[1] = 0.03; // lush low boughs sweep right down into the mossy slope!
       t.options.leaves.size = 1.24;
@@ -1279,19 +1346,187 @@ export class EnvironmentManager {
     });
     this.animatedTrees.push(pineSm, pineMd, evergreenBushTall, evergreenBushLow);
 
-    const pineSpots: Array<[number, number, number, 'sm' | 'md' | 'bushA' | 'bushB', number]> = [
-      // Left cottage bluff forest + base shrubs
-      [-6.8, -6.4, 0.95, 'sm', 0.6],
-      [-9.8, -6.8, 1.1, 'md', 1.8],
-      [-11.2, 2.2, 1.1, 'md', 2.9],
-      [-7.6, 5.4, 1.0, 'sm', 0.4],
-      [-4.2, 8.6, 0.95, 'sm', 4.1],
-      [-0.5, 9.8, 0.9, 'sm', 2.2],
-      [-6.2, -5.8, 0.95, 'bushB', 1.1],
-      [-9.0, -6.2, 1.05, 'bushA', 2.6],
-      [-7.1, 4.8, 0.95, 'bushB', 3.4],
+    // Near-shore cottage bluff & south woods pine trees — EVERY single one sits on dark mossy forest floor
+    // with sculpted mossy root mounds, Poly Haven granite forest rocks, woodland tufts & low Bush 3 undergrowth!
+    const nearPineSpots: Array<[number, number, number, 'sm' | 'md', number]> = [
+      // Left cottage pine bluff (all x <= -6.2, well inside mossy bluff forest floor!)
+      [-6.8, -6.1, 0.96, 'sm', 0.6],
+      [-9.8, -6.5, 1.12, 'md', 1.8],
+      [-11.4, -1.6, 1.14, 'md', 3.6],
+      [-11.0, 2.4, 1.10, 'md', 2.9],
+      [-7.6, 5.4, 1.02, 'sm', 0.4],
+      [-6.5, 8.2, 1.06, 'md', 1.4],
+      [-9.2, 9.2, 1.12, 'md', 4.8],
+      // South forest ridge behind the beach (all z >= 8.4, deep inside mossy south woods — zero bare sand!)
+      [-3.8, 8.8, 0.98, 'sm', 4.1],
+      [-0.8, 9.8, 0.96, 'sm', 2.2],
+      [1.2, 9.6, 0.92, 'sm', 5.1],
+    ];
 
-      // Continuous staggered two-row dense evergreen treeline across the north shoreline ridge!
+    // Sculpted mossy pine-needle root mound geometry & material for natural tree grounding
+    const rootMoundGeo = new THREE.SphereGeometry(1.0, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.52);
+    const mPos = rootMoundGeo.getAttribute('position');
+    for (let i = 0; i < mPos.count; i++) {
+      const mx = mPos.getX(i);
+      const my = mPos.getY(i);
+      const mz = mPos.getZ(i);
+      const ripple = 1.0 + Math.sin(mx * 4.5 + mz * 3.8) * 0.08 + Math.cos(mx * 2.9 - mz * 5.1) * 0.06;
+      mPos.setXYZ(i, mx * ripple, my * 0.24 * ripple, mz * ripple);
+    }
+    rootMoundGeo.computeVertexNormals();
+    const rootMoundMat = new THREE.MeshStandardMaterial({
+      color: 0x3b452e,
+      map: this.assets.textures.grass.map,
+      normalMap: rockTex.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.96,
+      metalness: 0.0,
+    });
+
+    // Collect woodland moss/fern ground tuft transforms around every near-shore pine & cottage bluff edge
+    const forestTuftTransforms: Array<{ x: number; y: number; z: number; sx: number; sy: number; ry: number; h: number }> = [];
+    let fSeed = 51923;
+    const fRand = () => {
+      fSeed = (fSeed * 16807) % 2147483647;
+      return (fSeed - 1) / 2147483646;
+    };
+
+    for (const [px, pz, sc, kind, ry] of nearPineSpots) {
+      const py = getCottageTerrainHeight(px, pz);
+      const arch = kind === 'md' ? pineMd : pineSm;
+      const pTree = this.cloneTreeArchetype(arch, px, py - 0.52, pz, sc, ry);
+      this.cottageGroup.add(pTree);
+
+      // 1. Dark mossy pine-needle root mound hugging the trunk collar
+      const mound = new THREE.Mesh(rootMoundGeo, rootMoundMat);
+      const moundR = (kind === 'md' ? 1.48 : 1.24) * sc;
+      mound.scale.set(moundR, 1.0 + fRand() * 0.25, moundR * (0.9 + fRand() * 0.2));
+      mound.position.set(px, py - 0.04, pz);
+      mound.rotation.y = fRand() * Math.PI * 2;
+      mound.receiveShadow = true;
+      this.cottageGroup.add(mound);
+
+      // 2. Soft dark under-canopy forest floor contact shadow
+      this.addContactShadow(this.cottageGroup, px, py + 0.01, pz, moundR * 2.4, moundR * 2.4, 0.52);
+
+      // 3. 2-3 Poly Haven mossy granite forest rocks nestled around the root collar
+      const rockCount = 2 + (fRand() > 0.45 ? 1 : 0);
+      for (let r = 0; r < rockCount; r++) {
+        const ang = (r / rockCount) * Math.PI * 2 + fRand() * 1.1;
+        const dist = 0.52 + fRand() * 0.55;
+        const rx = px + Math.cos(ang) * dist;
+        const rz = pz + Math.sin(ang) * dist;
+        const ryGround = getCottageTerrainHeight(rx, rz);
+        const rSize = 0.24 + fRand() * 0.22;
+        const rock = new THREE.Mesh(farRockGeo, farRockMat);
+        rock.scale.set(rSize * (1.1 + fRand() * 0.35), rSize * (0.55 + fRand() * 0.22), rSize * (0.95 + fRand() * 0.3));
+        rock.position.set(rx, ryGround + rSize * 0.12, rz);
+        rock.rotation.set(fRand() * 0.4, fRand() * Math.PI * 2, fRand() * 0.4);
+        rock.castShadow = true;
+        rock.receiveShadow = true;
+        this.cottageGroup.add(rock);
+      }
+
+      // 4. Low evergreen conifer undergrowth bush (Bush 3) anchoring the pine base on the camera-facing side!
+      const toCenterAng = Math.atan2(-pz, -px);
+      const bushAng1 = toCenterAng + (fRand() - 0.5) * 0.85;
+      const b1Dist = 0.85 + fRand() * 0.35;
+      const b1x = px + Math.cos(bushAng1) * b1Dist;
+      const b1z = pz + Math.sin(bushAng1) * b1Dist;
+      const b1y = getCottageTerrainHeight(b1x, b1z);
+      const b1 = this.cloneTreeArchetype(evergreenBushLow, b1x, b1y - 0.36, b1z, 0.78 + fRand() * 0.26, fRand() * Math.PI * 2);
+      this.cottageGroup.add(b1);
+
+      if (kind === 'md' || pz > 7.5 || px > -7.8) {
+        const bushAng2 = toCenterAng + (fRand() > 0.5 ? 1 : -1) * (1.15 + fRand() * 0.55);
+        const b2Dist = 0.95 + fRand() * 0.42;
+        const b2x = px + Math.cos(bushAng2) * b2Dist;
+        const b2z = pz + Math.sin(bushAng2) * b2Dist;
+        const b2y = getCottageTerrainHeight(b2x, b2z);
+        const b2 = this.cloneTreeArchetype(evergreenBushLow, b2x, b2y - 0.38, b2z, 0.68 + fRand() * 0.26, fRand() * Math.PI * 2);
+        this.cottageGroup.add(b2);
+      }
+
+      // 5. Woodland moss/fern soil tufts ringing every pine root mound
+      for (let t = 0; t < 26; t++) {
+        const ta = fRand() * Math.PI * 2;
+        const td = 0.35 + Math.pow(fRand(), 0.75) * 1.85;
+        const tx = px + Math.cos(ta) * td;
+        const tz = pz + Math.sin(ta) * td;
+        forestTuftTransforms.push({
+          x: tx,
+          y: getCottageTerrainHeight(tx, tz) - 0.01,
+          z: tz,
+          sx: 1.45 + fRand() * 1.1,
+          sy: 0.9 + fRand() * 1.25,
+          ry: fRand() * Math.PI * 2,
+          h: fRand(),
+        });
+      }
+    }
+
+    // Extra cottage bluff & south-ridge woodland fern/sedge tufts for a seamless beach-to-woods edge
+    for (let t = 0; t < 160; t++) {
+      const isSouth = t >= 95;
+      const tx = isSouth ? -8.0 + fRand() * 10.2 : -11.4 + fRand() * 5.6;
+      const tz = isSouth ? 6.9 + fRand() * 4.2 : -6.6 + fRand() * 14.5;
+      // Keep the sandy path immediately in front of the cottage porch stairs clean
+      if (!isSouth && tx > -6.6 && Math.abs(tz + 1.6) < 3.0) continue;
+      const ty = getCottageTerrainHeight(tx, tz);
+      if (ty < WATER_LEVEL + 0.14) continue;
+      forestTuftTransforms.push({
+        x: tx,
+        y: ty - 0.01,
+        z: tz,
+        sx: 1.35 + fRand() * 1.15,
+        sy: 0.75 + fRand() * 1.1,
+        ry: fRand() * Math.PI * 2,
+        h: fRand(),
+      });
+    }
+
+    const forestTuftGeo = this.createGrassTuftGeometry();
+    const forestTuftMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.9,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    const forestTuftInst = new THREE.InstancedMesh(forestTuftGeo, forestTuftMat, forestTuftTransforms.length);
+    forestTuftInst.receiveShadow = true;
+    const fDummy = new THREE.Object3D();
+    const fColor = new THREE.Color();
+    const mossPalette = [0x23331b, 0x1d2b17, 0x2b3b20, 0x382a1e, 0x2f251b];
+    forestTuftTransforms.forEach((ft, idx) => {
+      fDummy.position.set(ft.x, ft.y, ft.z);
+      fDummy.rotation.set((fRand() - 0.5) * 0.25, ft.ry, (fRand() - 0.5) * 0.25);
+      fDummy.scale.set(ft.sx, ft.sy, ft.sx);
+      fDummy.updateMatrix();
+      forestTuftInst.setMatrixAt(idx, fDummy.matrix);
+      // Use sRGB-decoded dark boreal moss & fallen pine-needle colors (never pale linear cream!)
+      fColor.setHex(mossPalette[Math.floor(ft.h * mossPalette.length) % mossPalette.length]);
+      forestTuftInst.setColorAt(idx, fColor);
+    });
+    forestTuftInst.instanceMatrix.needsUpdate = true;
+    if (forestTuftInst.instanceColor) forestTuftInst.instanceColor.needsUpdate = true;
+    this.cottageGroup.add(forestTuftInst);
+
+    const pineSpots: Array<[number, number, number, 'sm' | 'md' | 'bushA' | 'bushB', number]> = [
+      // Extra cottage-bluff & south-woods filler shrubs linking pines seamlessly into Muskoka woods
+      [-5.6, -5.2, 0.92, 'bushB', 1.1],
+      [-8.8, -5.8, 1.05, 'bushA', 2.6],
+      [-5.9, 4.4, 0.92, 'bushB', 3.4],
+      [-5.2, 7.2, 0.98, 'bushB', 0.8],
+      [-2.3, 8.2, 0.94, 'bushB', 2.1],
+      [0.3, 8.6, 0.90, 'bushB', 4.3],
+      // Extra far-horizon SW/SE ridge-tail pines so no bare distant hill crests peek through
+      [-14.5, 11.2, 1.15, 'md', 1.4],
+      [-10.2, 13.4, 1.12, 'sm', 2.8],
+      [15.8, 22.8, 1.18, 'md', 0.9],
+
+      // Continuous staggered two-row dense evergreen treeline across the north shoreline ridge (+ NW tail)!
+      [-20.6, -18.6, 1.18, 'md', 2.4],
+      [-17.8, -18.1, 1.10, 'sm', 0.7],
       [-15.2, -18.2, 1.1, 'sm', 1.2],
       [-12.6, -18.8, 1.18, 'md', 0.5],
       [-10.1, -18.0, 1.05, 'sm', 1.9],
@@ -1306,14 +1541,19 @@ export class EnvironmentManager {
       [11.9, -18.7, 1.15, 'md', 3.8],
       [14.5, -17.8, 1.12, 'sm', 2.6],
       // Back ridge fill pines for deep boreal forest depth
+      [-16.2, -21.4, 1.26, 'md', 1.5],
       [-11.0, -21.2, 1.25, 'md', 2.2],
       [-6.2, -21.5, 1.28, 'md', 0.4],
       [-1.4, -21.2, 1.22, 'md', 3.9],
       [3.4, -21.4, 1.26, 'md', 1.7],
       [8.2, -21.2, 1.24, 'md', 4.5],
       [13.0, -20.8, 1.2, 'md', 0.9],
+      [17.8, -20.2, 1.22, 'md', 3.1],
 
-      // Dense overlapping evergreen shoreline undergrowth wall blanketing the ENTIRE far ridge base!
+      // Dense overlapping evergreen shoreline undergrowth wall blanketing the ENTIRE north far ridge base!
+      [-20.2, -16.5, 1.28, 'bushA', 1.7],
+      [-18.2, -16.2, 1.26, 'bushB', 3.2],
+      [-16.2, -16.4, 1.25, 'bushA', 0.9],
       [-14.2, -16.4, 1.22, 'bushA', 0.6],
       [-12.2, -16.1, 1.26, 'bushB', 1.9],
       [-10.2, -16.3, 1.28, 'bushA', 3.1],
@@ -1330,15 +1570,17 @@ export class EnvironmentManager {
       [10.4, -16.1, 1.24, 'bushB', 0.5],
       [12.3, -16.3, 1.28, 'bushA', 2.1],
       [14.2, -16.2, 1.25, 'bushB', 3.9],
-      // Second inner overlap band directly in front of pine trunks
+      // Second inner overlap band directly in front of north pine trunks
+      [-13.0, -17.3, 1.24, 'bushA', 1.3],
       [-9.2, -17.2, 1.22, 'bushA', 2.8],
       [-5.4, -17.1, 1.24, 'bushA', 0.9],
       [-1.7, -17.0, 1.26, 'bushA', 3.4],
       [1.9, -17.0, 1.25, 'bushA', 1.6],
       [5.6, -17.1, 1.26, 'bushA', 4.1],
       [9.4, -17.2, 1.22, 'bushA', 2.0],
+      [13.1, -17.1, 1.24, 'bushA', 3.7],
 
-      // East shore island dense evergreen treeline + overlapping shoreline bushes!
+      // East shore island dense two-row evergreen treeline + extended southern/eastern tail (zero bare green slope!)
       [18.2, -14.0, 1.15, 'md', 4.3],
       [18.5, -10.0, 1.08, 'sm', 1.8],
       [18.6, -6.2, 1.14, 'md', 1.2],
@@ -1347,6 +1589,20 @@ export class EnvironmentManager {
       [18.5, 5.4, 1.1, 'sm', 0.9],
       [18.6, 9.4, 1.14, 'md', 2.5],
       [18.3, 13.0, 1.08, 'sm', 4.0],
+      [18.5, 16.4, 1.16, 'md', 1.4],
+      [18.2, 19.8, 1.10, 'sm', 2.9],
+      [18.6, 23.2, 1.18, 'md', 0.6],
+      [18.4, 26.6, 1.12, 'sm', 3.7],
+      // East back ridge row so deep forest rises behind the front east pines on every orbit angle!
+      [21.6, -12.2, 1.24, 'md', 1.1],
+      [21.8, -7.2, 1.26, 'md', 3.4],
+      [21.5, -2.0, 1.22, 'md', 0.8],
+      [21.9, 3.2, 1.26, 'md', 2.6],
+      [21.6, 8.2, 1.24, 'md', 4.2],
+      [21.8, 13.2, 1.28, 'md', 1.9],
+      [21.6, 18.2, 1.25, 'md', 3.5],
+      [21.9, 23.4, 1.26, 'md', 0.5],
+      // Continuous east shoreline conifer undergrowth wall extending through the entire southern/eastern tail!
       [16.2, -13.4, 1.25, 'bushA', 1.1],
       [16.0, -10.8, 1.24, 'bushB', 2.7],
       [16.2, -8.0, 1.28, 'bushA', 0.4],
@@ -1356,7 +1612,19 @@ export class EnvironmentManager {
       [16.2, 3.4, 1.28, 'bushA', 0.7],
       [16.1, 6.4, 1.25, 'bushB', 2.4],
       [16.2, 9.4, 1.26, 'bushA', 3.5],
-      [16.1, 12.2, 1.22, 'bushB', 1.5],
+      [16.1, 12.2, 1.24, 'bushB', 1.5],
+      [16.2, 14.8, 1.28, 'bushA', 2.9],
+      [16.0, 17.5, 1.26, 'bushB', 0.6],
+      [16.2, 20.2, 1.30, 'bushA', 4.1],
+      [16.1, 22.9, 1.26, 'bushB', 1.8],
+      [16.3, 25.6, 1.28, 'bushA', 3.2],
+      // Second inner overlap band directly in front of east pine trunks
+      [17.3, -4.0, 1.22, 'bushA', 2.2],
+      [17.3, 1.8, 1.24, 'bushA', 0.9],
+      [17.3, 7.6, 1.25, 'bushA', 3.6],
+      [17.3, 13.6, 1.26, 'bushA', 1.4],
+      [17.3, 19.2, 1.26, 'bushA', 4.0],
+      [17.3, 24.4, 1.24, 'bushA', 2.5],
     ];
     for (const [px, pz, sc, kind, ry] of pineSpots) {
       const py = getCottageTerrainHeight(px, pz);
@@ -1388,6 +1656,7 @@ export class EnvironmentManager {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
         const orig = mesh.material as THREE.MeshStandardMaterial;
+        if (!orig || orig.name === 'HardwareBolt') return;
         const cloned = orig.clone();
         cloned.color.setHex(hexColor);
         mesh.material = cloned;

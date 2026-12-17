@@ -660,7 +660,20 @@ body,
 .floating-callout.doremi {
   background: linear-gradient(135deg, #ff3e7f, #ffae00, #3ec6ff);
   color: #0b1020;
-  font-size: 1.3rem;
+  font-size: 1.32rem;
+  box-shadow:
+    0 0 28px rgba(255, 198, 56, 0.72),
+    0 8px 26px rgba(0, 0, 0, 0.5);
+}
+
+.floating-callout.knockin {
+  background: linear-gradient(135deg, #ffe066 0%, #ff8c2e 52%, #ff3e6c 100%);
+  border: 1.5px solid rgba(255, 250, 224, 0.9);
+  color: #180802;
+  font-size: 1.2rem;
+  box-shadow:
+    0 0 26px rgba(255, 152, 48, 0.78),
+    0 8px 24px rgba(0, 0, 0, 0.5);
 }
 
 /* Right Vertical Power Bar */
@@ -683,6 +696,30 @@ body,
   font-weight: 900;
   letter-spacing: 0.14em;
   color: var(--muted);
+}
+
+.power-arc-badge {
+  font-size: 0.54rem;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: rgba(62, 198, 255, 0.22);
+  border: 1px solid rgba(114, 214, 255, 0.5);
+  color: #d9f5ff;
+  margin-top: -4px;
+}
+
+.power-arc-badge.low {
+  background: rgba(66, 245, 155, 0.22);
+  border-color: rgba(66, 245, 155, 0.6);
+  color: #b7ffda;
+}
+
+.power-arc-badge.high {
+  background: rgba(255, 196, 68, 0.24);
+  border-color: rgba(255, 212, 71, 0.65);
+  color: #ffe89e;
 }
 
 .power-track {
@@ -725,6 +762,7 @@ body,
   background: rgba(255, 255, 255, 0.55);
   display: flex;
   align-items: center;
+  transition: bottom 0.22s cubic-bezier(0.2, 0.9, 0.25, 1);
 }
 
 .power-tick span {
@@ -867,6 +905,78 @@ body,
 .step-pills {
   display: flex;
   gap: 6px;
+}
+
+/* Tactile Shot Arc Selector Pill */
+.arc-selector {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  width: 100%;
+  max-width: 316px;
+  padding: 4px;
+  border-radius: 999px;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.arc-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(226, 236, 255, 0.72);
+  font-size: 0.64rem;
+  font-weight: 850;
+  letter-spacing: 0.06em;
+  padding: 6px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  white-space: nowrap;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.1s ease,
+    box-shadow 0.16s ease;
+}
+
+.arc-pill:active {
+  transform: scale(0.95);
+}
+
+.arc-ico {
+  width: 18px;
+  height: 9px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.arc-pill.active {
+  background: linear-gradient(135deg, rgba(62, 198, 255, 0.36), rgba(84, 150, 255, 0.24));
+  border-color: rgba(124, 224, 255, 0.88);
+  color: #ffffff;
+  box-shadow: 0 0 14px rgba(62, 198, 255, 0.34);
+}
+
+.arc-pill[data-arc='low'].active {
+  background: linear-gradient(135deg, rgba(66, 245, 155, 0.34), rgba(38, 196, 168, 0.24));
+  border-color: rgba(102, 252, 182, 0.88);
+  box-shadow: 0 0 14px rgba(66, 245, 155, 0.32);
+}
+
+.arc-pill[data-arc='high'].active {
+  background: linear-gradient(135deg, rgba(255, 206, 72, 0.38), rgba(255, 132, 54, 0.28));
+  border-color: rgba(255, 224, 118, 0.9);
+  box-shadow: 0 0 14px rgba(255, 198, 66, 0.35);
+}
+
+.arc-pill.active .arc-ico {
+  opacity: 1;
 }
 
 .step-pill {

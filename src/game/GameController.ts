@@ -16,6 +16,7 @@ import {
   NORTH_BOARD_Z,
   SOUTH_BOARD_Z,
   TEAM_COLORS,
+  getBoardHoleWorldPositions,
 } from './constants';
 import { detectDoReMi, otherTeam, resolveHalfRound } from './rules';
 import type {
@@ -25,6 +26,8 @@ import type {
   HoleValue,
   PlayerNames,
   TeamId,
+  ThrowArc,
+  ThrowInput,
 } from './types';
 import { PhysicsWorld, type ActiveWasherBody } from '../physics/PhysicsWorld';
 import { AimIndicator } from '../scene/AimIndicator';
@@ -35,7 +38,7 @@ import { EnvironmentManager } from '../scene/EnvironmentManager';
 import { createHolyBoardMesh, type HolyBoardBuild } from '../scene/HolyBoardMesh';
 import { FirstPersonHands } from '../scene/FirstPersonHands';
 import { createWasherMesh, setWashersNightGlow } from '../scene/WasherMesh';
-import { HudController, computeDoReMiWatch } from '../ui/HudController';
+import { HudController, computeDoReMiWatch, type DoReMiWatchState } from '../ui/HudController';
 
 type GamePhase =
   | 'title'
@@ -47,6 +50,7 @@ type GamePhase =
   | 'flatness'
   | 'throwing'
   | 'flight'
+  | 'doremi_celly'
   | 'ai_thinking'
   | 'round_tally'
   | 'side_swap'
@@ -127,7 +131,8 @@ export class HolyBoardGame {
   private pendingDoReMiTeam: TeamId | null = null;
   private nextFirstTeamAfterTally: TeamId = 'blue';
 
-  // Active 3-touch oscillation values
+  // Active 3-touch oscillation values & shot arc
+  private selectedArc: ThrowArc = 'mid';
   private meterClock = 0;
   private currentAim = 0;
   private currentPower = 0.5;
@@ -135,10 +140,26 @@ export class HolyBoardGame {
   private lockedAim = 0;
   private lockedPower = 0.5;
 
-  // Flight tracking
+  // Flight tracking, knock-ins & dramatic Do-Re-Mi slow-mo zoom
   private activeWasher: ActiveWasherBody | null = null;
   private settlePostTimer = 0;
+  private waitingForSecondaryWashers = 0;
+  private knockInOccurredThisThrow = false;
   private slowMoActive = false;
+  private currentTimeScale = 1.0;
+  private doReMiWatch: DoReMiWatchState | null = null;
+  private doReMiTargetHolePos: THREE.Vector3 | null = null;
+  private doReMiCloseupTriggered = false;
+  private doReMiCloseupReleased = false;
+  private doReMiSlowMoElapsed = 0;
+
+  // Team Fist-Bump Celly orchestration state
+  private cellyElapsed = 0;
+  private cellyDuration = 2.1;
+  private cellyContactFired = false;
+  private cellyTeam: TeamId = 'blue';
+  private cellyNextAction: 'opponent_turn' | 'resolve_half_round' = 'opponent_turn';
+  private cellyIsCancel = false;
 
   // Timers / helpers
   private phaseTimer = 0;
@@ -272,15 +293,40 @@ export class HolyBoardGame {
           }
         }
       },
-      onHoleDrop: (boardSide, holeVal, team) => {
+      onHoleDrop: (boardSide, holeVal, team, washer) => {
         const board = boardSide === 'south' ? this.southBoard : this.northBoard;
         const idx: 0 | 1 | 2 = holeVal === 1 ? 0 : holeVal === 3 ? 1 : 2;
         board.flashHole(idx, TEAM_COLORS[team].hex);
-        this.sound.playScoreChime(holeVal);
-        this.characters.triggerTeamCelebrate(team, 1.35);
-        if (holeVal === 5) {
-          this.stats.fivesSunk++;
-          this.spawnConfetti(0, BOARD_HEIGHT + 0.35, boardSide === 'south' ? SOUTH_BOARD_Z : NORTH_BOARD_Z, 38);
+
+        const holeSpec = getBoardHoleWorldPositions(boardSide).find((h) => h.value === holeVal);
+        const holeX = holeSpec?.x ?? 0;
+        const holeZ = holeSpec?.z ?? (boardSide === 'south' ? SOUTH_BOARD_Z : NORTH_BOARD_Z);
+
+        const isKnockIn = Boolean(washer && washer !== this.activeWasher);
+        if (isKnockIn) {
+          this.knockInOccurredThisThrow = true;
+          this.sound.playKnockInChime(holeVal);
+          this.hud.showCallout(
+            `💥 KNOCK-IN! +${holeVal} FOR ${team.toUpperCase()}!`,
+            'knockin',
+            1950,
+          );
+          this.characters.triggerTeamCelebrate(team, 1.55);
+          this.spawnConfetti(holeX, BOARD_HEIGHT + 0.32, holeZ, holeVal === 5 ? 44 : 28, team);
+          if (holeVal === 5) {
+            this.stats.fivesSunk++;
+          }
+          // Immediately re-sync live board scores so scoreboard dots update & knock-in Do-Re-Mi counts!
+          this.syncLiveThrowsFromPhysics();
+          this.checkKnockInCompletedFirstDoReMi();
+          this.syncScoreboard();
+        } else {
+          this.sound.playScoreChime(holeVal);
+          this.characters.triggerTeamCelebrate(team, 1.35);
+          if (holeVal === 5) {
+            this.stats.fivesSunk++;
+            this.spawnConfetti(holeX, BOARD_HEIGHT + 0.35, holeZ, 38, team);
+          }
         }
       },
     });
@@ -320,6 +366,11 @@ export class HolyBoardGame {
       onSelectDifficulty: (diff) => {
         this.difficulty = diff;
       },
+      onSelectArc: (arc) => {
+        if (this.phase !== 'aim' && this.phase !== 'power') return;
+        this.sound.unlock();
+        this.setSelectedArc(arc, true);
+      },
       onToggleMute: () => {
         this.sound.unlock();
         this.sound.setMuted(!this.sound.muted);
@@ -339,6 +390,7 @@ export class HolyBoardGame {
 
     this.hud.hydrateCustomInputs(this.names);
     this.hud.highlightThemeButtons('golden');
+    this.setSelectedArc('mid', false);
     this.hud.showTitle();
 
     // 8. Input bindings (tap anywhere on canvas for 3-touch throws + Space/Enter on desktop!)
@@ -402,7 +454,7 @@ export class HolyBoardGame {
 
     this.physics.clearAllWashers(this.scene);
     this.activeWasher = null;
-    this.slowMoActive = false;
+    this.resetDramaticFlightState();
     this.scores = { blue: 0, red: 0 };
     this.activeSide = 'south';
     this.firstTeamThisHalf = 'blue';
@@ -411,6 +463,7 @@ export class HolyBoardGame {
     this.firstThrows = [];
     this.secondThrows = [];
     this.pendingDoReMiTeam = null;
+    this.setSelectedArc('mid', false);
     this.stats = { fivesSunk: 0, perfectFlats: 0, totalThrows: 0 };
 
     this.hud.showInGame();
@@ -427,7 +480,8 @@ export class HolyBoardGame {
     this.physics.clearAllWashers(this.scene);
     this.activeWasher = null;
     this.pendingDoReMiTeam = null;
-    this.slowMoActive = false;
+    this.resetDramaticFlightState();
+    this.setSelectedArc('mid', false);
     this.characters.resetAllToIdle();
     this.fpvHands.setVisible(false);
     this.aimIndicator.configure('south', 'blue', false);
@@ -435,6 +489,60 @@ export class HolyBoardGame {
     this.cameraRig.setTitleOrbit();
     this.phase = 'title';
     this.hud.showTitle();
+  }
+
+  private resetDramaticFlightState(): void {
+    this.slowMoActive = false;
+    this.currentTimeScale = 1.0;
+    this.doReMiWatch = null;
+    this.doReMiTargetHolePos = null;
+    this.doReMiCloseupTriggered = false;
+    this.doReMiCloseupReleased = false;
+    this.doReMiSlowMoElapsed = 0;
+    this.knockInOccurredThisThrow = false;
+    this.waitingForSecondaryWashers = 0;
+    this.cellyElapsed = 0;
+    this.cellyContactFired = false;
+  }
+
+  private setSelectedArc(arc: ThrowArc, playFeedback = false): void {
+    this.selectedArc = arc;
+    this.hud.setSelectedArc(arc);
+    this.hud.setPowerTargets(PhysicsWorld.getHolePowerTargets(arc));
+    this.aimIndicator.setArc(arc, !playFeedback);
+    if (playFeedback) {
+      this.sound.playArcSelect(arc);
+    }
+  }
+
+  /** Re-syncs every completed throw slot in BOTH firstThrows & secondThrows from live physics washers. */
+  private syncLiveThrowsFromPhysics(): void {
+    for (const w of this.physics.washers) {
+      if (w === this.activeWasher) continue;
+      const val = this.physics.detectHoleForWasher(w);
+      if (w.turnHalf === 1 && w.throwSlot !== undefined && w.throwSlot < this.firstThrows.length) {
+        this.firstThrows[w.throwSlot] = val;
+      } else if (
+        w.turnHalf === 2 &&
+        w.throwSlot !== undefined &&
+        w.throwSlot < this.secondThrows.length
+      ) {
+        this.secondThrows[w.throwSlot] = val;
+      }
+    }
+  }
+
+  /** If Turn 2 accidentally knocks in Thrower 1's sitting washer to complete a Do-Re-Mi, alert immediately! */
+  private checkKnockInCompletedFirstDoReMi(): void {
+    if (
+      this.turnInHalf === 2 &&
+      !this.pendingDoReMiTeam &&
+      this.firstThrows.length === 3 &&
+      detectDoReMi(this.firstThrows).achieved
+    ) {
+      this.pendingDoReMiTeam = this.firstTeamThisHalf;
+      this.sound.playDoReMiWatchCue();
+    }
   }
 
   private clearPendingAiTimeout(): void {
@@ -445,7 +553,7 @@ export class HolyBoardGame {
   }
 
   private setCharactersLookAt(pos: THREE.Vector3 | null): void {
-    (this.characters as { lookAtTarget?: (p: THREE.Vector3 | null) => void }).lookAtTarget?.(pos);
+    this.characters.lookAtTarget(pos);
   }
 
   private syncScoreboard(): void {
@@ -469,10 +577,12 @@ export class HolyBoardGame {
     });
 
     const watch = computeDoReMiWatch(activeTurnThrows);
+    this.doReMiWatch = watch;
     this.aimIndicator.setTargetHoleHint(this.activeSide, watch ? watch.neededHole : null);
   }
 
   private beginPlayerTurn(): void {
+    this.setSelectedArc('mid', false);
     this.syncScoreboard();
     this.skipAiRequested = false;
 
@@ -546,6 +656,9 @@ export class HolyBoardGame {
     this.phase = 'aim';
     this.meterClock = Math.random() * Math.PI * 2;
     this.aimIndicator.configure(this.activeSide, this.activeTeam, true);
+    this.aimIndicator.setArc(this.selectedArc, false);
+    this.hud.setSelectedArc(this.selectedArc);
+    this.hud.setPowerTargets(PhysicsWorld.getHolePowerTargets(this.selectedArc));
     this.hud.setThrowStep('aim');
     this.sound.playWasherClink();
   }
@@ -596,30 +709,58 @@ export class HolyBoardGame {
           aimNormalized: this.lockedAim,
           powerNormalized: this.lockedPower,
           flatnessNormalized: flatness,
+          arc: this.selectedArc,
         });
       });
       return;
     }
 
-    // Allow tapping during flight settle to keep pacing snappy once washer has settled
-    if (this.phase === 'flight' && this.activeWasher?.settled && this.settlePostTimer > 0.25) {
+    // Allow tapping during flight settle to keep pacing snappy once ALL washers have settled
+    if (
+      this.phase === 'flight' &&
+      this.activeWasher?.settled &&
+      this.physics.areAllWashersSettled() &&
+      this.settlePostTimer > 0.25
+    ) {
       this.settlePostTimer = 99;
     }
   }
 
-  private launchPhysicsWasher(
-    team: TeamId,
-    input: { aimNormalized: number; powerNormalized: number; flatnessNormalized: number },
-  ): void {
+  private launchPhysicsWasher(team: TeamId, input: ThrowInput): void {
     if (this.phase !== 'throwing') return;
     this.stats.totalThrows++;
     const washerMesh = createWasherMesh(team);
     this.scene.add(washerMesh);
 
-    const body = this.physics.spawnThrowWasher(team, this.activeSide, input, washerMesh);
+    const turnArr = this.getCurrentTurnThrows();
+    const throwSlot = Math.min(2, turnArr.length) as 0 | 1 | 2;
+    const body = this.physics.spawnThrowWasher(team, this.activeSide, input, washerMesh, {
+      turnHalf: this.turnInHalf,
+      throwSlot,
+    });
     this.activeWasher = body;
     this.settlePostTimer = 0;
+    this.waitingForSecondaryWashers = 0;
+    this.knockInOccurredThisThrow = false;
     this.slowMoActive = false;
+    this.currentTimeScale = 1.0;
+
+    // Arm Dramatic Do-Re-Mi Watch slow-mo close-up whenever Throw #3 can clinch or cancel a Do-Re-Mi!
+    this.doReMiWatch = computeDoReMiWatch(turnArr);
+    this.doReMiCloseupTriggered = false;
+    this.doReMiCloseupReleased = false;
+    this.doReMiSlowMoElapsed = 0;
+    if (this.doReMiWatch) {
+      const targetSide: BoardSide = this.activeSide === 'south' ? 'north' : 'south';
+      const holeSpec = getBoardHoleWorldPositions(targetSide).find(
+        (h) => h.value === this.doReMiWatch!.neededHole,
+      );
+      this.doReMiTargetHolePos = holeSpec
+        ? new THREE.Vector3(holeSpec.x, BOARD_HEIGHT, holeSpec.z)
+        : null;
+    } else {
+      this.doReMiTargetHolePos = null;
+    }
 
     this.startFlightTrail(team, body.flatnessError, washerMesh.position);
     this.setCharactersLookAt(washerMesh.position);
@@ -637,16 +778,26 @@ export class HolyBoardGame {
     const turnArr = this.getCurrentTurnThrows();
     turnArr.push(scoredHole);
     this.activeWasher = null;
+    this.doReMiTargetHolePos = null;
+    this.doReMiCloseupTriggered = false;
+    this.doReMiCloseupReleased = false;
+    this.slowMoActive = false;
+    this.currentTimeScale = 1.0;
     this.setCharactersLookAt(null);
 
-    // Crisp result callout!
+    // Always re-sync BOTH firstThrows and secondThrows from every live physics washer
+    // so no dunk or late-settling knock-in can ever be missed!
+    this.syncLiveThrowsFromPhysics();
+    this.checkKnockInCompletedFirstDoReMi();
+
+    // Crisp result callout (avoid overwriting an awesome knock-in banner with a mundane 0/miss!)
     if (scoredHole === 5) {
       this.hud.showCallout('🔥 +5 POINTER!!', 'gold');
     } else if (scoredHole === 3) {
       this.hud.showCallout('+3 MIDDLE HOLE!', 'green');
     } else if (scoredHole === 1) {
       this.hud.showCallout('+1 FRONT HOLE!', 'info');
-    } else {
+    } else if (!this.knockInOccurredThisThrow) {
       // Check if it's sitting on the board vs off
       const p = washer.rigidBody.translation();
       const onDeck = p.y >= BOARD_HEIGHT - 0.015 && Math.abs(p.x) <= 0.25;
@@ -678,13 +829,12 @@ export class HolyBoardGame {
     this.hud.setAiTurnBanner(false);
 
     if (this.turnInHalf === 1) {
-      // Check if Thrower 1 just nailed a DO-RE-MI!
+      // Check if Thrower 1 just nailed a DO-RE-MI (including via knock-in!)
       const drm = detectDoReMi(this.firstThrows);
       if (drm.achieved) {
         this.pendingDoReMiTeam = this.activeTeam;
-        this.sound.playDoReMiFanfare();
-        this.hud.showCallout(`⚡ ${drm.label}`, 'doremi');
-        this.spawnConfetti(0, 1.35, this.activeSide === 'south' ? NORTH_BOARD_Z : SOUTH_BOARD_Z, 55);
+        this.startDoReMiCelly(this.activeTeam, 'opponent_turn', false);
+        return;
       }
 
       // Now Opponent on the SAME side throws their 3 washers!
@@ -693,6 +843,47 @@ export class HolyBoardGame {
       this.beginPlayerTurn();
       return;
     }
+
+    // Check if Thrower 2 just completed a Walk-Off (or Clutch Cancel!) Do-Re-Mi!
+    const drm2 = detectDoReMi(this.secondThrows);
+    if (drm2.achieved) {
+      const isCancel = detectDoReMi(this.firstThrows).achieved;
+      this.startDoReMiCelly(this.activeTeam, 'resolve_half_round', isCancel);
+      return;
+    }
+
+    this.finishHalfRound();
+  }
+
+  private startDoReMiCelly(
+    team: TeamId,
+    nextAction: 'opponent_turn' | 'resolve_half_round',
+    isCancel: boolean,
+  ): void {
+    this.phase = 'doremi_celly';
+    this.cellyElapsed = 0;
+    this.cellyDuration = 2.1;
+    this.cellyContactFired = false;
+    this.cellyTeam = team;
+    this.cellyNextAction = nextAction;
+    this.cellyIsCancel = isCancel;
+
+    this.fpvHands.setVisible(false);
+    this.aimIndicator.configure(this.activeSide, this.activeTeam, false);
+    this.hud.setThrowStep('hidden');
+    this.hud.setAiTurnBanner(false);
+    this.setCharactersLookAt(null);
+
+    // Unhide local thrower & bring BOTH teammates together for a crisp knuckle-to-knuckle fist bump!
+    this.characters.setThrowerHiddenForFPV(team, this.activeSide, false);
+    this.characters.startFistBumpCelly(team, this.activeSide);
+    this.cameraRig.setFistBumpCelly(this.activeSide);
+    this.syncScoreboard();
+  }
+
+  private finishHalfRound(): void {
+    // Final live re-sync right before resolution
+    this.syncLiveThrowsFromPhysics();
 
     // Both players on this side have finished all 3 throws -> Resolve the half-round!
     const res = resolveHalfRound({
@@ -714,7 +905,7 @@ export class HolyBoardGame {
       this.characters.resetAllToIdle();
       this.characters.triggerTeamCelebrate(res.winner, 12);
       this.sound.playWinFanfare();
-      this.spawnConfetti(0, 1.6, 0, 95);
+      this.spawnConfetti(0, 1.6, 0, 95, res.winner);
       this.hud.showVictory({
         winner: res.winner,
         winReason: res.winReason,
@@ -1232,8 +1423,20 @@ export class HolyBoardGame {
     this.dustPuffs.length = 0;
   }
 
-  private spawnConfetti(cx: number, cy: number, cz: number, count: number): void {
-    const palette = [0x3ec6ff, 0xff5d47, 0xffd447, 0x52ffa8, 0xff6ee0, 0xffffff];
+  private spawnConfetti(
+    cx: number,
+    cy: number,
+    cz: number,
+    count: number,
+    highlightTeam?: TeamId,
+    spread = 0.4,
+  ): void {
+    const palette =
+      highlightTeam === 'blue'
+        ? [0xffd447, 0xffe880, 0x3ec6ff, 0x76e5ff, 0xffffff, 0xffaa2b]
+        : highlightTeam === 'red'
+          ? [0xffd447, 0xffe880, 0xff5d47, 0xff8d6e, 0xffffff, 0xffaa2b]
+          : [0x3ec6ff, 0xff5d47, 0xffd447, 0x52ffa8, 0xff6ee0, 0xffffff];
     for (let i = 0; i < count; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: palette[i % palette.length],
@@ -1241,9 +1444,9 @@ export class HolyBoardGame {
       });
       const mesh = new THREE.Mesh(this.confettiGeo, mat);
       mesh.position.set(
-        cx + (Math.random() - 0.5) * 0.4,
-        cy + (Math.random() - 0.5) * 0.25,
-        cz + (Math.random() - 0.5) * 0.4,
+        cx + (Math.random() - 0.5) * spread,
+        cy + (Math.random() - 0.5) * Math.min(0.25, spread),
+        cz + (Math.random() - 0.5) * spread,
       );
       this.scene.add(mesh);
       this.confetti.push({
@@ -1288,17 +1491,83 @@ export class HolyBoardGame {
     const rawDt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
     this.lastFrameMs = nowMs;
 
-    // Dramatic subtle slow-motion when a washer teeters right on a hole rim!
-    let simDt = rawDt;
+    // Dramatic slow-motion:
+    // 1) Throw #3 Do-Re-Mi Watch: tight close-up zoom + smooth 0.28x slow-mo on approach/rim-rattle
+    // 2) Standard throws: subtle 0.42x slow-mo when teetering right on a hole rim
+    let targetTimeScale = 1.0;
     if (this.phase === 'flight' && this.activeWasher) {
-      const nearRim = this.physics.isWasherNearHoleRim(this.activeWasher);
-      this.slowMoActive = nearRim && !this.skipAiRequested;
-      if (this.slowMoActive) {
-        simDt = rawDt * 0.42;
-      } else if (this.skipAiRequested && !this.isHumanTurn(this.activeTeam)) {
-        simDt = rawDt * 2.1;
+      const w = this.activeWasher;
+      const wPos = w.mesh.position;
+
+      if (this.doReMiWatch && this.doReMiTargetHolePos && !this.skipAiRequested) {
+        const targetBoardZ = this.activeSide === 'south' ? NORTH_BOARD_Z : SOUTH_BOARD_Z;
+        const dirZ = this.activeSide === 'south' ? -1 : 1;
+
+        if (!this.doReMiCloseupTriggered && !w.settled) {
+          const distToBoard = Math.hypot(wPos.x, wPos.z - targetBoardZ);
+          if (distToBoard <= 1.5 && Math.abs(wPos.x) <= 0.9) {
+            this.doReMiCloseupTriggered = true;
+            this.doReMiSlowMoElapsed = 0;
+            this.cameraRig.setDoReMiCloseup(this.doReMiTargetHolePos, wPos);
+            this.sound.playDoReMiSuspense();
+          }
+        }
+
+        if (this.doReMiCloseupTriggered && !this.doReMiCloseupReleased) {
+          this.doReMiSlowMoElapsed += rawDt;
+          const lv = w.rigidBody.linvel();
+          const holePos = this.doReMiTargetHolePos;
+          const dxH = wPos.x - holePos.x;
+          const dzH = wPos.z - holePos.z;
+          const dHole = Math.hypot(dxH, dzH);
+          const radialAway = dHole > 0.01 ? (dxH * lv.x + dzH * lv.z) / dHole : 0;
+
+          const droppedIn = w.holeTriggered !== 0;
+          const pastBack =
+            (dirZ < 0 && wPos.z < targetBoardZ - 0.72) ||
+            (dirZ > 0 && wPos.z > targetBoardZ + 0.72);
+          const farSide = Math.abs(wPos.x) > 0.56;
+          const offBoardGround =
+            wPos.y < BOARD_HEIGHT - 0.03 &&
+            w.holeTriggered === 0 &&
+            (Math.abs(wPos.x) > 0.28 || Math.abs(wPos.z - targetBoardZ) > 0.68);
+          const bouncedAway = w.hasImpacted && dHole > 0.44 && radialAway > 0.42;
+
+          if (
+            droppedIn ||
+            w.settled ||
+            pastBack ||
+            farSide ||
+            offBoardGround ||
+            bouncedAway ||
+            this.doReMiSlowMoElapsed >= 2.75
+          ) {
+            this.doReMiCloseupReleased = true;
+          } else {
+            targetTimeScale = 0.28;
+          }
+        }
       }
+
+      if (targetTimeScale >= 0.99) {
+        const nearRim = this.physics.isWasherNearHoleRim(w);
+        this.slowMoActive = nearRim && !this.skipAiRequested;
+        if (this.slowMoActive) {
+          targetTimeScale = 0.42;
+        } else if (this.skipAiRequested && !this.isHumanTurn(this.activeTeam)) {
+          targetTimeScale = 2.1;
+        }
+      } else {
+        this.slowMoActive = true;
+      }
+    } else {
+      this.slowMoActive = false;
     }
+
+    const rampSpeed = targetTimeScale < this.currentTimeScale ? 8.0 : 6.5;
+    this.currentTimeScale +=
+      (targetTimeScale - this.currentTimeScale) * (1 - Math.exp(-rampSpeed * rawDt));
+    const simDt = rawDt * this.currentTimeScale;
 
     // 1. Update Phase State Machine
     this.updatePhase(rawDt);
@@ -1393,12 +1662,47 @@ export class HolyBoardGame {
       return;
     }
 
+    if (this.phase === 'doremi_celly') {
+      this.cellyElapsed += dt;
+
+      if (!this.cellyContactFired && this.cellyElapsed >= 0.85) {
+        this.cellyContactFired = true;
+        this.sound.playFistBumpCelly();
+        this.cameraRig.triggerImpactPulse(0.85, 'hole');
+
+        const contactPos = this.characters.getFistBumpContactPos(this.activeSide);
+        this.spawnConfetti(contactPos.x, contactPos.y, contactPos.z, 68, this.cellyTeam, 0.16);
+        this.hud.showCallout(
+          this.cellyIsCancel ? '🤜🤛 DO-RE-MI CANCEL!!' : '🤜🤛 DO-RE-MI!!',
+          'doremi',
+          1950,
+        );
+      }
+
+      if (this.cellyElapsed >= this.cellyDuration) {
+        if (this.cellyNextAction === 'opponent_turn') {
+          // Teammates return cleanly to their board spots & opponent steps up to attempt cancel!
+          this.characters.resetAllToIdle();
+          this.turnInHalf = 2;
+          this.activeTeam = otherTeam(this.firstTeamThisHalf);
+          this.beginPlayerTurn();
+        } else {
+          this.finishHalfRound();
+        }
+      }
+      return;
+    }
+
     if (this.phase === 'flight' && this.activeWasher) {
       if (this.activeWasher.settled) {
-        this.settlePostTimer += dt;
-        const pauseNeeded = this.skipAiRequested ? 0.25 : 0.92;
-        if (this.settlePostTimer >= pauseNeeded) {
-          this.handleWasherSettled();
+        if (this.physics.areAllWashersSettled() || this.waitingForSecondaryWashers >= 2.2) {
+          this.settlePostTimer += dt;
+          const pauseNeeded = this.skipAiRequested ? 0.25 : 0.88;
+          if (this.settlePostTimer >= pauseNeeded) {
+            this.handleWasherSettled();
+          }
+        } else {
+          this.waitingForSecondaryWashers += dt;
         }
       }
     }

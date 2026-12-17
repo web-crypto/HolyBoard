@@ -4,6 +4,7 @@ export type HoleValue = 0 | 1 | 3 | 5;
 export type GameMode = 'ai' | 'pvp';
 export type AiDifficulty = 'chill' | 'pro' | 'legend';
 export type ThemeId = 'golden' | 'sunny' | 'night' | 'cottage';
+export type ThrowArc = 'low' | 'mid' | 'high';
 
 export interface DoReMiResult {
   achieved: boolean;
@@ -62,4 +63,6 @@ export interface ThrowInput {
   powerNormalized: number;
   /** -1 (tilted left) to +1 (tilted right), 0 = dead flat */
   flatnessNormalized: number;
+  /** Optional shot arc ('low' = 15° skid, 'mid' = 24° classic, 'high' = 38° lob). Defaults to 'mid'. */
+  arc?: ThrowArc;
 }

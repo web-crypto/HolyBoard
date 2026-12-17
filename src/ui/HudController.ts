@@ -8,6 +8,7 @@ import type {
   PlayerNames,
   TeamId,
   ThemeId,
+  ThrowArc,
 } from '../game/types';
 
 export type ThrowHudStep = 'hidden' | 'aim' | 'power' | 'flatness' | 'locked';
@@ -41,6 +42,7 @@ export interface HudCallbacks {
   onSelectTheme: (theme: ThemeId) => void;
   onSelectMode: (mode: GameMode) => void;
   onSelectDifficulty: (diff: AiDifficulty) => void;
+  onSelectArc: (arc: ThrowArc) => void;
   onToggleMute: () => boolean;
   onReturnHome: () => void;
   onNextRoundContinue: () => void;
@@ -84,11 +86,13 @@ export class HudController {
   private aimBarWrap = document.getElementById('aim-bar-wrap')!;
   private aimCursor = document.getElementById('aim-cursor')!;
   private powerWrap = document.getElementById('power-wrap')!;
+  private powerArcBadge = document.getElementById('power-arc-badge');
   private powerFill = document.getElementById('power-fill')!;
   private powerKnob = document.getElementById('power-knob')!;
   private flatnessWrap = document.getElementById('flatness-wrap')!;
   private flatnessWasher = document.getElementById('flatness-washer')!;
   private flatnessZone = document.getElementById('flatness-zone')!;
+  private arcSelector = document.getElementById('arc-selector');
 
   // Floating popups
   private calloutEl = document.getElementById('floating-callout')!;
@@ -114,6 +118,20 @@ export class HudController {
     this.guardPointerDown(document.getElementById('btn-cycle-theme'));
     this.guardPointerDown(this.aiBanner);
     this.guardPointerDown(document.getElementById('btn-skip-ai'));
+    this.guardPointerDown(this.arcSelector);
+
+    // Shot Arc Selector pills: stop pointerdown AND click propagation so tapping never locks Aim/Power!
+    document.querySelectorAll<HTMLButtonElement>('[data-arc]').forEach((btn) => {
+      btn.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+      });
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const arc = btn.dataset.arc as ThrowArc;
+        this.setSelectedArc(arc);
+        this.cb.onSelectArc(arc);
+      });
+    });
 
     document.getElementById('btn-play')?.addEventListener('click', () => this.cb.onStartGame());
     document.getElementById('btn-home')?.addEventListener('click', (e) => {
@@ -405,6 +423,7 @@ export class HudController {
     this.aimBarWrap.classList.toggle('hidden', step !== 'aim');
     this.powerWrap.classList.toggle('hidden', step !== 'power' && step !== 'flatness');
     this.flatnessWrap.classList.toggle('hidden', step !== 'flatness');
+    this.arcSelector?.classList.toggle('hidden', step !== 'aim' && step !== 'power');
 
     if (step === 'aim') {
       this.dockPromptEl.textContent = 'TAP ANYWHERE TO LOCK AIM';
@@ -415,6 +434,27 @@ export class HudController {
     } else {
       this.dockPromptEl.textContent = '';
     }
+  }
+
+  public setSelectedArc(arc: ThrowArc): void {
+    document.querySelectorAll<HTMLButtonElement>('[data-arc]').forEach((btn) => {
+      const isSelected = btn.dataset.arc === arc;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    });
+    if (this.powerArcBadge) {
+      this.powerArcBadge.textContent = arc === 'low' ? 'LOW' : arc === 'high' ? 'HIGH' : 'MID';
+      this.powerArcBadge.className = `power-arc-badge ${arc}`;
+    }
+  }
+
+  public setPowerTargets(targets: Record<1 | 3 | 5, number>): void {
+    ([1, 3, 5] as const).forEach((hole) => {
+      const tick = document.querySelector<HTMLElement>(`.power-tick[data-hole="${hole}"]`);
+      if (!tick) return;
+      const pct = Math.max(4, Math.min(96, targets[hole] * 100));
+      tick.style.bottom = `${pct.toFixed(1)}%`;
+    });
   }
 
   public updateAimMeter(aimNormalized: number): void {
@@ -439,7 +479,11 @@ export class HudController {
     this.flatnessWasher.classList.toggle('clean', !isPerfect && isClean);
   }
 
-  public showCallout(text: string, variant: 'info' | 'gold' | 'green' | 'warn' | 'doremi' = 'info'): void {
+  public showCallout(
+    text: string,
+    variant: 'info' | 'gold' | 'green' | 'warn' | 'doremi' | 'knockin' = 'info',
+    durationMs = 1550,
+  ): void {
     if (this.calloutTimeout !== null) {
       window.clearTimeout(this.calloutTimeout);
     }
@@ -447,7 +491,7 @@ export class HudController {
     this.calloutEl.className = `floating-callout show ${variant}`;
     this.calloutTimeout = window.setTimeout(() => {
       this.calloutEl.classList.remove('show');
-    }, 1550);
+    }, durationMs);
   }
 
   public showRoundTally(res: HalfRoundResolution, blueTeamLabel: string): void {

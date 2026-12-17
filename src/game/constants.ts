@@ -60,6 +60,13 @@ export const MAX_AIM_ANGLE_RAD = (13.5 * Math.PI) / 180;
 /** Max flatness wobble tilt (degrees). */
 export const MAX_FLATNESS_TILT_DEG = 32;
 
+/** Launch elevation angles (degrees) for Low Skid, Classic, and High Lob shot arcs. */
+export const ARC_ELEVATION_DEG = {
+  low: 15,
+  mid: 24,
+  high: 38,
+} as const;
+
 export const TEAM_COLORS = {
   blue: {
     name: 'Blue Crew',

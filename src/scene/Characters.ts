@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import {
   BOARD_HEIGHT,
   NORTH_BOARD_Z,
@@ -13,14 +14,26 @@ import type { HolyBoardAssets } from './AssetLoader';
 export interface PlayerSlot {
   team: TeamId;
   side: BoardSide;
+  variant: number;
   group: THREE.Group;
   bodyRoot: THREE.Object3D;
+  pelvis: THREE.Object3D;
+  pelvisRestY: number;
   leftLeg: THREE.Object3D;
   rightLeg: THREE.Object3D;
+  leftKnee: THREE.Object3D;
+  rightKnee: THREE.Object3D;
+  leftAnkle: THREE.Object3D;
+  rightAnkle: THREE.Object3D;
   leftArm: THREE.Object3D;
   rightArm: THREE.Object3D;
+  leftElbow: THREE.Object3D;
+  rightElbow: THREE.Object3D;
+  leftHand: THREE.Object3D;
+  rightHand: THREE.Object3D;
   torso: THREE.Object3D;
   head: THREE.Object3D;
+  drinkCan: THREE.Object3D | null;
   contactShadow: THREE.Mesh;
   idlePos: THREE.Vector3;
   idleRotY: number;
@@ -40,8 +53,34 @@ export interface PlayerSlot {
   torsoYaw: number;
 }
 
-const SKIN_TONES = [0xdfb088, 0xc98f66, 0xaa704a, 0xe7ba94];
-const SHORTS_TONES = [0x242c38, 0x4f463a, 0x2f3b32, 0x3b3634];
+const SKIN_TONES = [0xdfb088, 0xc78b60, 0xa26843, 0xe8bc96];
+const HAIR_TONES = [0x382417, 0x624228, 0x1d1816, 0x7a5c3c];
+const SHORTS_TONES = [0x2a3544, 0x7a6b56, 0x354438, 0x3f3d3e];
+const SHOE_ACCENTS = [0xb8b2a8, 0x8e8273, 0x6e7882, 0xa4998e];
+const CAN_FLAVORS = [0x2492d8, 0xdca226, 0xc83438, 0x3ca856];
+const PLAYER_SCALES: Array<[number, number]> = [
+  [1.00, 1.00], // South Blue
+  [1.02, 1.025], // South Red (slightly taller)
+  [0.985, 0.985], // North Blue (lean)
+  [1.01, 1.012], // North Red
+];
+
+/** Exact 2-link leg segment lengths matching scripts/blender_build_characters.py */
+const THIGH_LEN = 0.405;
+const SHIN_LEN = 0.397;
+
+/** Shared celly meeting distance forward of active board front edge */
+const CELLY_FRONT_OFFSET = 0.62;
+const CELLY_HALF_SPACING = 0.485; // ~0.97 m apart -> synchronized knuckle contact at x = 0!
+const CELLY_DURATION = 2.15;
+
+interface CellyState {
+  active: boolean;
+  team: TeamId;
+  side: BoardSide;
+  elapsed: number;
+  center: THREE.Vector3;
+}
 
 function normalizeAngle(rad: number): number {
   let a = rad;
@@ -50,17 +89,50 @@ function normalizeAngle(rad: number): number {
   return a;
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - edge0) / Math.max(1e-5, edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function dampAngle(cur: number, target: number, lambda: number, dt: number): number {
+  const a = 1 - Math.exp(-lambda * dt);
+  return cur + (target - cur) * a;
+}
+
+function dampVec3Rot(
+  obj: THREE.Object3D,
+  tx: number,
+  ty: number,
+  tz: number,
+  lambda: number,
+  dt: number,
+): void {
+  const a = 1 - Math.exp(-lambda * dt);
+  obj.rotation.x += (tx - obj.rotation.x) * a;
+  obj.rotation.y += (ty - obj.rotation.y) * a;
+  obj.rotation.z += (tz - obj.rotation.z) * a;
+}
+
 /**
- * Manages all 4 Blender-sculpted, grounded athletic 3D players with live head-tracking
- * and per-player ground contact shadows!
- * Shoe soles sit precisely at y = 0.000 (on lawn/sand) or y = BOARD_HEIGHT (standing behind edge of board)
- * with soft ambient contact shadow decals beneath them so they NEVER look floating!
+ * Manages all 4 Blender-sculpted, Armature-skinned, grounded athletic 3D players with:
+ * - Distinct relaxed backyard spectator stances (bent elbows, contrapposto knees, cold drink cans!)
+ * - Athletic crouched throwing stance & fluid underhand toss follow-through
+ * - Live head-tracking toward every flying steel washer
+ * - Synchronized Do-Re-Mi Team Fist-Bump Celly (`startFistBumpCelly`) hitting knuckle-to-knuckle
+ *   contact at t = 0.85 s!
  */
 export class CharacterRoster {
   public slots: PlayerSlot[] = [];
   private elapsed = 0;
   private hasLookTarget = false;
   private lookTarget = new THREE.Vector3();
+  private celly: CellyState = {
+    active: false,
+    team: 'blue',
+    side: 'south',
+    elapsed: 0,
+    center: new THREE.Vector3(),
+  };
 
   constructor(scene: THREE.Scene, assets: HolyBoardAssets) {
     const configs: Array<{
@@ -76,24 +148,24 @@ export class CharacterRoster {
         team: 'blue',
         side: 'south',
         variant: 0,
-        idleX: -0.82,
-        idleZ: SOUTH_BOARD_Z + 0.15,
-        idleRotY: Math.PI - 0.3,
+        idleX: -0.84,
+        idleZ: SOUTH_BOARD_Z + 0.14,
+        idleRotY: Math.PI - 0.34,
       },
       {
         team: 'red',
         side: 'south',
         variant: 1,
-        idleX: 0.82,
-        idleZ: SOUTH_BOARD_Z + 0.15,
-        idleRotY: Math.PI + 0.3,
+        idleX: 0.84,
+        idleZ: SOUTH_BOARD_Z + 0.14,
+        idleRotY: Math.PI + 0.32,
       },
       // North board players (widened cleanly so the roaring bonfire & reflective lake shine between them in FPV!)
       {
         team: 'blue',
         side: 'north',
         variant: 2,
-        idleX: 1.04,
+        idleX: 1.05,
         idleZ: NORTH_BOARD_Z - 0.06,
         idleRotY: -0.34,
       },
@@ -103,61 +175,90 @@ export class CharacterRoster {
         variant: 3,
         idleX: -1.16,
         idleZ: NORTH_BOARD_Z + 0.14,
-        idleRotY: 0.34,
+        idleRotY: 0.36,
       },
     ];
 
     for (const cfg of configs) {
       const group = new THREE.Group();
-      const charModel = assets.models.playerCharacter.clone(true);
+      // SkeletonUtils.clone cleanly rebinds SkinnedMeshes to each player's own independent Bone rig!
+      const charModel = cloneSkinned(assets.models.playerCharacter);
 
-      // Compute exact mesh min.y so shoe soles plant dead-flush at y = 0.000 (zero floating!)
-      const box = new THREE.Box3().setFromObject(charModel);
-      charModel.position.y = -box.min.y;
+      // Subtle per-player physique & height variation while staying dead-flush at y = 0.000!
+      const [scaleXZ, scaleY] = PLAYER_SCALES[cfg.variant % PLAYER_SCALES.length];
+      charModel.scale.set(scaleXZ, scaleY, scaleXZ);
+      charModel.position.y = 0;
 
-      // Customize team colors, skin tone, shorts & backwards cap on teammates!
+      // Customize team colors, skin tone, hair, shorts, suede sneaker accents & cold drink can flavor!
       const skinColor = SKIN_TONES[cfg.variant % SKIN_TONES.length];
+      const hairColor = HAIR_TONES[cfg.variant % HAIR_TONES.length];
       const shortsColor = SHORTS_TONES[cfg.variant % SHORTS_TONES.length];
+      const shoeAccentColor = SHOE_ACCENTS[cfg.variant % SHOE_ACCENTS.length];
+      const canColor = CAN_FLAVORS[cfg.variant % CAN_FLAVORS.length];
       const shirtColor = TEAM_COLORS[cfg.team].shirt;
+      const shirtAccent = cfg.team === 'blue' ? 0xf2f0ea : 0xf7f1e8;
       const capColor = TEAM_COLORS[cfg.team].cap;
       const soleColor = TEAM_COLORS[cfg.team].hex;
+
+      const tintMat = (orig: THREE.Material): THREE.Material => {
+        const m = orig.clone() as THREE.MeshStandardMaterial;
+        if (!m.color) return m;
+        if (m.name === 'TeamShirtMat') m.color.setHex(shirtColor);
+        else if (m.name === 'ShirtAccentMat') m.color.setHex(shirtAccent);
+        else if (m.name === 'TeamCapMat') m.color.setHex(capColor);
+        else if (m.name === 'TeamSoleMat') m.color.setHex(soleColor);
+        else if (m.name === 'SkinMat') m.color.setHex(skinColor);
+        else if (m.name === 'HairMat') m.color.setHex(hairColor);
+        else if (m.name === 'ShortsMat') m.color.setHex(shortsColor);
+        else if (m.name === 'ShoeAccentMat') m.color.setHex(shoeAccentColor);
+        else if (m.name === 'CanLabelMat') m.color.setHex(canColor);
+        return m;
+      };
 
       charModel.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const mesh = obj as THREE.Mesh;
           mesh.castShadow = true;
           mesh.receiveShadow = true;
-          const orig = mesh.material as THREE.MeshStandardMaterial;
-          if (!orig) return;
-          const m = orig.clone();
-          if (m.name === 'TeamShirtMat') m.color.setHex(shirtColor);
-          else if (m.name === 'TeamCapMat') m.color.setHex(capColor);
-          else if (m.name === 'TeamSoleMat') m.color.setHex(soleColor);
-          else if (m.name === 'SkinMat') m.color.setHex(skinColor);
-          else if (m.name === 'ShortsMat') m.color.setHex(shortsColor);
-          mesh.material = m;
+          // Prevent SkinnedMesh bounding-sphere culling when close up during fist-bump celly!
+          mesh.frustumCulled = false;
+          if (Array.isArray(mesh.material)) {
+            mesh.material = mesh.material.map(tintMat);
+          } else if (mesh.material) {
+            mesh.material = tintMat(mesh.material);
+          }
         }
       });
 
-      // Flip curved baseball cap visor cleanly 180 deg backwards on variants 1 & 3 for casual backyard swagger!
+      // Flip structured baseball cap visor + snapback strap 180 deg backwards on variants 1 & 3!
       const capBill = charModel.getObjectByName('CapBill');
       if (capBill && cfg.variant % 2 === 1) {
         capBill.rotation.y = Math.PI;
       }
 
       const bodyRoot = charModel.getObjectByName('CharacterRoot') ?? charModel;
+      const pelvis = charModel.getObjectByName('PelvisPivot') ?? new THREE.Object3D();
       const leftLeg = charModel.getObjectByName('LeftLegPivot') ?? new THREE.Object3D();
       const rightLeg = charModel.getObjectByName('RightLegPivot') ?? new THREE.Object3D();
+      const leftKnee = charModel.getObjectByName('LeftKneePivot') ?? new THREE.Object3D();
+      const rightKnee = charModel.getObjectByName('RightKneePivot') ?? new THREE.Object3D();
+      const leftAnkle = charModel.getObjectByName('LeftAnklePivot') ?? new THREE.Object3D();
+      const rightAnkle = charModel.getObjectByName('RightAnklePivot') ?? new THREE.Object3D();
       const leftArm = charModel.getObjectByName('LeftArmPivot') ?? new THREE.Object3D();
       const rightArm = charModel.getObjectByName('RightArmPivot') ?? new THREE.Object3D();
+      const leftElbow = charModel.getObjectByName('LeftElbowPivot') ?? new THREE.Object3D();
+      const rightElbow = charModel.getObjectByName('RightElbowPivot') ?? new THREE.Object3D();
+      const leftHand = charModel.getObjectByName('LeftHandPivot') ?? new THREE.Object3D();
+      const rightHand = charModel.getObjectByName('RightHandPivot') ?? new THREE.Object3D();
       const torso = charModel.getObjectByName('TorsoPivot') ?? new THREE.Object3D();
       const head = charModel.getObjectByName('HeadPivot') ?? new THREE.Object3D();
+      const drinkCan = charModel.getObjectByName('DrinkCan') ?? null;
 
       group.add(charModel);
 
-      // Soft dark ambient contact shadow oval directly under the sneakers (eliminates floating look completely!)
+      // Soft dark ambient contact shadow oval directly under the sneakers (zero floating!)
       const contactShadow = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.70, 0.54),
+        new THREE.PlaneGeometry(0.72, 0.56),
         new THREE.MeshBasicMaterial({
           map: assets.sprites.contactShadow,
           transparent: true,
@@ -184,14 +285,26 @@ export class CharacterRoster {
       this.slots.push({
         team: cfg.team,
         side: cfg.side,
+        variant: cfg.variant,
         group,
         bodyRoot,
+        pelvis,
+        pelvisRestY: pelvis.position.y,
         leftLeg,
         rightLeg,
+        leftKnee,
+        rightKnee,
+        leftAnkle,
+        rightAnkle,
         leftArm,
         rightArm,
+        leftElbow,
+        rightElbow,
+        leftHand,
+        rightHand,
         torso,
         head,
+        drinkCan,
         contactShadow,
         idlePos,
         idleRotY: cfg.idleRotY,
@@ -211,10 +324,25 @@ export class CharacterRoster {
         torsoYaw: 0,
       });
     }
+
+    // Apply initial relaxed backyard poses immediately so frame 0 never shows T/A-pose!
+    this.update(0.016);
+    for (let k = 0; k < 25; k++) {
+      this.update(0.04);
+    }
   }
 
   public getSlot(team: TeamId, side: BoardSide): PlayerSlot {
     return this.slots.find((s) => s.team === team && s.side === side)!;
+  }
+
+  /** World-space midpoint right between the two teammates' knuckles during the Do-Re-Mi fist bump. */
+  public getFistBumpContactPos(side: BoardSide): THREE.Vector3 {
+    const cellyZ =
+      side === 'south'
+        ? SOUTH_FRONT_Z - CELLY_FRONT_OFFSET
+        : NORTH_FRONT_Z + CELLY_FRONT_OFFSET;
+    return new THREE.Vector3(0, 1.24, cellyZ);
   }
 
   /**
@@ -232,6 +360,7 @@ export class CharacterRoster {
 
   public resetAllToIdle(): void {
     this.hasLookTarget = false;
+    this.celly.active = false;
     for (const s of this.slots) {
       s.isOnBoard = false;
       s.targetPos.copy(s.idlePos);
@@ -243,6 +372,7 @@ export class CharacterRoster {
   }
 
   public stepThrowerOntoBoard(team: TeamId, side: BoardSide): void {
+    this.celly.active = false;
     for (const s of this.slots) {
       s.group.visible = true;
       if (s.team === team && s.side === side) {
@@ -276,113 +406,419 @@ export class CharacterRoster {
     }
   }
 
+  /**
+   * Launches the synchronized Do-Re-Mi Team Fist-Bump Celly!
+   * Brings the celebrating team's thrower and their teammate together in front of the active board
+   * facing each other (~0.97 m apart), hides drink cans, swings both right arms with bent elbows
+   * into a crisp knuckle-to-knuckle FIST BUMP peaking at t = 0.85 s, followed by an excited nod
+   * and arm-pump before returning smoothly toward their board spots!
+   */
+  public startFistBumpCelly(team: TeamId, side: BoardSide): void {
+    const cellyZ =
+      side === 'south'
+        ? SOUTH_FRONT_Z - CELLY_FRONT_OFFSET
+        : NORTH_FRONT_Z + CELLY_FRONT_OFFSET;
+
+    this.celly.active = true;
+    this.celly.team = team;
+    this.celly.side = side;
+    this.celly.elapsed = 0;
+    this.celly.center.set(0, 0, cellyZ);
+    this.hasLookTarget = false;
+
+    const dirToMidCourt = side === 'south' ? -1 : 1;
+
+    for (const s of this.slots) {
+      s.group.visible = true;
+      s.isOnBoard = false;
+      s.throwAnimTime = -1;
+      s.celebrateTime = 0;
+
+      if (s.team === team) {
+        // Active-side thrower takes the left (-X) spot facing +X; partner takes the right (+X) spot facing -X!
+        // Slight ±0.055 m Z stagger brings both right shoulders onto the shared centerline (z = cellyZ)!
+        const isThrower = s.side === side;
+        const destX = isThrower ? -CELLY_HALF_SPACING : CELLY_HALF_SPACING;
+        const destZ = isThrower ? cellyZ - 0.055 : cellyZ + 0.055;
+        const faceRotY = isThrower ? Math.PI / 2 : -Math.PI / 2;
+
+        s.targetPos.set(destX, 0, destZ);
+        s.targetRotY = faceRotY;
+        s.stepProgress = 0;
+
+        // If the far-board teammate is > 2.0 m away across the court, stage them jogging in cleanly
+        // from mid-court (~1.42 m out) so both teammates visibly run up and plant right on cue by t = 0.52 s!
+        if (s.currentPos.distanceTo(s.targetPos) > 2.0) {
+          s.currentPos.set(destX + 0.55, 0, destZ + dirToMidCourt * 1.25);
+          s.currentRotY = Math.atan2(destX - s.currentPos.x, destZ - s.currentPos.z);
+        }
+      } else {
+        // Opponents stay at their idle board spots and look over at the celebration
+        s.targetPos.copy(s.idlePos);
+        s.targetRotY = s.idleRotY;
+      }
+    }
+  }
+
   public update(dt: number): void {
-    this.elapsed += dt;
+    const safeDt = Math.min(dt, 0.08);
+    this.elapsed += safeDt;
+
+    if (this.celly.active) {
+      this.celly.elapsed += safeDt;
+      // After the fist-bump & victory pump finish (~1.82s), teammates begin returning smoothly to board spots
+      if (this.celly.elapsed >= 1.82) {
+        for (const s of this.slots) {
+          if (s.team === this.celly.team) {
+            s.targetPos.copy(s.idlePos);
+            s.targetRotY = s.idleRotY;
+          }
+        }
+      }
+      if (this.celly.elapsed >= CELLY_DURATION + 0.35) {
+        this.celly.active = false;
+      }
+    }
 
     for (let i = 0; i < this.slots.length; i++) {
       const s = this.slots[i];
+      const inCellyTeam = this.celly.active && s.team === this.celly.team;
+      const cellyT = this.celly.elapsed;
 
+      // --- 1. ROOT POSITION & ROTATION MOVEMENT ---
       const dist = s.currentPos.distanceTo(s.targetPos);
+      const moveSpeed = inCellyTeam && cellyT < 0.85 ? 8.8 : 5.4;
       if (dist > 0.004) {
-        const lerpAlpha = 1 - Math.exp(-5.4 * dt);
+        const lerpAlpha = 1 - Math.exp(-moveSpeed * safeDt);
         s.currentPos.lerp(s.targetPos, lerpAlpha);
-        s.stepProgress = Math.min(1, s.stepProgress + dt * 2.2);
+        s.stepProgress = Math.min(1, s.stepProgress + safeDt * 2.4);
       } else {
         s.currentPos.copy(s.targetPos);
         s.stepProgress = 1;
       }
 
-      let dRot = s.targetRotY - s.currentRotY;
-      while (dRot > Math.PI) dRot -= Math.PI * 2;
-      while (dRot < -Math.PI) dRot += Math.PI * 2;
-      s.currentRotY += dRot * (1 - Math.exp(-7 * dt));
+      const rotSpeed = inCellyTeam ? 10.5 : 7.0;
+      let dRot = normalizeAngle(s.targetRotY - s.currentRotY);
+      s.currentRotY += dRot * (1 - Math.exp(-rotSpeed * safeDt));
 
-      const stepArc = dist > 0.05 ? Math.sin(s.stepProgress * Math.PI) * 0.08 : 0;
+      const stepArc = dist > 0.06 ? Math.abs(Math.sin(this.elapsed * 11.5 + i)) * 0.055 : 0;
 
       let celebHop = 0;
       if (s.celebrateTime > 0) {
-        s.celebrateTime = Math.max(0, s.celebrateTime - dt);
-        celebHop = Math.abs(Math.sin(this.elapsed * 9.5 + i)) * 0.16;
+        s.celebrateTime = Math.max(0, s.celebrateTime - safeDt);
+        celebHop = Math.abs(Math.sin(this.elapsed * 9.5 + i)) * 0.14;
+      } else if (inCellyTeam && cellyT >= 1.06 && cellyT <= 1.62) {
+        // Excited celebratory mini-hop right after the fist-bump contact!
+        const hopPhase = (cellyT - 1.06) / 0.56;
+        celebHop = Math.sin(hopPhase * Math.PI) * 0.085;
       }
 
       const liftY = stepArc + celebHop;
       s.group.position.set(s.currentPos.x, s.currentPos.y + liftY, s.currentPos.z);
       s.group.rotation.y = s.currentRotY;
 
-      // Keep contact shadow pinned dead-flush to ground/board surface even when jumping or stepping!
+      // Pin contact shadow dead-flush to ground/board surface even when stepping or hopping!
       s.contactShadow.position.y = 0.005 - liftY;
       const shadowMat = s.contactShadow.material as THREE.MeshBasicMaterial;
-      shadowMat.opacity = Math.max(0.22, 0.78 - liftY * 2.5);
+      shadowMat.opacity = Math.max(0.24, 0.78 - liftY * 2.5);
 
-      // Natural upper-body breathing & relaxed idle sway ONLY on torso (keeps sneakers planted dead-solid on ground!)
-      const breath = Math.sin(this.elapsed * 2.05 + i * 1.45);
-      const sway = Math.sin(this.elapsed * 0.72 + i * 2.35);
-      s.torso.rotation.x = 0.025 + breath * 0.015;
-      s.torso.rotation.z = s.isOnBoard ? 0 : sway * 0.014;
-
-      if (dist > 0.06) {
-        const stride = Math.sin(this.elapsed * 12) * 0.4;
-        s.leftLeg.rotation.x = stride;
-        s.rightLeg.rotation.x = -stride;
-      } else if (s.isOnBoard) {
-        s.leftLeg.rotation.x = 0.06;
-        s.rightLeg.rotation.x = -0.04;
-      } else {
-        s.leftLeg.rotation.x *= 0.85;
-        s.rightLeg.rotation.x *= 0.85;
+      // Show cold beverage can strictly for relaxed off-board spectators (hidden when throwing or celebrating!)
+      if (s.drinkCan) {
+        const holdCan = !s.isOnBoard && !inCellyTeam && s.celebrateTime <= 0 && dist < 0.35;
+        s.drinkCan.visible = holdCan;
       }
 
-      if (s.celebrateTime > 0) {
-        s.leftArm.rotation.x = -2.35 + Math.sin(this.elapsed * 12) * 0.25;
-        s.rightArm.rotation.x = -2.45 - Math.sin(this.elapsed * 12) * 0.25;
-        s.leftArm.rotation.z = -0.32;
-        s.rightArm.rotation.z = 0.32;
+      const breath = Math.sin(this.elapsed * 2.0 + i * 1.45);
+      const sway = Math.sin(this.elapsed * 0.72 + i * 2.35);
+
+      // --- 2. ARTICULATED LEGS, KNEES, ANKLES & PELVIS HEIGHT COMPENSATION ---
+      let pelvisDrop = 0;
+      let pelvisShiftX = 0;
+      let pelvisRollZ = 0;
+
+      if (dist > 0.08) {
+        // Crisp athletic jog / stride with real knee bend!
+        const freq = inCellyTeam ? 14.5 : 11.5;
+        const phase = this.elapsed * freq + i * 1.1;
+        const swingL = Math.sin(phase);
+        const swingR = -swingL;
+        const amp = inCellyTeam ? 0.52 : 0.38;
+
+        dampVec3Rot(s.leftLeg, swingL * amp, 0.04, 0.02, 16, safeDt);
+        dampVec3Rot(s.rightLeg, swingR * amp, -0.04, -0.02, 16, safeDt);
+        dampVec3Rot(s.leftKnee, Math.max(0.06, -swingL * amp * 1.35 + 0.14), 0, 0, 16, safeDt);
+        dampVec3Rot(s.rightKnee, Math.max(0.06, -swingR * amp * 1.35 + 0.14), 0, 0, 16, safeDt);
+        dampVec3Rot(s.leftAnkle, -swingL * amp * 0.28, 0, 0, 14, safeDt);
+        dampVec3Rot(s.rightAnkle, -swingR * amp * 0.28, 0, 0, 14, safeDt);
+        pelvisDrop = 0.012;
+      } else if (inCellyTeam) {
+        // Planted wide athletic celebration stance with reactive knee dip into the fist bump!
+        const punchDip =
+          cellyT > 0.55 && cellyT < 1.1
+            ? Math.sin(smoothstep(0.55, 0.85, cellyT) * Math.PI) * 0.10
+            : 0;
+        const kneeFlex = 0.14 + punchDip;
+        dampVec3Rot(s.leftLeg, -kneeFlex - 0.05, 0.14, 0.06, 12, safeDt);
+        dampVec3Rot(s.rightLeg, -kneeFlex + 0.05, -0.14, -0.06, 12, safeDt);
+        dampVec3Rot(s.leftKnee, kneeFlex * 2.0, 0, 0, 12, safeDt);
+        dampVec3Rot(s.rightKnee, kneeFlex * 2.0, 0, 0, 12, safeDt);
+        dampVec3Rot(s.leftAnkle, -kneeFlex + 0.05, 0, -0.06, 12, safeDt);
+        dampVec3Rot(s.rightAnkle, -kneeFlex - 0.05, 0, 0.06, 12, safeDt);
+        pelvisDrop = (THIGH_LEN + SHIN_LEN) * (1 - Math.cos(kneeFlex));
+      } else if (s.isOnBoard) {
+        // Athletic bent-knee washer-throwing stance (left foot slightly forward, knees flexed, flat sneakers!)
+        const throwDip =
+          s.throwAnimTime >= 0 && s.throwAnimTime < 0.55
+            ? Math.sin((s.throwAnimTime / 0.55) * Math.PI) * 0.09
+            : 0;
+        const flex = 0.18 + throwDip;
+        dampVec3Rot(s.leftLeg, -flex - 0.08, 0.10, 0.04, 10, safeDt);
+        dampVec3Rot(s.rightLeg, -flex + 0.06, -0.12, -0.04, 10, safeDt);
+        dampVec3Rot(s.leftKnee, flex * 2.0 + 0.04, 0, 0, 10, safeDt);
+        dampVec3Rot(s.rightKnee, flex * 2.0 - 0.02, 0, 0, 10, safeDt);
+        dampVec3Rot(s.leftAnkle, -flex + 0.04, 0, -0.04, 10, safeDt);
+        dampVec3Rot(s.rightAnkle, -flex - 0.04, 0, 0.04, 10, safeDt);
+        pelvisDrop = (THIGH_LEN + SHIN_LEN) * (1 - Math.cos(flex));
+      } else {
+        // Individualized relaxed backyard contrapposto stances (unlocked knees, subtle hip shift, toes splayed!)
+        const weightSide = s.variant % 2 === 0 ? 1 : -1;
+        const softKnee = 0.12 + (s.variant % 3) * 0.015;
+        const plantKnee = 0.045;
+        const leftFlex = weightSide > 0 ? plantKnee : softKnee;
+        const rightFlex = weightSide > 0 ? softKnee : plantKnee;
+
+        dampVec3Rot(s.leftLeg, -leftFlex, 0.13, 0.045, 7, safeDt);
+        dampVec3Rot(s.rightLeg, -rightFlex, -0.13, -0.045, 7, safeDt);
+        dampVec3Rot(s.leftKnee, leftFlex * 2.0, 0, 0, 7, safeDt);
+        dampVec3Rot(s.rightKnee, rightFlex * 2.0, 0, 0, 7, safeDt);
+        dampVec3Rot(s.leftAnkle, -leftFlex, 0, -0.045, 7, safeDt);
+        dampVec3Rot(s.rightAnkle, -rightFlex, 0, 0.045, 7, safeDt);
+
+        pelvisDrop = (THIGH_LEN + SHIN_LEN) * (1 - Math.cos(Math.max(leftFlex, rightFlex))) * 0.65;
+        pelvisShiftX = weightSide * 0.014 + sway * 0.005;
+        pelvisRollZ = -weightSide * 0.022;
+      }
+
+      s.pelvis.position.y = dampAngle(s.pelvis.position.y, s.pelvisRestY - pelvisDrop, 12, safeDt);
+      s.pelvis.position.x = dampAngle(s.pelvis.position.x, pelvisShiftX, 8, safeDt);
+      s.pelvis.rotation.z = dampAngle(s.pelvis.rotation.z, pelvisRollZ, 8, safeDt);
+
+      // --- 3. ARMS, ELBOWS, HANDS & TORSO POSTURE ---
+      let targetTorsoX = 0.02 + breath * 0.012;
+      let targetTorsoZ = s.isOnBoard ? 0 : -pelvisRollZ * 0.8 + sway * 0.014;
+      let cellyTorsoYaw = 0;
+
+      if (inCellyTeam) {
+        // SYNCHRONIZED TEAM FIST-BUMP CELLY TIMELINE (peak knuckle contact at EXACT t = 0.85 s!)
+        if (cellyT < 0.50) {
+          // Energetic jog-in arm pump!
+          const p = Math.sin(this.elapsed * 14.5 + i * 1.1);
+          dampVec3Rot(s.rightArm, -0.20 + p * 0.48, 0, -0.08, 16, safeDt);
+          dampVec3Rot(s.rightElbow, -1.15, 0, 0.08, 16, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0.2, 0, 14, safeDt);
+          dampVec3Rot(s.leftArm, -0.20 - p * 0.48, 0, 0.08, 16, safeDt);
+          dampVec3Rot(s.leftElbow, -1.15, 0, -0.08, 16, safeDt);
+          dampVec3Rot(s.leftHand, 0, 0, 0, 14, safeDt);
+          targetTorsoX = 0.10;
+        } else if (cellyT < 0.72) {
+          // Crisp anticipation wind-up right before punching forward!
+          const k = smoothstep(0.50, 0.72, cellyT);
+          dampVec3Rot(s.rightArm, -0.22 - 0.10 * k, -0.18 * k, -0.16 * k, 18, safeDt);
+          dampVec3Rot(s.rightElbow, -1.32 - 0.16 * k, 0.15 * k, 0.10 * k, 18, safeDt);
+          dampVec3Rot(s.rightHand, 0.06, 0.45 * k, 0, 18, safeDt);
+          dampVec3Rot(s.leftArm, 0.14, 0, 0.14, 14, safeDt);
+          dampVec3Rot(s.leftElbow, -0.82, 0, -0.14, 14, safeDt);
+          dampVec3Rot(s.leftHand, 0, 0, 0, 14, safeDt);
+          targetTorsoX = 0.05;
+          cellyTorsoYaw = -0.16 * k; // slight coil right
+        } else if (cellyT < 0.91) {
+          // SNAP FORWARD INTO SYNCHRONIZED KNUCKLE-TO-KNUCKLE CONTACT AT t = 0.85 s!!
+          const k = smoothstep(0.72, 0.85, cellyT);
+          const snap = 1 - Math.pow(1 - k, 3);
+          // Micro impact recoil tremor right at 0.85..0.91 s
+          const impactJitter = cellyT > 0.85 ? Math.sin((cellyT - 0.85) * 95) * 0.025 : 0;
+
+          dampVec3Rot(
+            s.rightArm,
+            -0.32 - 0.48 * snap + impactJitter,
+            -0.18 + 0.24 * snap,
+            -0.16 + 0.46 * snap,
+            26,
+            safeDt,
+          );
+          dampVec3Rot(
+            s.rightElbow,
+            -1.48 + 0.56 * snap - impactJitter,
+            0.15 + 0.08 * snap,
+            0.10 + 0.08 * snap,
+            26,
+            safeDt,
+          );
+          dampVec3Rot(s.rightHand, 0.08, 0.52, 0.05, 24, safeDt);
+          // Off-hand balances back naturally
+          dampVec3Rot(s.leftArm, 0.24, 0, 0.18, 16, safeDt);
+          dampVec3Rot(s.leftElbow, -0.95, 0, -0.14, 16, safeDt);
+          dampVec3Rot(s.leftHand, 0, 0, 0, 14, safeDt);
+          targetTorsoX = 0.12 * snap;
+          cellyTorsoYaw = -0.16 + 0.34 * snap; // twists right shoulder cleanly toward partner!
+        } else if (cellyT < 1.12) {
+          // Crisp "explosion" fist-bump recoil pull-back!
+          const k = smoothstep(0.91, 1.10, cellyT);
+          dampVec3Rot(s.rightArm, -0.80 + 0.34 * k, 0.06 - 0.20 * k, 0.30 - 0.48 * k, 18, safeDt);
+          dampVec3Rot(s.rightElbow, -0.92 - 0.44 * k, 0.20 * (1 - k), 0.18 - 0.10 * k, 18, safeDt);
+          dampVec3Rot(s.rightHand, 0.04, 0.35 * (1 - k), 0, 16, safeDt);
+          dampVec3Rot(s.leftArm, 0.15 - 0.45 * k, 0, 0.18 + 0.10 * k, 16, safeDt);
+          dampVec3Rot(s.leftElbow, -0.95 - 0.20 * k, 0, -0.12, 16, safeDt);
+          targetTorsoX = 0.02;
+          cellyTorsoYaw = 0.18 * (1 - k);
+        } else if (cellyT < 1.80) {
+          // Hyped triumphant arm-pump & grin!
+          const pump = Math.sin((cellyT - 1.12) * 12.5);
+          dampVec3Rot(s.rightArm, -1.62 + pump * 0.28, -0.08, -0.26, 14, safeDt);
+          dampVec3Rot(s.rightElbow, -1.05 + pump * 0.22, 0.10, 0.16, 14, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0.25, 0, 12, safeDt);
+          dampVec3Rot(s.leftArm, -0.75 - pump * 0.18, 0.08, 0.22, 12, safeDt);
+          dampVec3Rot(s.leftElbow, -1.18, -0.10, -0.14, 12, safeDt);
+          targetTorsoX = -0.04;
+          cellyTorsoYaw = pump * 0.06;
+        } else {
+          // Relaxing back as teammates turn to head back to board spots
+          dampVec3Rot(s.rightArm, -0.10, 0, -0.08, 10, safeDt);
+          dampVec3Rot(s.rightElbow, -0.72, 0, 0.16, 10, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0, 0, 10, safeDt);
+          dampVec3Rot(s.leftArm, -0.12, 0, 0.08, 10, safeDt);
+          dampVec3Rot(s.leftElbow, -0.78, 0, -0.14, 10, safeDt);
+        }
+      } else if (s.celebrateTime > 0) {
+        // Match-victory team celebration: raised cheering arms with bent elbows!
+        const cheerWave = Math.sin(this.elapsed * 11.5 + i * 1.2);
+        dampVec3Rot(s.leftArm, -2.28 + cheerWave * 0.24, 0, 0.34, 14, safeDt);
+        dampVec3Rot(s.rightArm, -2.35 - cheerWave * 0.24, 0, -0.34, 14, safeDt);
+        dampVec3Rot(s.leftElbow, -0.52 + cheerWave * 0.18, 0, -0.12, 14, safeDt);
+        dampVec3Rot(s.rightElbow, -0.52 - cheerWave * 0.18, 0, 0.12, 14, safeDt);
+        dampVec3Rot(s.leftHand, 0, 0, 0, 12, safeDt);
+        dampVec3Rot(s.rightHand, 0, 0, 0, 12, safeDt);
+        targetTorsoX = -0.05;
       } else if (s.throwAnimTime >= 0) {
-        s.throwAnimTime += dt;
+        // Fluid athletic underhand steel-washer toss with real elbow follow-through!
+        s.throwAnimTime += safeDt;
         const t = s.throwAnimTime;
-        if (t < 0.28) {
-          const k = t / 0.28;
-          s.rightArm.rotation.x = 0.62 * k;
-          s.rightArm.rotation.z = 0.18 * k;
-        } else if (t < 0.56) {
-          const k = (t - 0.28) / 0.28;
-          s.rightArm.rotation.x = 0.62 - 1.98 * k;
-          s.rightArm.rotation.z = 0.18 - 0.3 * k;
-        } else if (t < 1.1) {
-          const k = (t - 0.56) / 0.54;
-          s.rightArm.rotation.x = -1.36 * (1 - k) - 0.28 * k;
-          s.rightArm.rotation.z = -0.12 * (1 - k);
+        if (t < 0.26) {
+          const k = smoothstep(0, 0.26, t);
+          dampVec3Rot(s.rightArm, -0.34 + 0.88 * k, -0.14 * k, -0.14 * k, 22, safeDt);
+          dampVec3Rot(s.rightElbow, -0.84 + 0.56 * k, 0, 0.08, 22, safeDt);
+          dampVec3Rot(s.rightHand, 0.15 * k, 0, 0, 18, safeDt);
+          targetTorsoX = 0.12 + 0.08 * k;
+          cellyTorsoYaw = -0.22 * k;
+        } else if (t < 0.52) {
+          const k = smoothstep(0.26, 0.52, t);
+          dampVec3Rot(s.rightArm, 0.54 - 1.72 * k, -0.14 + 0.28 * k, -0.14 + 0.30 * k, 26, safeDt);
+          dampVec3Rot(s.rightElbow, -0.28 - 0.38 * k, 0, 0.14 * k, 24, safeDt);
+          dampVec3Rot(s.rightHand, -0.20 * k, 0.18 * k, 0, 20, safeDt);
+          targetTorsoX = 0.20 - 0.08 * k;
+          cellyTorsoYaw = -0.22 + 0.38 * k;
+        } else if (t < 1.08) {
+          const k = smoothstep(0.52, 1.08, t);
+          dampVec3Rot(s.rightArm, -1.18 + 0.84 * k, 0.14 * (1 - k), 0.16 - 0.24 * k, 14, safeDt);
+          dampVec3Rot(s.rightElbow, -0.66 - 0.18 * k, 0, 0.14, 14, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0, 0, 12, safeDt);
+          targetTorsoX = 0.12;
+          cellyTorsoYaw = 0.16 * (1 - k);
         } else {
           s.throwAnimTime = -1;
         }
-        s.leftArm.rotation.x = -0.32;
-        s.leftArm.rotation.z = -0.06;
+        // Left off-hand balances & holds spare washers cleanly at hip/chest
+        dampVec3Rot(s.leftArm, -0.28, 0.06, 0.06, 12, safeDt);
+        dampVec3Rot(s.leftElbow, -0.98, -0.14, -0.16, 12, safeDt);
+        dampVec3Rot(s.leftHand, 0, 0, 0, 12, safeDt);
       } else if (s.isOnBoard) {
-        s.rightArm.rotation.x = -0.46 + breath * 0.032;
-        s.rightArm.rotation.z = 0.11;
-        s.leftArm.rotation.x = -0.38 - breath * 0.028;
-        s.leftArm.rotation.z = -0.09;
+        // Focused athletic washer-hold stance on the board (bent elbows, ready to toss!)
+        dampVec3Rot(s.rightArm, -0.34 + breath * 0.03, 0.06, -0.06, 10, safeDt);
+        dampVec3Rot(s.rightElbow, -0.84 + breath * 0.025, 0.12, 0.14, 10, safeDt);
+        dampVec3Rot(s.rightHand, 0.05, 0.12, 0, 10, safeDt);
+        dampVec3Rot(s.leftArm, -0.28 - breath * 0.025, -0.04, 0.06, 10, safeDt);
+        dampVec3Rot(s.leftElbow, -0.96 - breath * 0.02, -0.16, -0.18, 10, safeDt);
+        dampVec3Rot(s.leftHand, 0, -0.12, 0, 10, safeDt);
+        targetTorsoX = 0.11 + breath * 0.014;
       } else {
-        const armRelax = Math.sin(this.elapsed * 1.15 + i * 1.9) * 0.028;
-        s.leftArm.rotation.x = breath * 0.035 + armRelax;
-        s.rightArm.rotation.x = -breath * 0.035 - armRelax * 0.8;
-        s.leftArm.rotation.z = -0.055 - sway * 0.012;
-        s.rightArm.rotation.z = 0.055 - sway * 0.012;
+        // LIVING RELAXED BACKYARD SPECTATOR POSES (bent elbows ~42-78 deg, cold drink can in left hand,
+        // right hand casually near hip/waist — ZERO stiff straight-down zombie arms!)
+        const sipWave = Math.sin(this.elapsed * 0.85 + i * 2.1);
+        const relaxShift = Math.sin(this.elapsed * 1.15 + i * 1.7) * 0.04;
+
+        if (s.variant === 0) {
+          // Chill Drinker + casual hand resting near hip
+          dampVec3Rot(s.leftArm, -0.18 + sipWave * 0.04, 0.08, -0.06, 8, safeDt);
+          dampVec3Rot(s.leftElbow, -1.24 - sipWave * 0.05, -0.18, -0.16, 8, safeDt);
+          dampVec3Rot(s.leftHand, 0.04, 0.04, 0, 8, safeDt);
+          dampVec3Rot(s.rightArm, 0.14 + relaxShift, -0.08, -0.15, 8, safeDt);
+          dampVec3Rot(s.rightElbow, -0.82 - relaxShift, 0.16, 0.28, 8, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0.10, 0.08, 8, safeDt);
+        } else if (s.variant === 1) {
+          // Backwards Cap — relaxed low drink hold + loose athletic bent right arm
+          dampVec3Rot(s.leftArm, -0.08 + sipWave * 0.035, 0.06, -0.04, 8, safeDt);
+          dampVec3Rot(s.leftElbow, -1.10 - sipWave * 0.04, -0.14, -0.14, 8, safeDt);
+          dampVec3Rot(s.leftHand, -0.04, 0.02, 0, 8, safeDt);
+          dampVec3Rot(s.rightArm, -0.06 + relaxShift, -0.04, -0.06, 8, safeDt);
+          dampVec3Rot(s.rightElbow, -0.74 + breath * 0.04, 0.14, 0.16, 8, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0.08, 0, 8, safeDt);
+        } else if (s.variant === 2) {
+          // Focused Watcher — drink held comfortably up near chest, right elbow relaxed forward
+          dampVec3Rot(s.leftArm, -0.24 + sipWave * 0.05, 0.10, -0.08, 8, safeDt);
+          dampVec3Rot(s.leftElbow, -1.32 - sipWave * 0.05, -0.20, -0.18, 8, safeDt);
+          dampVec3Rot(s.leftHand, 0.06, 0.04, 0, 8, safeDt);
+          dampVec3Rot(s.rightArm, 0.08 - relaxShift, -0.06, -0.10, 8, safeDt);
+          dampVec3Rot(s.rightElbow, -0.88 + breath * 0.035, 0.16, 0.24, 8, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0.12, 0.06, 8, safeDt);
+        } else {
+          // Backwards Cap — easygoing hip-cocked stance holding lime fizz
+          dampVec3Rot(s.leftArm, -0.14 + sipWave * 0.04, 0.08, -0.05, 8, safeDt);
+          dampVec3Rot(s.leftElbow, -1.18 - sipWave * 0.045, -0.16, -0.16, 8, safeDt);
+          dampVec3Rot(s.leftHand, 0.02, 0.04, 0, 8, safeDt);
+          dampVec3Rot(s.rightArm, 0.18 + relaxShift, -0.10, -0.16, 8, safeDt);
+          dampVec3Rot(s.rightElbow, -0.92 - relaxShift, 0.18, 0.30, 8, safeDt);
+          dampVec3Rot(s.rightHand, 0, 0.14, 0.10, 8, safeDt);
+        }
       }
 
-      // Expressive live head-tracking toward flying washer + natural individualized idle glances!
+      s.torso.rotation.x = dampAngle(s.torso.rotation.x, targetTorsoX, 11, safeDt);
+      s.torso.rotation.z = dampAngle(s.torso.rotation.z, targetTorsoZ, 9, safeDt);
+
+      // --- 4. EXPRESSIVE LIVE HEAD-TRACKING, CELLY NODS & NATURAL IDLE GLANCES ---
       let targetHeadYaw = 0;
       let targetHeadPitch = 0;
       let targetHeadRoll = 0;
-      let targetTorsoYaw = 0;
+      let targetTorsoYaw = cellyTorsoYaw;
 
-      if (s.celebrateTime > 0) {
+      if (inCellyTeam) {
+        if (cellyT < 0.85) {
+          // Locked eye contact on teammate as they close in for the bump!
+          targetHeadYaw = -cellyTorsoYaw * 0.65;
+          targetHeadPitch = -0.02;
+          targetHeadRoll = 0.03;
+        } else if (cellyT < 1.72) {
+          // Hyped double head-nod right after knuckle impact!
+          const nod = Math.sin((cellyT - 0.85) * 14.5) * 0.17;
+          targetHeadYaw = -cellyTorsoYaw * 0.55;
+          targetHeadPitch = -0.04 + nod;
+          targetHeadRoll = Math.cos((cellyT - 0.85) * 9.0) * 0.06;
+        }
+      } else if (this.celly.active) {
+        // Opponents naturally turn their heads to watch the celebrating team!
+        const dx = this.celly.center.x - s.currentPos.x;
+        const dz = this.celly.center.z - s.currentPos.z;
+        const worldYaw = Math.atan2(dx, dz);
+        const relYaw = normalizeAngle(worldYaw - s.currentRotY);
+        targetHeadYaw = THREE.MathUtils.clamp(relYaw, -0.78, 0.78) * 0.8;
+        targetTorsoYaw = THREE.MathUtils.clamp(relYaw * 0.2, -0.18, 0.18);
+        targetHeadPitch = 0.02;
+      } else if (s.celebrateTime > 0) {
         targetHeadYaw = Math.sin(this.elapsed * 6.5 + i) * 0.16;
         targetHeadPitch = -0.14 + Math.sin(this.elapsed * 11.0 + i) * 0.08;
         targetHeadRoll = Math.cos(this.elapsed * 6.5 + i) * 0.08;
       } else if (this.hasLookTarget) {
         const dx = this.lookTarget.x - s.currentPos.x;
-        const dy = this.lookTarget.y - (s.currentPos.y + 1.56);
+        const dy = this.lookTarget.y - (s.currentPos.y + 1.54);
         const dz = this.lookTarget.z - s.currentPos.z;
         const horizDist = Math.hypot(dx, dz);
 
@@ -417,12 +853,12 @@ export class CharacterRoster {
         targetTorsoYaw = targetHeadYaw * 0.18;
       }
 
-      const trackSpeed = this.hasLookTarget ? 9.5 : 4.2;
-      const headAlpha = 1 - Math.exp(-trackSpeed * dt);
+      const trackSpeed = this.hasLookTarget || inCellyTeam ? 10.5 : 4.5;
+      const headAlpha = 1 - Math.exp(-trackSpeed * safeDt);
       s.headYaw += (targetHeadYaw - s.headYaw) * headAlpha;
       s.headPitch += (targetHeadPitch - s.headPitch) * headAlpha;
       s.headRoll += (targetHeadRoll - s.headRoll) * headAlpha;
-      s.torsoYaw += (targetTorsoYaw - s.torsoYaw) * (1 - Math.exp(-5.0 * dt));
+      s.torsoYaw += (targetTorsoYaw - s.torsoYaw) * (1 - Math.exp(-6.5 * safeDt));
 
       s.torso.rotation.y = s.torsoYaw;
       s.head.rotation.set(s.headPitch, s.headYaw, s.headRoll);

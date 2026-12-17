@@ -1,14 +1,11 @@
-import type { AiDifficulty, HoleValue, ThrowInput } from './types';
+import { getHolePowerTargets } from '../physics/PhysicsWorld';
+import type { AiDifficulty, HoleValue, ThrowArc, ThrowInput } from './types';
 
 /**
- * Calibrated ideal power values for each hole with a dead-flat throw.
- * Matches PhysicsWorld.computeThrowKinematics calibration!
+ * Calibrated ideal power values for each hole with a dead-flat Classic ('mid') throw.
+ * Matches PhysicsWorld.getHolePowerTargets('mid') calibration!
  */
-export const HOLE_TARGET_POWER: Record<1 | 3 | 5, number> = {
-  1: 0.33,
-  3: 0.49,
-  5: 0.7,
-};
+export const HOLE_TARGET_POWER: Record<1 | 3 | 5, number> = getHolePowerTargets('mid');
 
 function gaussianRandom(): number {
   let u = 0;
@@ -23,6 +20,7 @@ function gaussianRandom(): number {
  * - Understands exact-21 without busting
  * - Tries to match a Do-Re-Mi when facing an opponent's pending Do-Re-Mi!
  * - Attempts to cancel big opponent holes when throwing second
+ * - Selects tactical shot arcs ('low' skid, 'mid' classic, 'high' lob) matched to hole & board state!
  */
 export function computeAiThrow(params: {
   difficulty: AiDifficulty;
@@ -46,23 +44,77 @@ export function computeAiThrow(params: {
     opponentPendingDoReMi,
   });
 
+  const arc = chooseThrowArc({
+    difficulty,
+    targetHole,
+    myThrowsSoFar,
+    opponentThrowsThisHalf,
+    opponentPendingDoReMi,
+  });
+
+  const powerTargets = getHolePowerTargets(arc);
+
   // Noise sigma by difficulty
   const spread =
     difficulty === 'chill'
-      ? { aim: 0.24, power: 0.095, flat: 0.34 }
+      ? { aim: 0.24, power: 0.088, flat: 0.34 }
       : difficulty === 'pro'
-        ? { aim: 0.115, power: 0.052, flat: 0.16 }
-        : { aim: 0.055, power: 0.026, flat: 0.08 };
+        ? { aim: 0.115, power: 0.048, flat: 0.16 }
+        : { aim: 0.055, power: 0.024, flat: 0.08 };
 
   const aimNormalized = clamp(gaussianRandom() * spread.aim, -0.95, 0.95);
   const powerNormalized = clamp(
-    HOLE_TARGET_POWER[targetHole] + gaussianRandom() * spread.power,
+    powerTargets[targetHole] + gaussianRandom() * spread.power,
     0.08,
     0.96,
   );
   const flatnessNormalized = clamp(gaussianRandom() * spread.flat, -0.95, 0.95);
 
-  return { aimNormalized, powerNormalized, flatnessNormalized };
+  return { aimNormalized, powerNormalized, flatnessNormalized, arc };
+}
+
+function chooseThrowArc(params: {
+  difficulty: AiDifficulty;
+  targetHole: 1 | 3 | 5;
+  myThrowsSoFar: HoleValue[];
+  opponentThrowsThisHalf: HoleValue[];
+  opponentPendingDoReMi: boolean;
+}): ThrowArc {
+  const { difficulty, targetHole, myThrowsSoFar, opponentThrowsThisHalf, opponentPendingDoReMi } =
+    params;
+
+  // Board traffic: sitting missed washers from earlier throws make High Lob great for clearing blockers,
+  // or Low Skid great for trying a sneaky knock-in on Holes 1/3!
+  const sittingWashers =
+    myThrowsSoFar.filter((v) => v === 0).length +
+    opponentThrowsThisHalf.filter((v) => v === 0).length;
+
+  const r = Math.random();
+
+  // High-stakes Do-Re-Mi clutch shot for Pro/Legend: pick the cleanest, highest-percentage arc!
+  const isDoReMiClutch =
+    opponentPendingDoReMi ||
+    (myThrowsSoFar.length === 2 && myThrowsSoFar[0] > 0 && myThrowsSoFar[1] > 0);
+  if (isDoReMiClutch && difficulty !== 'chill') {
+    if (targetHole === 5) return r < 0.72 ? 'high' : 'mid';
+    if (targetHole === 1) return r < 0.55 ? 'high' : 'mid';
+    return r < 0.5 ? 'low' : 'mid';
+  }
+
+  if (targetHole === 5) {
+    // High Lob rainbow drops cleanly over blockers right into the back 5-pt hole!
+    if (sittingWashers > 0) return r < 0.68 ? 'high' : r < 0.9 ? 'mid' : 'low';
+    return r < 0.52 ? 'high' : r < 0.82 ? 'mid' : 'low';
+  }
+
+  if (targetHole === 3) {
+    // Low Skid thrives on Hole 3 (wide carpet-slide sweet spot + knock-in threat!) alongside Classic!
+    if (sittingWashers > 0 && r < 0.42) return 'low';
+    return r < 0.46 ? 'mid' : r < 0.8 ? 'low' : 'high';
+  }
+
+  // Hole 1: Classic balanced toss, Low Skid slider, or soft High drop
+  return r < 0.45 ? 'mid' : r < 0.78 ? 'low' : 'high';
 }
 
 function chooseTargetHole(params: {

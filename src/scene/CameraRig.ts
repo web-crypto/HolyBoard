@@ -14,6 +14,8 @@ export type CameraMode =
   | 'zoom_to_fpv'
   | 'fpv_aim'
   | 'flight_follow'
+  | 'doremi_closeup'
+  | 'fist_bump_celly'
   | 'ai_spectate'
   | 'side_swap'
   | 'victory';
@@ -45,9 +47,10 @@ export class CameraRig {
   private zoomDuration = 0.85;
   private onZoomComplete: (() => void) | null = null;
 
-  // Flight follow target
+  // Flight follow target & dramatic Do-Re-Mi close-up hole target
   private trackedWasherPos = new THREE.Vector3();
   private hasTrackedWasher = false;
+  private doReMiHolePos = new THREE.Vector3();
   private isPortrait = false;
 
   // Tactile landing micro-pulse state
@@ -103,7 +106,13 @@ export class CameraRig {
     intensity: number,
     kind: 'carpet' | 'wood' | 'ground' | 'hole' | 'washer' = 'carpet',
   ): void {
-    if (this.mode !== 'flight_follow') return;
+    if (
+      this.mode !== 'flight_follow' &&
+      this.mode !== 'doremi_closeup' &&
+      this.mode !== 'fist_bump_celly'
+    ) {
+      return;
+    }
     const clamped = Math.min(1, Math.max(0.2, intensity));
     const base =
       kind === 'hole'
@@ -158,6 +167,29 @@ export class CameraRig {
   public updateTrackedWasher(pos: THREE.Vector3): void {
     this.trackedWasherPos.copy(pos);
     this.hasTrackedWasher = true;
+  }
+
+  /**
+   * Dramatic tight close-up framing the exact Do-Re-Mi Watch target hole and the descending
+   * spinning washer during slow-mo approach, bounce & rim rattle!
+   */
+  public setDoReMiCloseup(targetHoleWorldPos: THREE.Vector3, washerPos: THREE.Vector3): void {
+    this.doReMiHolePos.copy(targetHoleWorldPos);
+    this.trackedWasherPos.copy(washerPos);
+    this.hasTrackedWasher = true;
+    this.mode = 'doremi_closeup';
+    this.modeTime = 0;
+  }
+
+  /**
+   * Celebratory hero two-shot framing BOTH teammates in front of the active board as they jog in
+   * for a synchronized knuckle-to-knuckle Do-Re-Mi fist bump!
+   */
+  public setFistBumpCelly(side: BoardSide): void {
+    this.activeSide = side;
+    this.mode = 'fist_bump_celly';
+    this.modeTime = 0;
+    this.hasTrackedWasher = false;
   }
 
   public setAiSpectate(side: BoardSide): void {
@@ -260,6 +292,59 @@ export class CameraRig {
       }
 
       this.lerpCamera(dt, 5.2);
+    } else if (this.mode === 'doremi_closeup') {
+      // Tight, low sports-broadcast close-up right over the target hole & descending spinning washer!
+      const sideSign = this.activeSide === 'south' ? 1 : -1;
+      const push = Math.min(1, this.modeTime / 1.45) * 0.09;
+      const distBack = (this.isPortrait ? 0.78 : 0.66) - push;
+      const distSide = (this.isPortrait ? 0.56 : 0.46) - push * 0.35;
+      const camY = BOARD_HEIGHT + (this.isPortrait ? 0.44 : 0.36);
+
+      this.desiredPos.set(
+        this.doReMiHolePos.x + sideSign * distSide,
+        camY,
+        this.doReMiHolePos.z - dirZ * distBack,
+      );
+
+      this.tmpBoardFocus.set(
+        this.doReMiHolePos.x,
+        BOARD_HEIGHT + 0.03,
+        this.doReMiHolePos.z,
+      );
+      if (this.hasTrackedWasher) {
+        this.tmpClampedWasher.set(
+          THREE.MathUtils.clamp(
+            this.trackedWasherPos.x,
+            this.doReMiHolePos.x - 0.55,
+            this.doReMiHolePos.x + 0.55,
+          ),
+          THREE.MathUtils.clamp(this.trackedWasherPos.y, BOARD_HEIGHT - 0.04, BOARD_HEIGHT + 1.05),
+          THREE.MathUtils.clamp(
+            this.trackedWasherPos.z,
+            this.doReMiHolePos.z - 0.65,
+            this.doReMiHolePos.z + 0.65,
+          ),
+        );
+        this.desiredLook.lerpVectors(this.tmpBoardFocus, this.tmpClampedWasher, 0.36);
+      } else {
+        this.desiredLook.copy(this.tmpBoardFocus);
+      }
+
+      this.lerpCamera(dt, 7.4);
+    } else if (this.mode === 'fist_bump_celly') {
+      // Hero two-shot facing BOTH celebrating teammates planted ±0.47m around (0, 0, cellyZ),
+      // fists connecting right at (0, 1.24, cellyZ) at t = 0.85s!
+      const cellyZ =
+        this.activeSide === 'south' ? SOUTH_FRONT_Z - 0.62 : NORTH_FRONT_Z + 0.62;
+      const baseDist = this.isPortrait ? 3.12 : 2.15;
+      const beatPush = Math.min(1, this.modeTime / 0.9) * 0.2;
+      const driftX =
+        (this.activeSide === 'south' ? 0.18 : -0.18) +
+        Math.sin(this.modeTime * 0.85) * 0.14;
+
+      this.desiredPos.set(driftX, 1.32, cellyZ + dirZ * (baseDist - beatPush));
+      this.desiredLook.set(0, 1.18, cellyZ);
+      this.lerpCamera(dt, 5.8);
     } else if (this.mode === 'ai_spectate') {
       // Broadcast shoulder angle watching the AI opponent throw from the same side!
       const sideX = this.activeSide === 'south' ? -1.45 : 1.45;
