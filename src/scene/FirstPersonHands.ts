@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { MAX_FLATNESS_TILT_DEG, TEAM_COLORS, WASHER_HEIGHT } from '../game/constants';
 import type { TeamId, ThrowArc } from '../game/types';
 import type { HolyBoardAssets } from './AssetLoader';
+import { upgradeSkinMaterial } from './SkinShading';
 import { createWasherMesh } from './WasherMesh';
 
 /**
@@ -19,6 +20,11 @@ export class FirstPersonHands {
   private leftStackPivot = new THREE.Group();
 
   private sleeveMaterials: THREE.MeshStandardMaterial[] = [];
+  private releaseMorphBindings: Array<{ mesh: THREE.Mesh; idx: number }> = [];
+  private flexMorphBindings: Array<{ mesh: THREE.Mesh; idx: number }> = [];
+  private releaseMorphWeight = 0;
+  private flexMorphWeight = 0;
+  private leftReloadDip = 0;
 
   private activeWasherMesh: THREE.Group | null = null;
   private reserveWashers: THREE.Group[] = [];
@@ -56,7 +62,7 @@ export class FirstPersonHands {
     const rightRig = handsScene.getObjectByName('RightHandRig');
     const leftRig = handsScene.getObjectByName('LeftHandRig');
 
-    // Collect sleeve materials so we can tint sleeves to match active team Blue/Red!
+    // Collect sleeve materials (team tint), upgrade HandSkin with micro-pore SSS, and bind finger-release morph targets!
     handsScene.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
@@ -67,6 +73,21 @@ export class FirstPersonHands {
           const cloned = mat.clone();
           mesh.material = cloned;
           this.sleeveMaterials.push(cloned);
+        } else if (mat?.name === 'HandSkin') {
+          const cloned = mat.clone();
+          upgradeSkinMaterial(cloned, { normalStrength: 0.24, sssStrength: 0.36 });
+          mesh.material = cloned;
+        }
+
+        // Bind articulated glTF morph targets ("ReleaseOpen" & "WristFlatnessFlex") if present
+        const dict = mesh.morphTargetDictionary;
+        if (dict && mesh.morphTargetInfluences) {
+          if (typeof dict['ReleaseOpen'] === 'number') {
+            this.releaseMorphBindings.push({ mesh, idx: dict['ReleaseOpen'] });
+          }
+          if (typeof dict['WristFlatnessFlex'] === 'number') {
+            this.flexMorphBindings.push({ mesh, idx: dict['WristFlatnessFlex'] });
+          }
         }
       }
     });
@@ -112,6 +133,8 @@ export class FirstPersonHands {
     this.throwReleased = false;
     this.onReleaseCallback = null;
     this.onFollowThroughDoneCallback = null;
+    this.releaseMorphWeight = 0;
+    this.leftReloadDip = remainingTotal < 3 ? 1.0 : 0.0;
 
     const shirtHex = TEAM_COLORS[team].shirt;
     for (const m of this.sleeveMaterials) {
@@ -285,6 +308,33 @@ export class FirstPersonHands {
     this.rightHandGroup.position.set(rx, ry, rz);
     this.rightHandGroup.rotation.set(rRotX, rRotY, rRotZ);
 
+    // Drive articulated finger-release morph targets (`ReleaseOpen` & `WristFlatnessFlex`)!
+    let targetReleaseMorph = 0;
+    if (this.throwing) {
+      const k = Math.min(1, this.throwTime / 0.42);
+      if (k >= 0.42) {
+        const openT = Math.min(1, (k - 0.42) / 0.22);
+        const relaxT = k > 0.8 ? (k - 0.8) / 0.2 : 0;
+        targetReleaseMorph = (1 - Math.pow(1 - openT, 3)) * (1 - relaxT * 0.25);
+      }
+    }
+    const targetFlexMorph = this.throwing
+      ? 0
+      : Math.min(1, Math.abs(this.wobbleTiltNormalized) * 0.85);
+    this.releaseMorphWeight += (targetReleaseMorph - this.releaseMorphWeight) * (1 - Math.exp(-26 * dt));
+    this.flexMorphWeight += (targetFlexMorph - this.flexMorphWeight) * (1 - Math.exp(-16 * dt));
+
+    for (const b of this.releaseMorphBindings) {
+      if (b.mesh.morphTargetInfluences) {
+        b.mesh.morphTargetInfluences[b.idx] = this.releaseMorphWeight;
+      }
+    }
+    for (const b of this.flexMorphBindings) {
+      if (b.mesh.morphTargetInfluences) {
+        b.mesh.morphTargetInfluences[b.idx] = this.flexMorphWeight;
+      }
+    }
+
     // Live 3D flatness wobble + subtle arc preview pitch synced 1:1 with the HUD meters!
     const tiltRad = (this.wobbleTiltNormalized * MAX_FLATNESS_TILT_DEG * Math.PI) / 180;
     this.rightWasherPivot.rotation.set(
@@ -293,11 +343,15 @@ export class FirstPersonHands {
       -tiltRad,
     );
 
+    // Subtle secondary off-hand dip as the next washer is pulled from the reserve stack
+    this.leftReloadDip = Math.max(0, this.leftReloadDip - dt * 2.8);
+    const reloadCurve = Math.sin(this.leftReloadDip * Math.PI);
+
     this.leftHandGroup.position.set(
-      this.leftBaseX - breathX,
-      this.leftBaseY - slideDown - breathY * 0.8,
-      -0.52,
+      this.leftBaseX - breathX + reloadCurve * 0.024,
+      this.leftBaseY - slideDown - breathY * 0.8 - reloadCurve * 0.028,
+      -0.52 + reloadCurve * 0.025,
     );
-    this.leftHandGroup.rotation.set(0.1, 0.18, -0.05);
+    this.leftHandGroup.rotation.set(0.1 + reloadCurve * 0.14, 0.18 - reloadCurve * 0.12, -0.05);
   }
 }

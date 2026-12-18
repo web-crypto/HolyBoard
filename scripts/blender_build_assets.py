@@ -6,12 +6,15 @@ directly into public/assets/models/ using our downloaded Poly Haven CC0 textures
 Run with:
   blender --background --python scripts/blender_build_assets.py
 """
+import json
 import math
 import os
 import random
+import struct
+import sys
 import bpy
 import bmesh
-from mathutils import Vector, Euler, noise
+from mathutils import Vector, Euler, Matrix, noise
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -57,7 +60,7 @@ def add_box_uv(obj, scale=1.0):
 
 def make_pbr_mat(name, color=(0.8, 0.8, 0.8, 1.0), roughness=0.6, metallic=0.0,
                  tex_folder=None, uv_scale=1.0, emission=None, emission_strength=0.0,
-                 coat=0.0):
+                 coat=0.0, use_vertex_color=False):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
@@ -70,6 +73,17 @@ def make_pbr_mat(name, color=(0.8, 0.8, 0.8, 1.0), roughness=0.6, metallic=0.0,
     if emission is not None and emission_strength > 0:
         bsdf.inputs["Emission Color"].default_value = emission
         bsdf.inputs["Emission Strength"].default_value = emission_strength
+
+    if use_vertex_color and not tex_folder:
+        vc = nt.nodes.new("ShaderNodeVertexColor")
+        vc.layer_name = "Col"
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type = 'RGBA'
+        mix.blend_type = 'MULTIPLY'
+        mix.inputs["Factor"].default_value = 1.0
+        mix.inputs[6].default_value = color
+        nt.links.new(vc.outputs["Color"], mix.inputs[7])
+        nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
 
     if tex_folder:
         folder = os.path.join(TEX_ROOT, tex_folder)
@@ -194,21 +208,26 @@ def create_capsule(name, radius, length, segs=18, rings=6, loc=(0, 0, 0), rot=(0
     return obj
 
 
-def export_glb(filename):
+def export_glb(filename, apply_modifiers=True, export_morph=False, export_attributes=False):
     path = os.path.join(OUT_DIR, filename)
     bpy.ops.export_scene.gltf(
         filepath=path,
         export_format='GLB',
         export_yup=True,
-        export_apply=True,
+        export_apply=apply_modifiers,
+        export_morph=export_morph,
+        export_morph_normal=export_morph,
+        export_morph_tangent=False,
         export_texcoords=True,
         export_normals=True,
+        export_attributes=export_attributes,
         export_materials='EXPORT',
         export_image_format='WEBP',
         export_image_quality=82,
     )
     size_kb = os.path.getsize(path) / 1024
     print(f"  [GLB] {filename} ({size_kb:.0f} KB)")
+    return path
 
 
 # ==============================================================================
@@ -726,11 +745,35 @@ def build_fpv_hands():
 
         return mat
 
-    # Linear RGB warm sunlit outdoor skin + subtle keratin fingernail + woven fabric sleeve
-    skin = make_pbr_mat("HandSkin", (0.47, 0.245, 0.145, 1), roughness=0.52)
-    nail_mat = make_pbr_mat("FingerNail", (0.64, 0.40, 0.32, 1), roughness=0.22, coat=0.65)
+    # Linear RGB warm sunlit outdoor skin (with vertex-color crease AO!) + subtle keratin fingernail + woven fabric sleeve
+    skin = make_pbr_mat("HandSkin", (0.515, 0.272, 0.162, 1), roughness=0.52, use_vertex_color=True)
+    nail_mat = make_pbr_mat("FingernailMat", (0.64, 0.40, 0.32, 1), roughness=0.22, coat=0.65)
     sleeve_mat = make_sleeve_fabric_mat("SleeveMat", (0.05, 0.20, 0.52, 1))
     sleeve_inner = make_pbr_mat("SleeveInner", (0.02, 0.04, 0.08, 1), roughness=0.95)
+
+    def _clamp(v, lo, hi):
+        return lo if v < lo else (hi if v > hi else v)
+
+    def _smoothstep(e0, e1, x):
+        if abs(e1 - e0) < 1e-8:
+            return 1.0 if x >= e1 else 0.0
+        t = _clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    def _rot_pt(p, pivot, axis, angle):
+        if abs(angle) < 1e-7:
+            return p.copy()
+        ax = axis.normalized()
+        v = p - pivot
+        ca, sa = math.cos(angle), math.sin(angle)
+        return pivot + v * ca + ax.cross(v) * sa + ax * (ax.dot(v) * (1.0 - ca))
+
+    def _rot_vec(v, axis, angle):
+        if abs(angle) < 1e-7:
+            return v.copy()
+        ax = axis.normalized()
+        ca, sa = math.cos(angle), math.sin(angle)
+        return v * ca + ax.cross(v) * sa + ax * (ax.dot(v) * (1.0 - ca))
 
     def make_curved_nail(name, pos, tangent, dorsal_n, binormal, width, length, parent):
         """Sculpts a thin anatomically arched fingernail nestled onto the dorsal nail bed."""
@@ -936,7 +979,11 @@ def build_fpv_hands():
                 bm.faces.new((last_r[w_top0], last_r[w_top1], last_r[w_bot1], last_r[w_bot0]))
 
         # Helper to extrude a 4-vert finger/thumb loop along articulated phalanges with knuckle contours!
+        # Also records exact topological joint weights (for Subsurf-interpolated morphs) & anatomical landmarks (for AO)!
         nail_placements = []
+        v_joint_weights = {}   # BMVert -> dict[group_name, float]
+        digit_joints = {}      # digit_name -> list[(pivot_canon, fwd_canon, up_canon, right_canon)]
+        nail_beds_canon = []   # list[(pos_canon, fwd_canon, up_canon, width, length)]
 
         def extrude_digit(digit_name, base_loop, base_dir, base_dorsal, seg_lens, curls,
                           radii_w, radii_t, yaw_rad=0.0, roll_rad=0.0, nail_scale=1.0):
@@ -957,12 +1004,12 @@ def build_fpv_hands():
             center = sum((Vector((v.co.x * mx, v.co.y, v.co.z)) for v in base_loop), Vector()) * 0.25
 
             # Build articulated centerline stations across phalanges (with subtle PIP/DIP knuckle contours!)
-            # Each phalanx gets 2 rings (mid-phalanx subtle slimming + joint subtle bony knuckle contour)
             cur_pos = center.copy()
             cur_fwd = fwd.copy()
             cur_up = up.copy()
             cur_right = right.copy()
 
+            joints_rec = []
             prev_loop = base_loop
             n_segs = len(seg_lens)
             distal_mid_pos = None
@@ -972,6 +1019,9 @@ def build_fpv_hands():
             distal_w = radii_w[-1]
             distal_t = radii_t[-1]
 
+            g_j0 = f"j0_{digit_name}"
+            g_j1 = f"j1_{digit_name}"
+
             for si in range(n_segs):
                 slen = seg_lens[si]
                 curl = curls[si]
@@ -979,39 +1029,53 @@ def build_fpv_hands():
                 cc, sc = math.cos(curl), math.sin(curl)
                 cur_fwd, cur_up = (cur_fwd * cc - cur_up * sc).normalized(), (cur_fwd * sc + cur_up * cc).normalized()
 
+                # Record anatomical joint pivot & orthonormal frame at start of each phalanx (si=0: MCP/CMC, si=1: PIP, si=2: DIP)
+                joints_rec.append((cur_pos.copy(), cur_fwd.copy(), cur_up.copy(), cur_right.copy()))
+
                 rw0 = radii_w[si]
                 rt0 = radii_t[si]
                 rw1 = radii_w[si + 1]
                 rt1 = radii_t[si + 1]
 
-                # Sub-stations along this phalanx: mid-shaft (0.48) and distal joint/knuckle (1.0)
-                sub_steps = [(0.48, 0.94, 0.94, 0.0)]
-                if si < n_segs - 1:
-                    # Joint ring: subtle dorsal knuckle contour (+0.0014) & tiny palmar crease tuck!
-                    sub_steps.append((1.00, 1.03, 1.02, 0.0014))
-                else:
-                    # Distal fingertip: plump tactile finger pad, then smooth rounded dome tip!
+                # Sub-stations along this phalanx: (frac, w_mul, t_mul, dorsal_bump, w_j0, w_j1)
+                # Note: BOTH DIP ring (si=1, frac=1.0) AND ALL distal phalanx rings (si=2) get exact (1.0, 1.0)
+                # so Subsurf Level 2 guarantees 1.0000 exact rigid weight across the entire nail bed!
+                if si == 0:
                     sub_steps = [
-                        (0.42, 0.97, 0.95, -0.0004),   # nail bed slightly flatter dorsally
-                        (0.82, 0.86, 0.80, -0.0006),   # fingertip pad crown
-                        (1.04, 0.46, 0.40, -0.0003),   # rounded dome tip cap!
+                        (0.48, 0.94, 0.94, 0.0,    0.88, 0.00),
+                        (1.00, 1.03, 1.02, 0.0014, 1.00, 0.18),
+                    ]
+                elif si < n_segs - 1:
+                    sub_steps = [
+                        (0.48, 0.94, 0.94, 0.0,    1.00, 0.92),
+                        (1.00, 1.03, 1.02, 0.0014, 1.00, 1.00),
+                    ]
+                else:
+                    sub_steps = [
+                        (0.42, 0.97, 0.95, -0.0004, 1.00, 1.00),  # nail bed slightly flatter dorsally
+                        (0.82, 0.86, 0.80, -0.0006, 1.00, 1.00),  # fingertip pad crown
+                        (1.04, 0.46, 0.40, -0.0003, 1.00, 1.00),  # rounded dome tip cap!
                     ]
 
                 seg_start = cur_pos.copy()
-                for frac, w_mul, t_mul, dorsal_bump in sub_steps:
+                for frac, w_mul, t_mul, dorsal_bump, w0, w1 in sub_steps:
                     p = seg_start + cur_fwd * (slen * frac)
                     rw = (rw0 * (1.0 - min(1.0, frac)) + rw1 * min(1.0, frac)) * w_mul
                     rt = (rt0 * (1.0 - min(1.0, frac)) + rt1 * min(1.0, frac)) * t_mul
 
-                    # 4 corners ordered (dorsal_rad, dorsal_uln, palmar_uln, palmar_rad)
-                    # Note: `cur_right` points ulnar (+X), `-cur_right` points radial (-X)
-                    # Slight anatomical rounding: dorsal side ~0.92 width, palmar pad fuller!
                     c0 = p - cur_right * (rw * 0.95) + cur_up * (rt + dorsal_bump)
                     c1 = p + cur_right * (rw * 0.95) + cur_up * (rt + dorsal_bump)
                     c2 = p + cur_right * (rw * 1.02) - cur_up * (rt * 1.04)
                     c3 = p - cur_right * (rw * 1.02) - cur_up * (rt * 1.04)
 
                     new_loop = [bm.verts.new(pt(c.x, c.y, c.z)) for c in (c0, c1, c2, c3)]
+                    for nv in new_loop:
+                        wdict = {}
+                        if w0 > 0.0:
+                            wdict[g_j0] = w0
+                        if w1 > 0.0:
+                            wdict[g_j1] = w1
+                        v_joint_weights[nv] = wdict
                     for k in range(4):
                         kn = (k + 1) % 4
                         if is_left:
@@ -1021,7 +1085,6 @@ def build_fpv_hands():
                     prev_loop = new_loop
 
                 if si == n_segs - 1:
-                    # Capture exact dorsal nail bed center & frame (seated flush on Subsurf L2 skin!)
                     distal_mid_pos = seg_start + cur_fwd * (slen * 0.50) + cur_up * (rt1 * 0.56)
                     distal_fwd = cur_fwd.copy()
                     distal_up = cur_up.copy()
@@ -1031,6 +1094,8 @@ def build_fpv_hands():
 
                 cur_pos = seg_start + cur_fwd * slen
 
+            digit_joints[digit_name] = joints_rec
+
             # Cap fingertip cleanly
             if is_left:
                 bm.faces.new((prev_loop[3], prev_loop[2], prev_loop[1], prev_loop[0]))
@@ -1038,16 +1103,19 @@ def build_fpv_hands():
                 bm.faces.new((prev_loop[0], prev_loop[1], prev_loop[2], prev_loop[3]))
 
             if distal_mid_pos is not None:
-                # Mirror placement cleanly into final object local space!
+                nail_w = distal_w * 1.14 * nail_scale
+                nail_l = seg_lens[-1] * 0.54 * nail_scale
+                nail_beds_canon.append((distal_mid_pos.copy(), distal_fwd.copy(), distal_up.copy(), nail_w, nail_l))
                 n_pos = pt(distal_mid_pos.x, distal_mid_pos.y, distal_mid_pos.z)
                 n_fwd = Vector((distal_fwd.x * mx, distal_fwd.y, distal_fwd.z)).normalized()
                 n_up = Vector((distal_up.x * mx, distal_up.y, distal_up.z)).normalized()
                 n_right = n_fwd.cross(n_up).normalized()
                 nail_placements.append((
+                    digit_name,
                     f"{prefix}_{digit_name}_Nail",
                     n_pos, n_fwd, n_up, n_right,
-                    distal_w * 1.14 * nail_scale,
-                    seg_lens[-1] * 0.54 * nail_scale,
+                    nail_w,
+                    nail_l,
                 ))
 
         # Extrude the 4 fingers seamlessly from the distal palm MCP sockets!
@@ -1098,21 +1166,244 @@ def build_fpv_hands():
         )
 
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.verts.ensure_lookup_table()
+        ordered_jw = [v_joint_weights.get(v, {}) for v in bm.verts]
         bm.to_mesh(mesh)
         bm.free()
 
-        # Catmull-Clark Subdivision Surface Level 2 -> silky-smooth cinema anatomy, ZERO seams!
+        # Assign topological digit-joint vertex groups on base cage BEFORE Subsurf so Catmull-Clark
+        # smoothly interpolates weights across knuckles & guarantees exact 1.0 on distal nail beds!
+        vgroups = {}
+        for vi, wdict in enumerate(ordered_jw):
+            for gname, w in wdict.items():
+                if gname not in vgroups:
+                    vgroups[gname] = obj.vertex_groups.new(name=gname)
+                vgroups[gname].add([vi], w, 'REPLACE')
+
+        # Apply Catmull-Clark Subdivision Surface Level 2 BEFORE vertex colors & shape keys!
         sub = obj.modifiers.new("Subsurf", 'SUBSURF')
         sub.levels = 2
         sub.render_levels = 2
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=sub.name)
+
         add_box_uv(obj, 4.5)
         set_smooth(obj)
         obj.data.materials.append(skin)
         obj.parent = hand_piv
 
-        # Place anatomically curved dorsal fingernails on all 5 fingertips!
-        for n_args in nail_placements:
-            make_curved_nail(*n_args, parent=hand_piv)
+        # --- BAKED ANATOMICAL VERTEX-COLOR AO (`COLOR_0`) ON BOTH RIGHT & LEFT HANDS ---
+        # Deep warm shadows in finger webs, palm cup, thumb saddle, inner wrist folds, flexor creases & cuticles,
+        # bright warm highlights across dorsal knuckles & tactile finger pads!
+        me_h = obj.data
+        if "Col" in me_h.color_attributes:
+            me_h.color_attributes.remove(me_h.color_attributes["Col"])
+        ca_h = me_h.color_attributes.new(name="Col", type='BYTE_COLOR', domain='CORNER')
+        v_cols = []
+        for v in me_h.vertices:
+            cx, cy, cz = v.co.x * mx, v.co.y, v.co.z
+            cn = Vector((v.normal.x * mx, v.normal.y, v.normal.z))
+            cpos = Vector((cx, cy, cz))
+
+            ao = 0.965
+
+            # 1. Deep interdigital finger webs (between Index/Middle, Middle/Ring, Ring/Pinky!)
+            for wx in (-0.0212, 0.0012, 0.0228):
+                web_g = (math.exp(-((cx - wx) / 0.0068) ** 2)
+                         * math.exp(-((cy - 0.044) / 0.017) ** 2)
+                         * math.exp(-(cz / 0.017) ** 2))
+                ao -= 0.21 * web_g
+            # Facing side walls between adjacent proximal fingers (cy in 0.040..0.095)
+            if 0.036 < cy < 0.105 and -0.036 < cx < 0.034 and abs(cn.x) > 0.35:
+                side_occ = abs(cn.x) * _smoothstep(0.105, 0.045, cy)
+                ao -= 0.11 * side_occ
+
+            # 2. Thumb saddle / first web space crease (radial palm-to-thumb cleft!)
+            saddle_g = (math.exp(-((cx + 0.044) / 0.015) ** 2)
+                        * math.exp(-((cy - 0.016) / 0.024) ** 2)
+                        * math.exp(-((cz + 0.002) / 0.018) ** 2))
+            ao -= 0.18 * saddle_g
+
+            # 3. Concave palm cup hollow + anatomical life/heart palmar creases vs warm thenar/hypothenar pads!
+            if -0.056 < cy < 0.044 and abs(cx) < 0.042 and cn.z < 0.05:
+                palm_mask = _smoothstep(0.05, -0.45, cn.z)
+                cup_g = math.exp(-(cx / 0.026) ** 2) * math.exp(-((cy + 0.002) / 0.030) ** 2)
+                ao -= 0.14 * cup_g * palm_mask
+                # Curved thenar crease (life line) & distal palmar crease (heart/head line)
+                life_d = abs((cx + 0.018) - 0.35 * ((cy + 0.016) ** 2) * 18.0)
+                life_cr = math.exp(-(life_d / 0.0042) ** 2) * _smoothstep(0.032, 0.002, abs(cy + 0.010))
+                heart_d = abs((cy - 0.022) - cx * 0.18)
+                heart_cr = math.exp(-(heart_d / 0.0040) ** 2) * math.exp(-(cx / 0.030) ** 2)
+                ao -= (0.09 * life_cr + 0.08 * heart_cr) * palm_mask
+                # Soft warm lift on fleshy thenar & hypothenar palm pads
+                thenar_hi = math.exp(-((cx + 0.026) / 0.015) ** 2) * math.exp(-((cy + 0.026) / 0.018) ** 2)
+                ao += 0.035 * thenar_hi * palm_mask
+
+            # 4. Inner wrist flexion folds & rolled-up sleeve cuff occlusion shadow!
+            if -0.102 < cy < -0.062 and cn.z < 0.20:
+                w_mask = _smoothstep(0.20, -0.40, cn.z)
+                w1 = math.exp(-((cy + 0.074) / 0.0045) ** 2)
+                w2 = math.exp(-((cy + 0.086) / 0.0045) ** 2)
+                ao -= 0.12 * (w1 + 0.85 * w2) * w_mask
+            # Rolled shirt sleeve cuff ambient shadow on upper forearm
+            if cy < -0.150:
+                ao -= 0.19 * _smoothstep(-0.150, -0.215, cy)
+
+            # 5. Dorsal MCP knuckle highlights + subtle extensor tendon valley shading!
+            if 0.022 < cy < 0.056 and cn.z > 0.25:
+                dors_m = _smoothstep(0.25, 0.72, cn.z)
+                knuck_hi = 0.0
+                for kx in (-0.033, -0.010, 0.012, 0.033):
+                    knuck_hi = max(knuck_hi, math.exp(-((cx - kx) / 0.0085) ** 2) * math.exp(-((cy - 0.041) / 0.011) ** 2))
+                ao += 0.055 * knuck_hi * dors_m
+                # Subtle valley between dorsal metacarpal tendons
+                for vx in (-0.021, 0.001, 0.022):
+                    val_g = math.exp(-((cx - vx) / 0.0055) ** 2) * math.exp(-((cy - 0.015) / 0.022) ** 2)
+                    ao -= 0.055 * val_g * dors_m
+
+            # 6. Articulated finger joint creases (palmar dark, dorsal knuckle bright) & warm fingertip pads!
+            for dname, jlist in digit_joints.items():
+                for ji, (jp, jfwd, jup, jright) in enumerate(jlist):
+                    dj = (cpos - jp).length
+                    if dj < 0.019:
+                        jg = math.exp(-(dj / 0.0095) ** 2)
+                        palmar_side = _smoothstep(-0.05, -0.65, cn.dot(jup))
+                        dorsal_side = _smoothstep(0.20, 0.75, cn.dot(jup))
+                        ao -= (0.14 if ji >= 1 else 0.11) * jg * palmar_side
+                        ao += 0.045 * jg * dorsal_side
+
+            # 7. Under-fingernail / cuticle perimeter crease shadow & bright warm tactile finger pads!
+            for npos_c, nfwd_c, nup_c, nw_c, nl_c in nail_beds_canon:
+                dv_n = cpos - npos_c
+                dn_len = dv_n.length
+                if dn_len < 0.018:
+                    # Cuticle & lateral nail fold shadow on dorsal side right around nail margin
+                    d_along = dv_n.dot(nfwd_c)
+                    d_up = dv_n.dot(nup_c)
+                    cuticle_g = math.exp(-((d_along + nl_c * 0.45) / 0.0038) ** 2) * math.exp(-(dn_len / 0.0095) ** 2)
+                    under_nail = math.exp(-(dn_len / 0.0075) ** 2) * _smoothstep(0.15, 0.65, cn.dot(nup_c))
+                    ao -= 0.13 * max(cuticle_g, under_nail * 0.75)
+                    # Bright warm tactile finger pad opposite the nail!
+                    pad_hi = math.exp(-(dn_len / 0.013) ** 2) * _smoothstep(-0.15, -0.70, cn.dot(nup_c))
+                    ao += 0.05 * pad_hi
+
+            # Warm organic skin micro-variation (subsurface shadow shifts slightly warm terracotta, never cold grey!)
+            micro = noise.noise(cpos * 46.0) * 0.014
+            sh = max(0.0, 1.0 - ao)
+            r_c = _clamp(ao + micro + sh * 0.07, 0.72, 1.00)
+            g_c = _clamp(ao + micro - sh * 0.05, 0.66, 1.00)
+            b_c = _clamp(ao + micro - sh * 0.11, 0.62, 1.00)
+            v_cols.append((r_c, g_c, b_c, 1.0))
+
+        for poly in me_h.polygons:
+            for li in poly.loop_indices:
+                ca_h.data[li].color = v_cols[me_h.loops[li].vertex_index]
+
+        # Build anatomically curved dorsal fingernails & join cleanly into ONE mesh (`R_Fingernails` / `L_Fingernails`)!
+        nail_objs = []
+        nail_vert_digit = []  # parallel list: digit_name per vertex in joined fingernails mesh
+        for dname, n_name, n_pos, n_fwd, n_up, n_right, nw, nl in nail_placements:
+            n_obj = make_curved_nail(n_name, n_pos, n_fwd, n_up, n_right, nw, nl, parent=hand_piv)
+            nail_vert_digit.extend([dname] * len(n_obj.data.vertices))
+            nail_objs.append(n_obj)
+
+        nails_mesh_obj = nail_objs[0]
+        if len(nail_objs) > 1:
+            bpy.ops.object.select_all(action='DESELECT')
+            nails_mesh_obj.select_set(True)
+            for no in nail_objs[1:]:
+                no.select_set(True)
+            bpy.context.view_layer.objects.active = nails_mesh_obj
+            bpy.ops.object.join()
+        nails_mesh_obj.name = f"{prefix}_Fingernails"
+        nails_mesh_obj.data.name = f"{prefix}_Fingernails"
+        nails_mesh_obj.parent = hand_piv
+
+        # --- 2 GLTF SHAPE KEYS ON RIGHT THROWING HAND (`R_HandArm` AND `R_Fingernails` LOCKED 1:1!) ---
+        # Exact same chained rigid finger-joint rotation function runs on BOTH meshes -> ZERO nail detachment!
+        if not is_left:
+            # ReleaseOpen angles (radians): positive around +right = dorsal OPEN/EXTENSION!
+            #   Thumb: lifts ~24 deg UP & OUT (+14 deg CMC + 10 deg MCP, +6 deg radial abduction)
+            #   Index: unfurls ~27 deg OPEN/OUT (+14 deg MCP + 13 deg PIP, -5 deg radial splay)
+            #   Middle: unfurls ~32 deg OPEN/OUT (+16 deg MCP + 16 deg PIP)
+            #   Ring/Pinky: subtle natural release relaxation (+11/+11 and +9/+9 deg)
+            release_spec = {
+                "Thumb":  (math.radians(14.0), math.radians(6.0),  math.radians(10.0)),
+                "Index":  (math.radians(14.0), math.radians(-5.0), math.radians(13.0)),
+                "Middle": (math.radians(16.0), math.radians(0.0),  math.radians(16.0)),
+                "Ring":   (math.radians(11.0), math.radians(1.5),  math.radians(11.0)),
+                "Pinky":  (math.radians(9.0),  math.radians(2.5),  math.radians(9.0)),
+            }
+            # WristFlatnessFlex: smooth +11 deg pronation/supination wrist roll + differential fingertip micro-flex!
+            flat_flex_spec = {
+                "Thumb":  (math.radians(-3.0), math.radians(-1.5), math.radians(-2.5)),
+                "Index":  (math.radians(3.5),  math.radians(-1.5), math.radians(3.0)),
+                "Middle": (math.radians(-2.2), math.radians(0.0),  math.radians(-2.0)),
+                "Ring":   (math.radians(-1.8), math.radians(0.0),  math.radians(-1.5)),
+                "Pinky":  (math.radians(-1.5), math.radians(0.0),  math.radians(-1.2)),
+            }
+
+            def eval_digit_chain(p_in, w_lookup, spec_dict):
+                p = p_in.copy()
+                for dname, (ang0, splay0, ang1) in spec_dict.items():
+                    w0 = w_lookup.get(f"j0_{dname}", 0.0)
+                    w1 = w_lookup.get(f"j1_{dname}", 0.0)
+                    if w0 < 1e-5 and w1 < 1e-5:
+                        continue
+                    j0_p, j0_f, j0_u, j0_r = digit_joints[dname][0]
+                    j1_p, j1_f, j1_u, j1_r = digit_joints[dname][1]
+                    # 1. Proximal joint rotation (CMC / MCP)
+                    a0 = ang0 * w0
+                    sp0 = splay0 * w0
+                    p = _rot_pt(p, j0_p, j0_r, a0)
+                    p = _rot_pt(p, j0_p, j0_u, sp0)
+                    # Carry distal joint pivot & axis rigidly by full proximal joint angle when w1 > 0!
+                    if w1 > 1e-5:
+                        j1_p_rot = _rot_pt(j1_p, j0_p, j0_r, ang0)
+                        j1_p_rot = _rot_pt(j1_p_rot, j0_p, j0_u, splay0)
+                        j1_r_rot = _rot_vec(j1_r, j0_r, ang0)
+                        j1_r_rot = _rot_vec(j1_r_rot, j0_u, splay0)
+                        p = _rot_pt(p, j1_p_rot, j1_r_rot, ang1 * w1)
+                return p
+
+            def eval_wrist_flatness(p_in, w_lookup):
+                # First apply finger-tip micro-flex in local palm space, THEN smooth pronation/supination wrist roll!
+                p = eval_digit_chain(p_in, w_lookup, flat_flex_spec)
+                # Smooth forearm-to-hand roll around +Y axis pivoted at wrist (0, -0.080, 0)
+                w_roll = _smoothstep(-0.155, -0.055, p_in.y)
+                if w_roll > 1e-5:
+                    p = _rot_pt(p, Vector((0.0, -0.080, 0.0)), Vector((0.0, 1.0, 0.0)), math.radians(11.0) * w_roll)
+                return p
+
+            # 1. Bake shape keys on `R_HandArm`
+            vg_idx_to_name = {vg.index: vg.name for vg in obj.vertex_groups}
+            sk_r_basis = obj.shape_key_add(name="Basis", from_mix=False)
+            sk_r_rel = obj.shape_key_add(name="ReleaseOpen", from_mix=False)
+            sk_r_flat = obj.shape_key_add(name="WristFlatnessFlex", from_mix=False)
+            sk_r_rel.value = 0.0
+            sk_r_flat.value = 0.0
+
+            for vi, vert in enumerate(obj.data.vertices):
+                w_map = {vg_idx_to_name[g.group]: g.weight for g in vert.groups if g.weight > 1e-5}
+                p0 = sk_r_basis.data[vi].co
+                sk_r_rel.data[vi].co = eval_digit_chain(p0, w_map, release_spec)
+                sk_r_flat.data[vi].co = eval_wrist_flatness(p0, w_map)
+
+            # 2. Bake IDENTICAL locked shape keys on `R_Fingernails` (exact 1.0 joint weights per digit!)
+            sk_n_basis = nails_mesh_obj.shape_key_add(name="Basis", from_mix=False)
+            sk_n_rel = nails_mesh_obj.shape_key_add(name="ReleaseOpen", from_mix=False)
+            sk_n_flat = nails_mesh_obj.shape_key_add(name="WristFlatnessFlex", from_mix=False)
+            sk_n_rel.value = 0.0
+            sk_n_flat.value = 0.0
+
+            for vi, dname in enumerate(nail_vert_digit):
+                w_map = {f"j0_{dname}": 1.0, f"j1_{dname}": 1.0}
+                p0 = sk_n_basis.data[vi].co
+                sk_n_rel.data[vi].co = eval_digit_chain(p0, w_map, release_spec)
+                sk_n_flat.data[vi].co = eval_wrist_flatness(p0, w_map)
+
+        # Clean up temporary helper vertex groups so exported GLB stays lightweight & spotless
+        obj.vertex_groups.clear()
 
         # --- TAILORED ROLLED-UP WOVEN FABRIC SHIRT SLEEVE + THICK FOLDED CUFF! ---
         # Aligned directly along the actual forearm centerline stations [0..1] so zero gaps or clipping!
@@ -1163,6 +1454,8 @@ def build_fpv_hands():
         sub_s = sl_obj.modifiers.new("Subsurf", 'SUBSURF')
         sub_s.levels = 1
         sub_s.render_levels = 1
+        bpy.context.view_layer.objects.active = sl_obj
+        bpy.ops.object.modifier_apply(modifier=sub_s.name)
         add_box_uv(sl_obj, 5.5)
         set_smooth(sl_obj)
         sl_obj.data.materials.append(sleeve_mat)
@@ -1290,661 +1583,159 @@ def build_fpv_hands():
         parent=l_root,
     )
 
-    export_glb("fpv_hands.glb")
+    out_path = export_glb("fpv_hands.glb", apply_modifiers=False, export_morph=True, export_attributes=True)
+    verify_hands_glb(out_path)
+    return out_path
 
 
-# ==============================================================================
-# 8. SCULPTED GROUNDED ATHLETIC HUMAN CHARACTER (player_character.glb)
-#    Seamless sloped athletic shoulders & fabric-textured clothing, natural
-#    relaxed elbow bend, sculpted facial contours, curved baseball cap, sleek
-#    wraparound sunglasses, and detailed sneakers planted dead-flush at z = 0!
-# ==============================================================================
-def build_player_character():
-    clear_scene()
+def verify_hands_glb(glb_path):
+    with open(glb_path, "rb") as f:
+        f.read(12)
+        chunk_len, _ = struct.unpack("<II", f.read(8))
+        gltf = json.loads(f.read(chunk_len).decode("utf-8"))
+    nodes = gltf.get("nodes", [])
+    meshes = gltf.get("meshes", [])
+    mats = gltf.get("materials", [])
+    print(f"  [GLB CHECK] {len(nodes)} nodes, {len(meshes)} mesh(es), {len(mats)} material(s)")
+    for idx, n in enumerate(nodes):
+        name = n.get("name", "")
+        if name in ("RightHandRig", "LeftHandRig", "R_PosePivot", "L_PosePivot",
+                    "R_HandArm", "L_HandArm", "R_Fingernails", "L_Fingernails"):
+            print(f"    node[{idx:2d}] {name:16s} children={n.get('children', [])} mesh={n.get('mesh')}")
+    for m in meshes:
+        mname = m.get("name", "")
+        tnames = m.get("extras", {}).get("targetNames", [])
+        n_targs = len(m.get("primitives", [{}])[0].get("targets", []))
+        attrs = sorted(m.get("primitives", [{}])[0].get("attributes", {}).keys())
+        print(f"    mesh {mname:16s} attrs={attrs} morphTargets({n_targs})={tnames}")
+    print(f"    materials={[m.get('name', '') for m in mats]}")
 
-    def make_cloth_mat(name, color, roughness=0.84, nor_strength=0.34, uv_scale=1.0):
-        """Woven fabric PBR material using Poly Haven carpet normal/roughness maps (zero chalky white sheen!)."""
-        mat = bpy.data.materials.new(name=name)
-        mat.use_nodes = True
-        nt = mat.node_tree
-        bsdf = nt.nodes.get("Principled BSDF")
-        bsdf.inputs["Base Color"].default_value = color
-        bsdf.inputs["Roughness"].default_value = roughness
-        bsdf.inputs["Metallic"].default_value = 0.0
 
-        folder = os.path.join(TEX_ROOT, "carpet")
-        nor_p = os.path.join(folder, "nor.jpg")
-        rough_p = os.path.join(folder, "rough.jpg")
+def render_fpv_hands_previews(preview_dir):
+    """Renders close-up studio verification images of fpv_hands (Basis pinch, ReleaseOpen=1.0,
+    palmar AO & left hand AO) AFTER fpv_hands.glb has already been exported."""
+    os.makedirs(preview_dir, exist_ok=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE_NEXT'
+    scene.render.resolution_x = 768
+    scene.render.resolution_y = 768
+    scene.render.image_settings.file_format = 'PNG'
+    scene.view_settings.view_transform = 'AgX'
+    scene.view_settings.exposure = 0.25
 
-        tex_coord = nt.nodes.new("ShaderNodeTexCoord")
-        mapping = nt.nodes.new("ShaderNodeMapping")
-        mapping.inputs["Scale"].default_value = (uv_scale, uv_scale, uv_scale)
-        nt.links.new(tex_coord.outputs["UV"], mapping.inputs["Vector"])
+    world = bpy.data.worlds.new("HandsPreviewWorld")
+    scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    bg.inputs["Color"].default_value = (0.28, 0.32, 0.38, 1.0)
+    bg.inputs["Strength"].default_value = 0.90
 
-        if os.path.exists(rough_p):
-            img_r = bpy.data.images.load(rough_p, check_existing=True)
-            img_r.colorspace_settings.name = 'Non-Color'
-            t_r = nt.nodes.new("ShaderNodeTexImage")
-            t_r.image = img_r
-            nt.links.new(mapping.outputs["Vector"], t_r.inputs["Vector"])
-            nt.links.new(t_r.outputs["Color"], bsdf.inputs["Roughness"])
+    def add_light(lname, energy, loc, rot, color=(1, 1, 1), size=0.8):
+        ld = bpy.data.lights.new(lname, 'AREA')
+        ld.energy = energy
+        ld.color = color
+        ld.size = size
+        lo = bpy.data.objects.new(lname, ld)
+        bpy.context.collection.objects.link(lo)
+        lo.location = Vector(loc)
+        lo.rotation_euler = Euler(rot, 'XYZ')
 
-        if os.path.exists(nor_p):
-            img_n = bpy.data.images.load(nor_p, check_existing=True)
-            img_n.colorspace_settings.name = 'Non-Color'
-            t_n = nt.nodes.new("ShaderNodeTexImage")
-            t_n.image = img_n
-            nt.links.new(mapping.outputs["Vector"], t_n.inputs["Vector"])
-            nmap = nt.nodes.new("ShaderNodeNormalMap")
-            nmap.inputs["Strength"].default_value = nor_strength
-            nt.links.new(t_n.outputs["Color"], nmap.inputs["Color"])
-            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+    add_light("KeyLight",  120, (-0.55, -0.55, 0.70), (math.radians(48), 0, math.radians(-42)), (1.0, 0.96, 0.90), 0.7)
+    add_light("FillLight",  65, ( 0.65, -0.45, 0.40), (math.radians(66), 0, math.radians(52)),  (0.82, 0.90, 1.0), 1.0)
+    add_light("RimLight",   85, ( 0.15,  0.65, 0.50), (math.radians(-58), 0, math.radians(10)), (1.0, 0.94, 0.85), 0.7)
+    add_light("UnderFill",  45, (-0.15, -0.35, -0.55),(math.radians(135), 0, math.radians(-20)),(0.95, 0.92, 0.88), 0.8)
 
-        return mat
+    cam_data = bpy.data.cameras.new("HandsCam")
+    cam_obj = bpy.data.objects.new("HandsCam", cam_data)
+    bpy.context.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
 
-    def create_loft(name, rings_pts, cap_start=True, cap_end=True, subsurf=1, mat=None,
-                    uv_scale=4.0, parent=None, loc=(0, 0, 0), rot=(0, 0, 0)):
-        """Builds a smooth watertight quad-lofted mesh from a list of equal-length 3D vertex rings."""
-        mesh = bpy.data.meshes.new(name)
-        obj = bpy.data.objects.new(name, mesh)
-        bpy.context.collection.objects.link(obj)
-        bm = bmesh.new()
-        n_ring = len(rings_pts[0])
-        bm_rings = []
-        for pts in rings_pts:
-            bm_rings.append([bm.verts.new(p) for p in pts])
-        for i in range(len(bm_rings) - 1):
-            r0, r1 = bm_rings[i], bm_rings[i + 1]
-            for j in range(n_ring):
-                jn = (j + 1) % n_ring
-                bm.faces.new((r0[j], r0[jn], r1[jn], r1[j]))
-        if cap_start:
-            c0 = sum((Vector(p) for p in rings_pts[0]), Vector()) / n_ring
-            vc0 = bm.verts.new(c0)
-            for j in range(n_ring):
-                jn = (j + 1) % n_ring
-                bm.faces.new((bm_rings[0][jn], bm_rings[0][j], vc0))
-        if cap_end:
-            c1 = sum((Vector(p) for p in rings_pts[-1]), Vector()) / n_ring
-            vc1 = bm.verts.new(c1)
-            for j in range(n_ring):
-                jn = (j + 1) % n_ring
-                bm.faces.new((bm_rings[-1][j], bm_rings[-1][jn], vc1))
-        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-        bm.to_mesh(mesh)
-        bm.free()
-        obj.location = Vector(loc)
-        obj.rotation_euler = Euler(rot, 'XYZ')
-        if subsurf > 0:
-            sub = obj.modifiers.new("Subsurf", 'SUBSURF')
-            sub.levels = subsurf
-            sub.render_levels = subsurf
-        add_box_uv(obj, uv_scale)
-        set_smooth(obj)
-        if mat:
-            obj.data.materials.append(mat)
-        if parent:
-            obj.parent = parent
-        return obj
+    def shoot(filename, cam_loc, target_loc, lens=70):
+        cam_data.lens = lens
+        cam_obj.location = Vector(cam_loc)
+        direction = Vector(target_loc) - cam_obj.location
+        cam_obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+        scene.render.filepath = os.path.join(preview_dir, filename)
+        bpy.ops.render.render(write_still=True)
+        print(f"  [RENDER] {filename}")
 
-    def oval_ring(cx, cy, cz, rx, ry, segs=20, tilt_x=0.0, tilt_y=0.0, front_bias=0.0, back_bias=0.0):
-        pts = []
-        ctx, stx = math.cos(tilt_x), math.sin(tilt_x)
-        cty, sty = math.cos(tilt_y), math.sin(tilt_y)
-        for s in range(segs):
-            a = (s / segs) * math.tau
-            ca, sa = math.cos(a), math.sin(a)
-            lx = ca * rx
-            ly = sa * ry
-            if sa < 0 and front_bias != 0.0:
-                ly += sa * front_bias
-            elif sa > 0 and back_bias != 0.0:
-                ly += sa * back_bias
-            # Apply local pitch (tilt_x) and roll (tilt_y)
-            y1 = ly * ctx
-            z1 = ly * stx
-            x2 = lx * cty + z1 * sty
-            z2 = -lx * sty + z1 * cty
-            pts.append((cx + x2, cy + y1, cz + z2))
-        return pts
+    r_root = bpy.data.objects.get("RightHandRig")
+    l_root = bpy.data.objects.get("LeftHandRig")
+    r_hand = bpy.data.objects.get("R_HandArm")
+    r_nails = bpy.data.objects.get("R_Fingernails")
 
-    # Linear RGB materials (warm natural outdoor skin + crisp woven textile clothing!)
-    skin = make_pbr_mat("SkinMat", (0.46, 0.24, 0.14, 1), roughness=0.56)
-    shirt = make_cloth_mat("TeamShirtMat", (0.04, 0.18, 0.50, 1), roughness=0.86, nor_strength=0.34)
-    cap = make_cloth_mat("TeamCapMat", (0.06, 0.34, 0.74, 1), roughness=0.78, nor_strength=0.36)
-    shorts = make_cloth_mat("ShortsMat", (0.05, 0.065, 0.095, 1), roughness=0.88, nor_strength=0.36)
-    shoe_upper = make_cloth_mat("ShoeUpper", (0.84, 0.85, 0.87, 1), roughness=0.62, nor_strength=0.22)
-    shoe_sole = make_pbr_mat("TeamSoleMat", (0.08, 0.38, 0.78, 1), roughness=0.68)
-    shoe_mid = make_pbr_mat("ShoeMidsole", (0.92, 0.92, 0.93, 1), roughness=0.46)
-    shoe_lace = make_pbr_mat("ShoeLace", (0.95, 0.95, 0.96, 1), roughness=0.75)
-    sock_mat = make_cloth_mat("SockWhite", (0.86, 0.87, 0.89, 1), roughness=0.88, nor_strength=0.25)
-    hair_mat = make_pbr_mat("HairMat", (0.055, 0.036, 0.022, 1), roughness=0.82)
-    shades_mat = make_pbr_mat("ShadesMat", (0.012, 0.018, 0.028, 1), roughness=0.08, metallic=0.82, coat=0.95)
-    frame_mat = make_pbr_mat("ShadesFrame", (0.024, 0.025, 0.030, 1), roughness=0.32, metallic=0.25, coat=0.35)
-    inner_shadow = make_pbr_mat("ClothShadow", (0.02, 0.025, 0.035, 1), roughness=0.95)
+    # Add a reference steel washer disc at exact Three.js rightWasherPivot position (-0.008, -0.005, 0.003)
+    steel_mat = make_pbr_mat("RefWasherSteel", (0.14, 0.42, 0.82, 1.0), roughness=0.28, metallic=0.82)
+    ref_washer = create_cylinder("RefWasher", 0.0382, 0.0382, 0.0056, 32, (-0.008, -0.005, 0.003), mat=steel_mat)
 
-    root = bpy.data.objects.new("CharacterRoot", None)
-    bpy.context.collection.objects.link(root)
+    def set_r_morph(mname, val):
+        for mo in (r_hand, r_nails):
+            if mo and mo.data.shape_keys:
+                for kb in mo.data.shape_keys.key_blocks:
+                    if kb.name != "Basis":
+                        kb.value = val if kb.name == mname else 0.0
 
-    # --- TAILORED SLIM SHORTS WAIST / PELVIS (smooth seamless hip contour into shorts legs!) ---
-    pelvis_rings = [
-        oval_ring(0, 0.002, 0.750, 0.156, 0.104, segs=22),
-        oval_ring(0, 0.004, 0.825, 0.168, 0.112, segs=22, back_bias=0.010),
-        oval_ring(0, 0.002, 0.895, 0.164, 0.109, segs=22, back_bias=0.006),
-        oval_ring(0, 0.000, 0.945, 0.156, 0.104, segs=22),
-    ]
-    create_loft("ShortsWaist", pelvis_rings, cap_start=True, cap_end=True, subsurf=1,
-                mat=shorts, uv_scale=4.5, parent=root)
+    # Hide Left hand while photographing Right hand!
+    def set_tree_hidden(root_obj, hide):
+        if not root_obj:
+            return
+        root_obj.hide_render = hide
+        for ch in root_obj.children_recursive:
+            ch.hide_render = hide
 
-    # --- ARTICULATED LEGS + SCULPTED CALVES + DETAILED SNEAKERS GROUNDED AT EXACT z = 0.000! ---
-    leg_hip_z = 0.855
-    for side, name in ((-1, "LeftLegPivot"), (1, "RightLegPivot")):
-        leg = bpy.data.objects.new(name, None)
-        bpy.context.collection.objects.link(leg)
-        leg.location = Vector((side * 0.092, 0, leg_hip_z))
-        leg.parent = root
+    set_tree_hidden(l_root, True)
+    set_tree_hidden(r_root, False)
 
-        # Tailored woven shorts leg (tapers smoothly INSIDE pelvis at hip so ZERO hip ledge!)
-        sl_rings = [
-            oval_ring(-side * 0.018, 0.002, 0.035, 0.072, 0.088, segs=20),
-            oval_ring(-side * 0.008, 0.001, -0.045, 0.082, 0.092, segs=20),
-            oval_ring(0.000, -0.002, -0.175, 0.081, 0.085, segs=20),
-            oval_ring(0.002, -0.002, -0.285, 0.075, 0.079, segs=20),
-            oval_ring(0.002, -0.002, -0.302, 0.076, 0.080, segs=20),  # crisp hem fold
-            oval_ring(0.002, -0.002, -0.308, 0.071, 0.075, segs=20),
-        ]
-        create_loft(f"{name}_ShortsLeg", sl_rings, cap_start=True, cap_end=True, subsurf=1,
-                    mat=shorts, uv_scale=4.5, parent=leg)
+    # 1. Right hand Basis pinch holding steel washer (dorsal 3/4 close-up showing fingernails & knuckle AO!)
+    ref_washer.hide_render = False
+    set_r_morph("", 0.0)
+    shoot("fpv_right_basis_pinch.png", (-0.16, -0.22, 0.20), (0.01, -0.02, -0.01), lens=65)
 
-        # Athletic tapered knee, sculpted gastrocnemius calf, and slender ankle
-        calf_rings = [
-            oval_ring(0.000, 0.000, -0.260, 0.064, 0.068, segs=18),
-            oval_ring(0.000, -0.005, -0.355, 0.056, 0.059, segs=18),  # knee cap slightly forward (-Y)
-            oval_ring(0.000, 0.004, -0.455, 0.054, 0.061, segs=18, back_bias=0.011),  # upper calf fullness
-            oval_ring(0.000, 0.008, -0.535, 0.050, 0.058, segs=18, back_bias=0.010),  # mid calf taper
-            oval_ring(0.000, 0.004, -0.635, 0.041, 0.045, segs=18),  # lower shin
-            oval_ring(0.000, 0.000, -0.715, 0.038, 0.043, segs=18),  # ankle inside sock
-        ]
-        create_loft(f"{name}_Calf", calf_rings, cap_start=True, cap_end=True, subsurf=1,
-                    mat=skin, uv_scale=3.0, parent=leg)
+    # 2. Right hand ReleaseOpen = 1.0 (unfurled thumb & index/middle flicking washer forward — verify ZERO nail detachment!)
+    ref_washer.hide_render = True
+    set_r_morph("ReleaseOpen", 1.0)
+    shoot("fpv_right_release_open.png", (-0.16, -0.22, 0.20), (0.01, -0.02, -0.01), lens=65)
 
-        # Ribbed athletic crew sock with subtle rolled cuff band
-        sock_rings = [
-            oval_ring(0, 0.002, -0.648, 0.045, 0.049, segs=18),
-            oval_ring(0, 0.002, -0.665, 0.046, 0.050, segs=18),
-            oval_ring(0, 0.001, -0.720, 0.042, 0.046, segs=18),
-            oval_ring(0, 0.000, -0.785, 0.042, 0.048, segs=18),
-        ]
-        create_loft(f"{name}_Sock", sock_rings, cap_start=True, cap_end=True, subsurf=1,
-                    mat=sock_mat, uv_scale=6.0, parent=leg)
+    # 3. Right hand close-up fingertip & fingernail zoom at ReleaseOpen = 1.0!
+    shoot("fpv_right_release_nails_zoom.png", (-0.10, 0.14, 0.12), (0.01, 0.02, 0.00), lens=85)
 
-        # --- DETAILED ATHLETIC SNEAKER (planted flush at z_local = -0.855 => world z = 0.0000!) ---
-        # Sculpted athletic trainer upper flush with heel counter (zero heel shelf!)
-        def make_shoe_upper():
-            y_stations = [
-                # (y, half_w, z_bot, z_top, x_shift)
-                (0.076, 0.036, -0.834, -0.774, 0.0),
-                (0.056, 0.045, -0.836, -0.764, 0.0),
-                (0.015, 0.046, -0.836, -0.770, side * 0.001),
-                (-0.035, 0.047, -0.836, -0.768, side * 0.002),  # instep crest
-                (-0.088, 0.049, -0.836, -0.788, side * 0.002),  # forefoot flex
-                (-0.138, 0.044, -0.835, -0.804, side * 0.001),  # tapered toe box
-                (-0.168, 0.027, -0.830, -0.814, -side * 0.002), # rounded toe tip
-            ]
-            rings = []
-            n_pts = 14
-            for ys, hw, zb, zt, xs in y_stations:
-                ring = []
-                zm = (zb + zt) * 0.5
-                hz = (zt - zb) * 0.5
-                for k in range(n_pts):
-                    a = (k / n_pts) * math.tau
-                    ca, sa = math.cos(a), math.sin(a)
-                    z_off = sa * hz if sa >= 0 else max(-hz, sa * hz * 1.15)
-                    x_off = ca * hw * (1.0 - 0.14 * max(0.0, sa))
-                    ring.append((xs + x_off, ys, zm + z_off))
-                rings.append(ring)
-            return create_loft(f"{name}_ShoeUpper", rings, cap_start=True, cap_end=True, subsurf=1,
-                               mat=shoe_upper, uv_scale=6.0, parent=leg)
+    # 4. Right hand Palmar / Web / Thumb-Saddle AO close-up!
+    set_r_morph("ReleaseOpen", 0.75)
+    shoot("fpv_right_palmar_ao.png", (-0.20, 0.10, -0.14), (0.02, -0.02, -0.01), lens=68)
 
-        make_shoe_upper()
+    # 5. Right hand WristFlatnessFlex = 1.0 verification
+    ref_washer.hide_render = False
+    set_r_morph("WristFlatnessFlex", 1.0)
+    shoot("fpv_right_flatness_flex.png", (-0.16, -0.22, 0.20), (0.01, -0.02, -0.01), lens=65)
 
-        # Sleek contoured athletic midsole & team-accent outsole (flat bottom at EXACT z_local = -0.855!)
-        def make_sole_layer(sname, z_bot, z_top, expand, smat):
-            y_prof = [
-                (0.072, 0.034 + expand, 0.0),
-                (0.048, 0.046 + expand, 0.0),
-                (-0.010, 0.045 + expand, side * 0.001),
-                (-0.085, 0.050 + expand, side * 0.002),
-                (-0.140, 0.045 + expand, side * 0.001),
-                (-0.170, 0.026 + expand, -side * 0.002),
-            ]
-            perimeter = []
-            for yp, hw, xs in y_prof:
-                perimeter.append((xs + hw, yp))
-            perimeter.append((-side * 0.002, -0.177 - expand * 0.45))
-            for yp, hw, xs in reversed(y_prof):
-                perimeter.append((xs - hw, yp))
-            perimeter.append((0.0, 0.078 + expand * 0.35))
-
-            dz = z_top - z_bot
-            r_bot = [(px, py, z_bot) for px, py in perimeter]
-            r_b2 = [(px * 1.012, py * 1.004, z_bot + dz * 0.22) for px, py in perimeter]
-            r_t2 = [(px * 1.010, py * 1.003, z_top - dz * 0.22) for px, py in perimeter]
-            r_top = [(px * 0.992, py * 0.996, z_top) for px, py in perimeter]
-            return create_loft(sname, [r_bot, r_b2, r_t2, r_top], cap_start=True, cap_end=True,
-                               subsurf=1, mat=smat, uv_scale=4.0, parent=leg)
-
-        make_sole_layer(f"{name}_Midsole", -0.844, -0.824, 0.003, shoe_mid)
-        make_sole_layer(f"{name}_Outsole", -0.855, -0.842, 0.0045, shoe_sole)
-
-        # Subtle crisp sneaker tongue + 3 athletic lace cross-bars + heel tab!
-        create_beveled_box(f"{name}_Tongue", (0.048, 0.036, 0.028), (0, -0.032, -0.766),
-                           (0.45, 0, 0), bevel=0.007, segs=2, mat=shoe_upper, parent=leg)
-        for li in range(3):
-            ly = -0.052 - li * 0.021
-            lz = -0.772 - li * 0.008
-            create_capsule(f"{name}_Lace_{li}", 0.0045, 0.044, 8, 3, (side * 0.001, ly, lz),
-                           (0, math.pi / 2, 0), mat=shoe_lace, parent=leg)
-        # Team-colored side stripe accent on sneaker
-        for sx_stripe in (-1, 1):
-            create_beveled_box(f"{name}_Stripe_{sx_stripe}", (0.006, 0.075, 0.014),
-                               (sx_stripe * 0.048, -0.045, -0.806), (0.08, 0, sx_stripe * 0.06),
-                               bevel=0.002, mat=shoe_sole, parent=leg)
-
-    # --- ATHLETIC CREW-NECK T-SHIRT TORSO WITH SEAMLESS SLOPED SHOULDERS ---
-    torso = bpy.data.objects.new("TorsoPivot", None)
-    bpy.context.collection.objects.link(torso)
-    torso.location = Vector((0, 0, 0.935))
-    torso.parent = root
-
-    # Sculpted athletic torso with broad smooth shoulder yoke & seamless trapezius slope!
-    torso_rings = [
-        oval_ring(0, 0.000, -0.044, 0.168, 0.114, segs=24, front_bias=0.004),  # bottom shirt hem overlapping waist
-        oval_ring(0, 0.000, -0.028, 0.170, 0.115, segs=24, front_bias=0.004),  # subtle hem fold
-        oval_ring(0, 0.000, 0.065, 0.159, 0.109, segs=24, front_bias=0.003),   # athletic waist taper
-        oval_ring(0, 0.001, 0.175, 0.175, 0.118, segs=24, front_bias=0.008),   # lower ribcage / lats
-        oval_ring(0, 0.002, 0.295, 0.200, 0.128, segs=24, front_bias=0.012, back_bias=0.006),  # chest / pecs
-        oval_ring(0, 0.002, 0.370, 0.228, 0.126, segs=24, front_bias=0.008, back_bias=0.008),  # broad seamless shoulder yoke
-        oval_ring(0, 0.002, 0.415, 0.214, 0.114, segs=24, front_bias=0.004, back_bias=0.006),  # smooth deltoid crown
-        oval_ring(0, 0.001, 0.456, 0.148, 0.094, segs=24),                     # sloped athletic trapezius
-        oval_ring(0, 0.000, 0.486, 0.072, 0.072, segs=24),                     # crew neck base
-    ]
-    create_loft("TShirtTorso", torso_rings, cap_start=True, cap_end=True, subsurf=1,
-                mat=shirt, uv_scale=4.2, parent=torso)
-
-    # Sleek flat stitched ribbed crew-neck collar hugging the neck slope
-    bpy.ops.mesh.primitive_torus_add(
-        major_radius=0.065, minor_radius=0.0072, major_segments=26, minor_segments=10,
-        location=(0, -0.002, 0.488), rotation=(0.14, 0, 0),
-    )
-    collar = bpy.context.active_object
-    collar.name = "ShirtCollar"
-    add_box_uv(collar, 5.0)
-    set_smooth(collar)
-    collar.data.materials.append(shirt)
-    collar.parent = torso
-
-    # --- SEAMLESS ARTICULATED ARMS (ZERO shoulder bump/crease! Natural forward elbow bend!) ---
-    for side, name in ((-1, "LeftArmPivot"), (1, "RightArmPivot")):
-        arm = bpy.data.objects.new(name, None)
-        bpy.context.collection.objects.link(arm)
-        # Pivot seated inside the broad shoulder yoke so sleeve slopes continuously out of trapezius!
-        arm.location = Vector((side * 0.194, 0.002, 0.372))
-        arm.parent = torso
-
-        # 1. Seamless tailored short T-shirt sleeve flowing tangent to the torso shoulder yoke!
-        #    No protruding shoulder dome: upper edge hugs below the yoke slope (z_local <= +0.018),
-        #    and blends softly downward into the relaxed open-hemmed short sleeve!
-        sleeve_rings = [
-            oval_ring(-side * 0.036, 0.000, 0.014, 0.044, 0.068, segs=20, tilt_y=-side * 0.62),
-            oval_ring(side * 0.002, 0.000, 0.002, 0.050, 0.066, segs=20, tilt_y=-side * 0.46),
-            oval_ring(side * 0.028, 0.000, -0.034, 0.054, 0.062, segs=20, tilt_y=-side * 0.24),
-            oval_ring(side * 0.045, 0.000, -0.088, 0.055, 0.059, segs=20, tilt_y=-side * 0.11),
-            oval_ring(side * 0.054, 0.000, -0.142, 0.054, 0.057, segs=20, tilt_y=-side * 0.06),
-            oval_ring(side * 0.055, 0.000, -0.156, 0.055, 0.058, segs=20, tilt_y=-side * 0.06),  # stitched hem
-            oval_ring(side * 0.054, 0.000, -0.158, 0.047, 0.050, segs=20, tilt_y=-side * 0.06),  # recessed cuff edge
-        ]
-        create_loft(f"{name}_Sleeve", sleeve_rings, cap_start=True, cap_end=False, subsurf=1,
-                    mat=shirt, uv_scale=4.5, parent=arm)
-
-        # Dark shadowed sleeve interior collar so the short sleeve reads as real hollow cloth!
-        create_cylinder(f"{name}_SleeveShadow", 0.046, 0.046, 0.012, 16,
-                        (side * 0.054, 0.000, -0.150), (0, -side * 0.06, 0), mat=inner_shadow, parent=arm)
-
-        # 2. ONE SINGLE CONTINUOUS SCULPTED ARM -> ELBOW -> FOREARM -> WRIST -> RELAXED HAND!
-        #    Remember: character faces -Y! Elbow sits slightly back (+Y), forearm bends naturally FORWARD (-Y)!
-        arm_rings = [
-            oval_ring(side * 0.046, 0.000, -0.100, 0.045, 0.049, segs=18),  # inside sleeve
-            oval_ring(side * 0.053, 0.001, -0.160, 0.043, 0.047, segs=18),  # exiting sleeve (bicep)
-            oval_ring(side * 0.057, 0.005, -0.224, 0.039, 0.042, segs=18),  # lower upper arm
-            oval_ring(side * 0.059, 0.011, -0.282, 0.036, 0.039, segs=18, tilt_x=0.14),  # smooth natural elbow
-            oval_ring(side * 0.059, -0.004, -0.342, 0.037, 0.042, segs=18, tilt_x=0.26), # brachioradialis swell
-            oval_ring(side * 0.057, -0.025, -0.422, 0.031, 0.034, segs=18, tilt_x=0.28), # tapered mid forearm
-            oval_ring(side * 0.055, -0.044, -0.494, 0.024, 0.029, segs=18, tilt_x=0.24), # slender anatomical wrist
-            oval_ring(side * 0.054, -0.056, -0.545, 0.018, 0.039, segs=18, tilt_x=0.20), # sculpted flattened palm
-            oval_ring(side * 0.052, -0.068, -0.595, 0.015, 0.035, segs=18, tilt_x=0.12), # relaxed curled fingers
-            oval_ring(side * 0.047, -0.072, -0.624, 0.011, 0.027, segs=18, tilt_x=-0.10),# curved fingertip ridge
-        ]
-        create_loft(f"{name}_Arm", arm_rings, cap_start=True, cap_end=True, subsurf=1,
-                    mat=skin, uv_scale=3.5, parent=arm)
-
-        # Relaxed sculpted thumb tucked naturally along front-inner side of hand!
-        thumb_rings = [
-            oval_ring(side * 0.048, -0.078, -0.525, 0.014, 0.015, segs=12),
-            oval_ring(side * 0.042, -0.095, -0.552, 0.011, 0.012, segs=12),
-            oval_ring(side * 0.040, -0.102, -0.578, 0.009, 0.010, segs=12),
-        ]
-        create_loft(f"{name}_Thumb", thumb_rings, cap_start=True, cap_end=True, subsurf=1,
-                    mat=skin, uv_scale=4.0, parent=arm)
-
-    # --- SCULPTED HEAD, ANATOMICAL FACIAL DEFINITION, CURVED CAP & SLEEK SUNGLASSES ---
-    head = bpy.data.objects.new("HeadPivot", None)
-    bpy.context.collection.objects.link(head)
-    head.location = Vector((0, 0, 0.492))
-    head.parent = torso
-
-    # Natural slightly forward-sloping anatomical neck
-    neck_rings = [
-        oval_ring(0, 0.004, -0.018, 0.058, 0.058, segs=18),
-        oval_ring(0, 0.000, 0.032, 0.052, 0.053, segs=18),
-        oval_ring(0, -0.004, 0.082, 0.049, 0.052, segs=18),
-        oval_ring(0, -0.006, 0.120, 0.052, 0.056, segs=18),
-    ]
-    create_loft("Neck", neck_rings, cap_start=True, cap_end=True, subsurf=1,
-                mat=skin, uv_scale=3.5, parent=head)
-
-    # Sculpted Head Cranium with realistic brow ridge, cheekbones, subtle jawline, chin & lip contour!
-    h_mesh = bpy.data.meshes.new("HeadCranium")
-    h_obj = bpy.data.objects.new("HeadCranium", h_mesh)
-    bpy.context.collection.objects.link(h_obj)
-    bm = bmesh.new()
-    bmesh.ops.create_uvsphere(bm, u_segments=36, v_segments=26, radius=0.112)
-    for v in bm.verts:
-        x, y, z = v.co.x, v.co.y, v.co.z
-        # Base anatomical skull proportions (narrower X, deeper Y, taller Z)
-        x *= 0.84
-        y *= 0.96
-        z *= 1.13
-
-        # Flatten temples subtly along sides
-        if abs(x) > 0.068 and y < 0.02 and z > -0.02:
-            x *= 0.95
-
-        # Defined athletic jawline & tapered chin (lower third of face)
-        if z < -0.015:
-            t_low = min(1.0, (-0.015 - z) / 0.115)
-            jaw_taper = 1.0 - 0.34 * (t_low ** 1.35)
-            # Slight angular jaw corner around y ~ -0.01..+0.02, z ~ -0.055
-            jaw_corner = math.exp(-((z + 0.058) / 0.026) ** 2) * math.exp(-((y + 0.005) / 0.032) ** 2)
-            x *= jaw_taper + jaw_corner * 0.075
-            # Distinct forward chin prominence at front (-Y) bottom
-            if y < 0:
-                chin_g = math.exp(-((z + 0.098) / 0.024) ** 2) * math.exp(-(x / 0.030) ** 2)
-                y -= chin_g * 0.015
-                y *= 1.0 + 0.04 * t_low
-
-        # Front face sculpting (y < -0.03)
-        if y < -0.025:
-            # Subtle brow ridge shelf across forehead/supraorbital rim
-            brow = math.exp(-((z - 0.026) / 0.015) ** 2) * math.exp(-(x / 0.062) ** 2)
-            y -= brow * 0.0085
-
-            # Gentle orbital eye-socket recess directly beneath brow ridge
-            for ex in (-0.032, 0.032):
-                eye_sock = math.exp(-((x - ex) / 0.020) ** 2) * math.exp(-((z - 0.006) / 0.014) ** 2)
-                y += eye_sock * 0.008
-
-            # Subtle zygomatic cheekbones catching outdoor sunlight
-            for cx in (-0.052, 0.052):
-                cheek = math.exp(-((x - cx) / 0.024) ** 2) * math.exp(-((z + 0.016) / 0.020) ** 2)
-                y -= cheek * 0.007
-                x += math.copysign(cheek * 0.005, cx)
-
-            # Integrated anatomical nose bridge + softly sculpted nasal tip!
-            nose_bridge = math.exp(-(x / 0.011) ** 2) * math.exp(-((z + 0.005) / 0.026) ** 2)
-            nose_tip = math.exp(-(x / 0.014) ** 2) * math.exp(-((z + 0.022) / 0.012) ** 2)
-            y -= nose_bridge * 0.013 + nose_tip * 0.015
-            # Subtle nostril wings
-            for nx in (-0.012, 0.012):
-                wing = math.exp(-((x - nx) / 0.007) ** 2) * math.exp(-((z + 0.027) / 0.008) ** 2)
-                y -= wing * 0.006
-
-            # Understated natural mouth / lip shelf & mentolabial dip above chin
-            upper_lip = math.exp(-(x / 0.022) ** 2) * math.exp(-((z + 0.050) / 0.007) ** 2)
-            lower_lip = math.exp(-(x / 0.019) ** 2) * math.exp(-((z + 0.062) / 0.007) ** 2)
-            lip_seam = math.exp(-(x / 0.021) ** 2) * math.exp(-((z + 0.056) / 0.0035) ** 2)
-            mento_dip = math.exp(-(x / 0.022) ** 2) * math.exp(-((z + 0.075) / 0.008) ** 2)
-            y -= upper_lip * 0.0065 + lower_lip * 0.0060
-            y += lip_seam * 0.0035 + mento_dip * 0.0045
-
-        v.co = Vector((x, y, z))
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    bm.to_mesh(h_mesh)
-    bm.free()
-    h_obj.location = Vector((0, -0.006, 0.184))
-    add_box_uv(h_obj, 4.0)
-    set_smooth(h_obj)
-    h_obj.data.materials.append(skin)
-    h_obj.parent = head
-
-    # Anatomically tucked ears angled gently backward
-    for sx in (-1, 1):
-        create_capsule(f"Ear_{sx}", 0.014, 0.026, 12, 5, (sx * 0.092, 0.006, 0.184),
-                       (0.14, 0, sx * 0.22), scale=(0.45, 0.78, 1.05), mat=skin, parent=head)
-
-    # Short cropped athletic hair tucked cleanly under the baseball cap along nape & sideburns
-    hair_rings = [
-        oval_ring(0, 0.024, 0.132, 0.074, 0.068, segs=22),
-        oval_ring(0, 0.018, 0.175, 0.091, 0.088, segs=22),
-        oval_ring(0, 0.008, 0.215, 0.096, 0.098, segs=22),
-        oval_ring(0, 0.004, 0.236, 0.090, 0.094, segs=22),
-    ]
-    create_loft("HairBack", hair_rings, cap_start=True, cap_end=True, subsurf=1,
-                mat=hair_mat, uv_scale=5.0, parent=head)
-    for sx in (-1, 1):
-        create_capsule(f"Sideburn_{sx}", 0.011, 0.028, 10, 4, (sx * 0.089, -0.016, 0.198),
-                       (0.10, 0, 0), scale=(0.42, 0.85, 1.0), mat=hair_mat, parent=head)
-
-    # --- TAILORED WOVEN BASEBALL CAP WITH CLEAN CURVED SEMI-ELLIPTICAL BRIM (sits ABOVE sunglasses!) ---
-    cap_mesh = bpy.data.meshes.new("CapDome")
-    cap_obj = bpy.data.objects.new("CapDome", cap_mesh)
-    bpy.context.collection.objects.link(cap_obj)
-    bm = bmesh.new()
-    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=0.114)
-    bmesh.ops.delete(bm, geom=[v for v in bm.verts if v.co.z < -0.010], context='VERTS')
-    for v in bm.verts:
-        v.co.x *= 0.89
-        v.co.y *= 1.01
-        v.co.z *= 1.02
-    bm.to_mesh(cap_mesh)
-    bm.free()
-    cap_obj.location = Vector((0, -0.003, 0.230))
-    add_box_uv(cap_obj, 5.2)
-    set_smooth(cap_obj)
-    cap_obj.data.materials.append(cap)
-    cap_obj.parent = head
-
-    # Smooth curved semi-elliptical baseball cap bill pivoted cleanly at cap crown center (0, -0.003, 0.232)
-    # Clears the brow & sunglasses completely AND flips cleanly 180 deg around Z (Three.js Y) for backwards caps!
-    bill_mesh = bpy.data.meshes.new("CapBill")
-    bill_obj = bpy.data.objects.new("CapBill", bill_mesh)
-    bpy.context.collection.objects.link(bill_obj)
-    bm = bmesh.new()
-    n_arc = 22
-    n_rad = 6
-    thick = 0.006
-    top_grid = []
-    bot_grid = []
-    for ir in range(n_rad):
-        fr = ir / (n_rad - 1)  # 0 at brow seam -> 1 at front tip of visor
-        t_row = []
-        b_row = []
-        for ia in range(n_arc):
-            u = (ia / (n_arc - 1)) * 2.0 - 1.0  # -1 (left temple) .. +1 (right temple)
-            ang = u * (math.pi * 0.35)          # authentic temple-to-temple visor span (never wraps over ears!)
-            rx = 0.095 + fr * 0.005 * (1.0 - 0.5 * u * u)
-            ry_inner = 0.095
-            ry_outer = 0.194
-            x = math.sin(ang) * rx
-            y_base = -math.cos(ang) * (ry_inner + fr * (ry_outer - ry_inner))
-            # Crisp high brow clearance + tasteful classic baseball cap curve!
-            z_arch = 0.002 - fr * 0.006 - (x * x) * 1.45 * (0.18 + 0.82 * fr)
-            ht = thick * 0.5 * (1.0 - 0.25 * fr)
-            t_row.append(bm.verts.new((x, y_base, z_arch + ht)))
-            b_row.append(bm.verts.new((x, y_base, z_arch - ht)))
-        top_grid.append(t_row)
-        bot_grid.append(b_row)
-    for ir in range(n_rad - 1):
-        for ia in range(n_arc - 1):
-            bm.faces.new((top_grid[ir][ia], top_grid[ir][ia + 1], top_grid[ir + 1][ia + 1], top_grid[ir + 1][ia]))
-            bm.faces.new((bot_grid[ir][ia], bot_grid[ir + 1][ia], bot_grid[ir + 1][ia + 1], bot_grid[ir][ia + 1]))
-    for ia in range(n_arc - 1):
-        bm.faces.new((top_grid[-1][ia], top_grid[-1][ia + 1], bot_grid[-1][ia + 1], bot_grid[-1][ia]))
-        bm.faces.new((bot_grid[0][ia], bot_grid[0][ia + 1], top_grid[0][ia + 1], top_grid[0][ia]))
-    for ir in range(n_rad - 1):
-        bm.faces.new((bot_grid[ir][0], top_grid[ir][0], top_grid[ir + 1][0], bot_grid[ir + 1][0]))
-        bm.faces.new((top_grid[ir][-1], bot_grid[ir][-1], bot_grid[ir + 1][-1], top_grid[ir + 1][-1]))
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    bm.to_mesh(bill_mesh)
-    bm.free()
-    bill_obj.location = Vector((0, -0.003, 0.232))
-    sub_b = bill_obj.modifiers.new("Subsurf", 'SUBSURF')
-    sub_b.levels = 1
-    sub_b.render_levels = 1
-    add_box_uv(bill_obj, 5.2)
-    set_smooth(bill_obj)
-    bill_obj.data.materials.append(cap)
-    bill_obj.parent = head
-
-    create_capsule("CapButton", 0.009, 0.004, 12, 4, (0, -0.003, 0.345), mat=cap, parent=head)
-
-    # --- SLEEK WRAPAROUND WAYFARER / SPORT SUNGLASSES (ZERO bevel artifacts, ZERO cap clipping!) ---
-    def make_curved_lens_and_frame(sx):
-        """Builds a smooth rounded sport-wayfarer lens + wrap rim contoured cleanly to the brow & bridge."""
-        outline_2d = []
-        n_l = 24
-        for i in range(n_l):
-            a = (i / n_l) * math.tau
-            ca, sa = math.cos(a), math.sin(a)
-            su = math.copysign(abs(ca) ** 0.68, ca)
-            sv = math.copysign(abs(sa) ** 0.68, sa)
-            u = su * 0.0270
-            if sv < 0:
-                u *= 0.88 + 0.08 * su
-            v = sv * 0.0170 + (0.0022 * su if sv > 0 else 0.0)
-            outline_2d.append((u, v))
-
-        def project_on_face(u_local, v_local, y_off):
-            x = sx * (0.040 + u_local)
-            wrap_y = (x * x) * 2.15
-            y = -0.118 + wrap_y + y_off
-            z = 0.184 + v_local
-            return (x, y, z)
-
-        l_mesh = bpy.data.meshes.new(f"Lens_{sx}")
-        l_obj = bpy.data.objects.new(f"Lens_{sx}", l_mesh)
-        bpy.context.collection.objects.link(l_obj)
-        bm = bmesh.new()
-        front_v = [bm.verts.new(project_on_face(u, v, -0.0018)) for u, v in outline_2d]
-        back_v = [bm.verts.new(project_on_face(u, v, 0.0018)) for u, v in outline_2d]
-        cf = bm.verts.new(project_on_face(0, 0, -0.0028))
-        cb = bm.verts.new(project_on_face(0, 0, 0.0014))
-        for i in range(n_l):
-            ni = (i + 1) % n_l
-            bm.faces.new((front_v[i], front_v[ni], cf))
-            bm.faces.new((back_v[ni], back_v[i], cb))
-            bm.faces.new((front_v[i], back_v[i], back_v[ni], front_v[ni]))
-        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-        bm.to_mesh(l_mesh)
-        bm.free()
-        set_smooth(l_obj)
-        l_obj.data.materials.append(shades_mat)
-        l_obj.parent = head
-
-        r_mesh = bpy.data.meshes.new(f"LensRim_{sx}")
-        r_obj = bpy.data.objects.new(f"LensRim_{sx}", r_mesh)
-        bpy.context.collection.objects.link(r_obj)
-        bm = bmesh.new()
-        n_tube = 8
-        tube_r = 0.0033
-        rim_rings = []
-        for u, v in outline_2d:
-            rad = tube_r * (1.28 if v > 0.008 else 0.95)
-            cx, cy, cz = project_on_face(u, v, 0.0)
-            mag = max(1e-5, math.hypot(u, v))
-            du, dv = (u / mag) * sx, v / mag
-            ring = []
-            for k in range(n_tube):
-                ka = (k / n_tube) * math.tau
-                ck, sk = math.cos(ka), math.sin(ka)
-                px = cx + du * ck * rad
-                py = cy + sk * rad * 1.15
-                pz = cz + dv * ck * rad
-                ring.append(bm.verts.new((px, py, pz)))
-            rim_rings.append(ring)
-        for i in range(n_l):
-            ni = (i + 1) % n_l
-            for k in range(n_tube):
-                nk = (k + 1) % n_tube
-                bm.faces.new((rim_rings[i][k], rim_rings[ni][k], rim_rings[ni][nk], rim_rings[i][nk]))
-        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-        bm.to_mesh(r_mesh)
-        bm.free()
-        set_smooth(r_obj)
-        r_obj.data.materials.append(frame_mat)
-        r_obj.parent = head
-
-        hinge_x = sx * 0.068
-        hinge_y = -0.118 + (hinge_x * hinge_x) * 2.15
-        temple_pts = [
-            (hinge_x, hinge_y, 0.193, 0.0032, 0.0046),
-            (sx * 0.084, -0.088, 0.194, 0.0028, 0.0042),
-            (sx * 0.091, -0.044, 0.194, 0.0025, 0.0038),
-            (sx * 0.092, -0.005, 0.193, 0.0024, 0.0035),
-            (sx * 0.089, 0.018, 0.189, 0.0022, 0.0031),
-            (sx * 0.084, 0.032, 0.175, 0.0020, 0.0028),
-        ]
-        t_rings = []
-        for tx, ty, tz, rx, rz in temple_pts:
-            ring = []
-            for k in range(8):
-                ka = (k / 8) * math.tau
-                ring.append((tx + math.cos(ka) * rx, ty, tz + math.sin(ka) * rz))
-            t_rings.append(ring)
-        create_loft(f"Temple_{sx}", t_rings, cap_start=True, cap_end=True, subsurf=0,
-                    mat=frame_mat, uv_scale=6.0, parent=head)
-
-    make_curved_lens_and_frame(-1)
-    make_curved_lens_and_frame(1)
-
-    # Sculpted curved nose bridge seamlessly joining left & right lens rims (clears nose skin cleanly!)
-    bridge_rings = []
-    for bi in range(7):
-        u = (bi / 6.0) * 2.0 - 1.0  # -1..+1
-        bx = u * 0.019
-        by = -0.1235 + (bx * bx) * 2.4
-        bz = 0.1945 + (1.0 - u * u) * 0.003
-        ring = []
-        for k in range(8):
-            ka = (k / 8) * math.tau
-            ring.append((bx, by + math.cos(ka) * 0.0034, bz + math.sin(ka) * 0.0038))
-        bridge_rings.append(ring)
-    create_loft("ShadesBridge", bridge_rings, cap_start=True, cap_end=True, subsurf=0,
-                mat=frame_mat, uv_scale=6.0, parent=head)
-
-    export_glb("player_character.glb")
+    # 6. Left cupped hand AO & fingernails close-up!
+    ref_washer.hide_render = True
+    set_tree_hidden(r_root, True)
+    set_tree_hidden(l_root, False)
+    shoot("fpv_left_cupped_ao.png", (0.14, -0.20, 0.20), (0.0, 0.01, -0.01), lens=65)
 
 
 if __name__ == "__main__":
-    print("=== Building Photorealistic HolyBoard GLB Assets in Blender 4.5 ===")
-    build_cottage()
-    build_muskoka_chair()
-    build_kettle_bbq()
-    build_canoe()
-    build_firepit()
-    build_picnic_table()
-    build_cooler()
-    build_fpv_hands()
-    build_player_character()
-    print("=== All 9 GLB assets exported to public/assets/models/ ===")
+    extra = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    hands_only = "--hands-only" in extra
+
+    if hands_only:
+        print("=== Building Upgraded Articulated FPV Hands GLB in Blender 4.5 (--hands-only) ===")
+        build_fpv_hands()
+        if "--preview-hands" in extra:
+            p_idx = extra.index("--preview-hands")
+            if p_idx + 1 < len(extra):
+                print("=== Rendering FPV Hands Close-Up Previews ===")
+                render_fpv_hands_previews(extra[p_idx + 1])
+        print("=== FPV Hands Build Complete (outdoor props & rigged character untouched!) ===")
+    else:
+        print("=== Building Photorealistic HolyBoard GLB Assets in Blender 4.5 ===")
+        build_cottage()
+        build_muskoka_chair()
+        build_kettle_bbq()
+        build_canoe()
+        build_firepit()
+        build_picnic_table()
+        build_cooler()
+        build_fpv_hands()
+        print("=== All 8 environment & FPV hand GLBs exported (player_character.glb is built by scripts/blender_build_characters.py) ===")

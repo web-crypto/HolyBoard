@@ -10,6 +10,15 @@ import {
 } from '../game/constants';
 import type { BoardSide, TeamId } from '../game/types';
 import type { HolyBoardAssets } from './AssetLoader';
+import { upgradeEyeMaterial, upgradeSkinMaterial } from './SkinShading';
+
+interface FaceMorphBinding {
+  mesh: THREE.Mesh;
+  blink?: number;
+  cheerGrin?: number;
+  focusSquint?: number;
+  suspenseOh?: number;
+}
 
 export interface PlayerSlot {
   team: TeamId;
@@ -33,6 +42,17 @@ export interface PlayerSlot {
   rightHand: THREE.Object3D;
   torso: THREE.Object3D;
   head: THREE.Object3D;
+  leftEye: THREE.Object3D | null;
+  rightEye: THREE.Object3D | null;
+  sunglasses: THREE.Object3D | null;
+  faceMorphs: FaceMorphBinding[];
+  blinkTimer: number;
+  blinkElapsed: number;
+  morphCheer: number;
+  morphFocus: number;
+  morphSuspense: number;
+  eyeYaw: number;
+  eyePitch: number;
   drinkCan: THREE.Object3D | null;
   contactShadow: THREE.Mesh;
   idlePos: THREE.Vector3;
@@ -54,6 +74,7 @@ export interface PlayerSlot {
 }
 
 const SKIN_TONES = [0xdfb088, 0xc78b60, 0xa26843, 0xe8bc96];
+const IRIS_TONES = [0x4c7c96, 0x6f5132, 0x3b2a1e, 0x5d7a4a];
 const HAIR_TONES = [0x382417, 0x624228, 0x1d1816, 0x7a5c3c];
 const SHORTS_TONES = [0x2a3544, 0x7a6b56, 0x354438, 0x3f3d3e];
 const SHOE_ACCENTS = [0xb8b2a8, 0x8e8273, 0x6e7882, 0xa4998e];
@@ -68,6 +89,35 @@ const PLAYER_SCALES: Array<[number, number]> = [
 /** Exact 2-link leg segment lengths matching scripts/blender_build_characters.py */
 const THIGH_LEN = 0.405;
 const SHIN_LEN = 0.397;
+const LEG_MAX_LEN = THIGH_LEN + SHIN_LEN;
+
+/**
+ * Analytical 2-bone law-of-cosines Foot IK solver:
+ * Computes exact hip pitch, knee flexion, and flat-sole ankle compensation so a foot
+ * lands dead-flush at `targetSpan` below the hip pivot with zero hover or ground clip!
+ */
+function solveTwoBoneLegIK(targetSpan: number): {
+  hipX: number;
+  kneeX: number;
+  ankleX: number;
+} {
+  const d = THREE.MathUtils.clamp(targetSpan, 0.32, LEG_MAX_LEN - 0.002);
+  const cosKnee = THREE.MathUtils.clamp(
+    (THIGH_LEN * THIGH_LEN + SHIN_LEN * SHIN_LEN - d * d) / (2 * THIGH_LEN * SHIN_LEN),
+    -1,
+    1,
+  );
+  const kneeX = Math.PI - Math.acos(cosKnee);
+  const cosHip = THREE.MathUtils.clamp(
+    (THIGH_LEN * THIGH_LEN + d * d - SHIN_LEN * SHIN_LEN) / (2 * THIGH_LEN * d),
+    -1,
+    1,
+  );
+  const hipX = -Math.acos(cosHip);
+  // Keep sneaker sole strictly horizontal relative to the surface
+  const ankleX = -(hipX + kneeX);
+  return { hipX, kneeX, ankleX };
+}
 
 /** Shared celly meeting distance forward of active board front edge */
 const CELLY_FRONT_OFFSET = 0.62;
@@ -126,6 +176,8 @@ export class CharacterRoster {
   private elapsed = 0;
   private hasLookTarget = false;
   private lookTarget = new THREE.Vector3();
+  private suspenseActive = false;
+  private sunglassesVisible = false;
   private celly: CellyState = {
     active: false,
     team: 'blue',
@@ -189,8 +241,9 @@ export class CharacterRoster {
       charModel.scale.set(scaleXZ, scaleY, scaleXZ);
       charModel.position.y = 0;
 
-      // Customize team colors, skin tone, hair, shorts, suede sneaker accents & cold drink can flavor!
+      // Customize team colors, skin tone, iris color, hair, shorts, suede sneaker accents & cold drink can flavor!
       const skinColor = SKIN_TONES[cfg.variant % SKIN_TONES.length];
+      const irisColor = IRIS_TONES[cfg.variant % IRIS_TONES.length];
       const hairColor = HAIR_TONES[cfg.variant % HAIR_TONES.length];
       const shortsColor = SHORTS_TONES[cfg.variant % SHORTS_TONES.length];
       const shoeAccentColor = SHOE_ACCENTS[cfg.variant % SHOE_ACCENTS.length];
@@ -200,6 +253,8 @@ export class CharacterRoster {
       const capColor = TEAM_COLORS[cfg.team].cap;
       const soleColor = TEAM_COLORS[cfg.team].hex;
 
+      const faceMorphs: FaceMorphBinding[] = [];
+
       const tintMat = (orig: THREE.Material): THREE.Material => {
         const m = orig.clone() as THREE.MeshStandardMaterial;
         if (!m.color) return m;
@@ -207,8 +262,16 @@ export class CharacterRoster {
         else if (m.name === 'ShirtAccentMat') m.color.setHex(shirtAccent);
         else if (m.name === 'TeamCapMat') m.color.setHex(capColor);
         else if (m.name === 'TeamSoleMat') m.color.setHex(soleColor);
-        else if (m.name === 'SkinMat') m.color.setHex(skinColor);
-        else if (m.name === 'HairMat') m.color.setHex(hairColor);
+        else if (m.name === 'SkinMat') {
+          m.color.setHex(skinColor);
+          upgradeSkinMaterial(m, { normalStrength: 0.2, sssStrength: 0.34 });
+        } else if (
+          m.name === 'EyeScleraMat' ||
+          m.name === 'EyeIrisMat' ||
+          m.name === 'EyePupilMat'
+        ) {
+          return upgradeEyeMaterial(m, irisColor);
+        } else if (m.name === 'HairMat') m.color.setHex(hairColor);
         else if (m.name === 'ShortsMat') m.color.setHex(shortsColor);
         else if (m.name === 'ShoeAccentMat') m.color.setHex(shoeAccentColor);
         else if (m.name === 'CanLabelMat') m.color.setHex(canColor);
@@ -226,6 +289,24 @@ export class CharacterRoster {
             mesh.material = mesh.material.map(tintMat);
           } else if (mesh.material) {
             mesh.material = tintMat(mesh.material);
+          }
+
+          // Bind glTF facial expression shape keys (`Blink`, `CheerGrin`, `FocusSquint`, `SuspenseOh`)
+          const dict = mesh.morphTargetDictionary;
+          if (dict && mesh.morphTargetInfluences) {
+            const binding: FaceMorphBinding = { mesh };
+            if (typeof dict['Blink'] === 'number') binding.blink = dict['Blink'];
+            if (typeof dict['CheerGrin'] === 'number') binding.cheerGrin = dict['CheerGrin'];
+            if (typeof dict['FocusSquint'] === 'number') binding.focusSquint = dict['FocusSquint'];
+            if (typeof dict['SuspenseOh'] === 'number') binding.suspenseOh = dict['SuspenseOh'];
+            if (
+              binding.blink !== undefined ||
+              binding.cheerGrin !== undefined ||
+              binding.focusSquint !== undefined ||
+              binding.suspenseOh !== undefined
+            ) {
+              faceMorphs.push(binding);
+            }
           }
         }
       });
@@ -252,6 +333,12 @@ export class CharacterRoster {
       const rightHand = charModel.getObjectByName('RightHandPivot') ?? new THREE.Object3D();
       const torso = charModel.getObjectByName('TorsoPivot') ?? new THREE.Object3D();
       const head = charModel.getObjectByName('HeadPivot') ?? new THREE.Object3D();
+      const leftEye = charModel.getObjectByName('LeftEyePivot') ?? null;
+      const rightEye = charModel.getObjectByName('RightEyePivot') ?? null;
+      const sunglasses = charModel.getObjectByName('Sunglasses') ?? null;
+      if (sunglasses) {
+        sunglasses.visible = this.sunglassesVisible;
+      }
       const drinkCan = charModel.getObjectByName('DrinkCan') ?? null;
 
       group.add(charModel);
@@ -304,6 +391,17 @@ export class CharacterRoster {
         rightHand,
         torso,
         head,
+        leftEye,
+        rightEye,
+        sunglasses,
+        faceMorphs,
+        blinkTimer: 1.4 + cfg.variant * 0.95,
+        blinkElapsed: -1,
+        morphCheer: 0,
+        morphFocus: 0,
+        morphSuspense: 0,
+        eyeYaw: 0,
+        eyePitch: 0,
         drinkCan,
         contactShadow,
         idlePos,
@@ -460,7 +558,22 @@ export class CharacterRoster {
     }
   }
 
-  public update(dt: number): void {
+  /** Show Wayfarer sunglasses in sunny/outdoor daytime venues, take them OFF indoors & at night! */
+  public setSunglassesVisible(visible: boolean): void {
+    this.sunglassesVisible = visible;
+    for (const s of this.slots) {
+      if (s.sunglasses) {
+        s.sunglasses.visible = visible;
+      }
+    }
+  }
+
+  /** Drives expressive wide-eyed suspense morph (`SuspenseOh`) during Do-Re-Mi slow-mo drama. */
+  public setSuspenseActive(active: boolean): void {
+    this.suspenseActive = active;
+  }
+
+  public update(dt: number, getGroundHeight?: (x: number, z: number) => number): void {
     const safeDt = Math.min(dt, 0.08);
     this.elapsed += safeDt;
 
@@ -485,23 +598,56 @@ export class CharacterRoster {
       const inCellyTeam = this.celly.active && s.team === this.celly.team;
       const cellyT = this.celly.elapsed;
 
-      // --- 1. ROOT POSITION & ROTATION MOVEMENT ---
+      // --- 1. ROOT POSITION, TERRAIN FOOTING & AUTHENTIC STEP-UP ---
+      const distXZ = Math.hypot(s.targetPos.x - s.currentPos.x, s.targetPos.z - s.currentPos.z);
       const dist = s.currentPos.distanceTo(s.targetPos);
       const moveSpeed = inCellyTeam && cellyT < 0.85 ? 8.8 : 5.4;
       if (dist > 0.004) {
         const lerpAlpha = 1 - Math.exp(-moveSpeed * safeDt);
-        s.currentPos.lerp(s.targetPos, lerpAlpha);
+        s.currentPos.x += (s.targetPos.x - s.currentPos.x) * lerpAlpha;
+        s.currentPos.z += (s.targetPos.z - s.currentPos.z) * lerpAlpha;
+        // Authentic step-up onto the HolyBoard: stay at ground height while approaching, then step UP smoothly!
+        const targetGroundY =
+          s.isOnBoard && distXZ < 0.34
+            ? BOARD_HEIGHT
+            : getGroundHeight
+              ? getGroundHeight(s.currentPos.x, s.currentPos.z)
+              : s.targetPos.y;
+        const ySpeed = s.isOnBoard && distXZ < 0.34 ? 11.5 : 8.5;
+        s.currentPos.y += (targetGroundY - s.currentPos.y) * (1 - Math.exp(-ySpeed * safeDt));
         s.stepProgress = Math.min(1, s.stepProgress + safeDt * 2.4);
       } else {
         s.currentPos.copy(s.targetPos);
+        if (!s.isOnBoard && getGroundHeight) {
+          s.currentPos.y = getGroundHeight(s.currentPos.x, s.currentPos.z);
+        }
         s.stepProgress = 1;
+      }
+
+      // Per-foot terrain slope sampling for analytical 2-bone Foot IK (keeps both sneakers dead-flush!)
+      let leftFootLift = 0;
+      let rightFootLift = 0;
+      if (!s.isOnBoard && getGroundHeight && dist <= 0.08) {
+        const footHalfStance = 0.115;
+        const cosR = Math.cos(s.currentRotY);
+        const sinR = Math.sin(s.currentRotY);
+        const lx = s.currentPos.x + cosR * footHalfStance;
+        const lz = s.currentPos.z - sinR * footHalfStance;
+        const rx = s.currentPos.x - cosR * footHalfStance;
+        const rz = s.currentPos.z + sinR * footHalfStance;
+        const gL = getGroundHeight(lx, lz);
+        const gR = getGroundHeight(rx, rz);
+        const minG = Math.min(gL, gR);
+        s.currentPos.y = minG;
+        leftFootLift = THREE.MathUtils.clamp(gL - minG, 0, 0.16);
+        rightFootLift = THREE.MathUtils.clamp(gR - minG, 0, 0.16);
       }
 
       const rotSpeed = inCellyTeam ? 10.5 : 7.0;
       let dRot = normalizeAngle(s.targetRotY - s.currentRotY);
       s.currentRotY += dRot * (1 - Math.exp(-rotSpeed * safeDt));
 
-      const stepArc = dist > 0.06 ? Math.abs(Math.sin(this.elapsed * 11.5 + i)) * 0.055 : 0;
+      const stepArc = dist > 0.06 ? Math.abs(Math.sin(this.elapsed * 11.5 + i)) * 0.048 : 0;
 
       let celebHop = 0;
       if (s.celebrateTime > 0) {
@@ -537,64 +683,85 @@ export class CharacterRoster {
       let pelvisRollZ = 0;
 
       if (dist > 0.08) {
-        // Crisp athletic jog / stride with real knee bend!
+        // Crisp athletic jog / authentic lead-foot board step-up with real knee bend!
+        const steppingUpOntoBoard = s.isOnBoard && distXZ < 0.55;
         const freq = inCellyTeam ? 14.5 : 11.5;
         const phase = this.elapsed * freq + i * 1.1;
-        const swingL = Math.sin(phase);
-        const swingR = -swingL;
-        const amp = inCellyTeam ? 0.52 : 0.38;
+        const swingL = steppingUpOntoBoard ? 0.55 : Math.sin(phase);
+        const swingR = steppingUpOntoBoard ? -0.22 : -swingL;
+        const amp = inCellyTeam ? 0.52 : steppingUpOntoBoard ? 0.48 : 0.38;
 
         dampVec3Rot(s.leftLeg, swingL * amp, 0.04, 0.02, 16, safeDt);
         dampVec3Rot(s.rightLeg, swingR * amp, -0.04, -0.02, 16, safeDt);
-        dampVec3Rot(s.leftKnee, Math.max(0.06, -swingL * amp * 1.35 + 0.14), 0, 0, 16, safeDt);
-        dampVec3Rot(s.rightKnee, Math.max(0.06, -swingR * amp * 1.35 + 0.14), 0, 0, 16, safeDt);
-        dampVec3Rot(s.leftAnkle, -swingL * amp * 0.28, 0, 0, 14, safeDt);
+        dampVec3Rot(
+          s.leftKnee,
+          steppingUpOntoBoard ? 0.62 : Math.max(0.06, -swingL * amp * 1.35 + 0.14),
+          0,
+          0,
+          16,
+          safeDt,
+        );
+        dampVec3Rot(
+          s.rightKnee,
+          steppingUpOntoBoard ? 0.28 : Math.max(0.06, -swingR * amp * 1.35 + 0.14),
+          0,
+          0,
+          16,
+          safeDt,
+        );
+        dampVec3Rot(s.leftAnkle, steppingUpOntoBoard ? -0.18 : -swingL * amp * 0.28, 0, 0, 14, safeDt);
         dampVec3Rot(s.rightAnkle, -swingR * amp * 0.28, 0, 0, 14, safeDt);
-        pelvisDrop = 0.012;
+        pelvisDrop = steppingUpOntoBoard ? 0.032 : 0.012;
       } else if (inCellyTeam) {
-        // Planted wide athletic celebration stance with reactive knee dip into the fist bump!
+        // Planted wide athletic celebration stance solved via 2-bone Foot IK!
         const punchDip =
           cellyT > 0.55 && cellyT < 1.1
-            ? Math.sin(smoothstep(0.55, 0.85, cellyT) * Math.PI) * 0.10
+            ? Math.sin(smoothstep(0.55, 0.85, cellyT) * Math.PI) * 0.035
             : 0;
-        const kneeFlex = 0.14 + punchDip;
-        dampVec3Rot(s.leftLeg, -kneeFlex - 0.05, 0.14, 0.06, 12, safeDt);
-        dampVec3Rot(s.rightLeg, -kneeFlex + 0.05, -0.14, -0.06, 12, safeDt);
-        dampVec3Rot(s.leftKnee, kneeFlex * 2.0, 0, 0, 12, safeDt);
-        dampVec3Rot(s.rightKnee, kneeFlex * 2.0, 0, 0, 12, safeDt);
-        dampVec3Rot(s.leftAnkle, -kneeFlex + 0.05, 0, -0.06, 12, safeDt);
-        dampVec3Rot(s.rightAnkle, -kneeFlex - 0.05, 0, 0.06, 12, safeDt);
-        pelvisDrop = (THIGH_LEN + SHIN_LEN) * (1 - Math.cos(kneeFlex));
+        const baseDrop = 0.018 + punchDip;
+        const ikL = solveTwoBoneLegIK(LEG_MAX_LEN - baseDrop - leftFootLift);
+        const ikR = solveTwoBoneLegIK(LEG_MAX_LEN - baseDrop - rightFootLift);
+        dampVec3Rot(s.leftLeg, ikL.hipX - 0.04, 0.14, 0.06, 14, safeDt);
+        dampVec3Rot(s.rightLeg, ikR.hipX + 0.04, -0.14, -0.06, 14, safeDt);
+        dampVec3Rot(s.leftKnee, ikL.kneeX, 0, 0, 14, safeDt);
+        dampVec3Rot(s.rightKnee, ikR.kneeX, 0, 0, 14, safeDt);
+        dampVec3Rot(s.leftAnkle, ikL.ankleX + 0.04, 0, -0.06, 14, safeDt);
+        dampVec3Rot(s.rightAnkle, ikR.ankleX - 0.04, 0, 0.06, 14, safeDt);
+        pelvisDrop = baseDrop;
       } else if (s.isOnBoard) {
-        // Athletic bent-knee washer-throwing stance (left foot slightly forward, knees flexed, flat sneakers!)
+        // Athletic bent-knee throwing stance solved via exact 2-bone Foot IK (sneakers flush on board carpet!)
         const throwDip =
           s.throwAnimTime >= 0 && s.throwAnimTime < 0.55
-            ? Math.sin((s.throwAnimTime / 0.55) * Math.PI) * 0.09
+            ? Math.sin((s.throwAnimTime / 0.55) * Math.PI) * 0.032
             : 0;
-        const flex = 0.18 + throwDip;
-        dampVec3Rot(s.leftLeg, -flex - 0.08, 0.10, 0.04, 10, safeDt);
-        dampVec3Rot(s.rightLeg, -flex + 0.06, -0.12, -0.04, 10, safeDt);
-        dampVec3Rot(s.leftKnee, flex * 2.0 + 0.04, 0, 0, 10, safeDt);
-        dampVec3Rot(s.rightKnee, flex * 2.0 - 0.02, 0, 0, 10, safeDt);
-        dampVec3Rot(s.leftAnkle, -flex + 0.04, 0, -0.04, 10, safeDt);
-        dampVec3Rot(s.rightAnkle, -flex - 0.04, 0, 0.04, 10, safeDt);
-        pelvisDrop = (THIGH_LEN + SHIN_LEN) * (1 - Math.cos(flex));
+        const baseDrop = 0.028 + throwDip;
+        const ikL = solveTwoBoneLegIK(LEG_MAX_LEN - baseDrop);
+        const ikR = solveTwoBoneLegIK(LEG_MAX_LEN - baseDrop);
+        dampVec3Rot(s.leftLeg, ikL.hipX - 0.06, 0.10, 0.04, 12, safeDt);
+        dampVec3Rot(s.rightLeg, ikR.hipX + 0.05, -0.12, -0.04, 12, safeDt);
+        dampVec3Rot(s.leftKnee, ikL.kneeX, 0, 0, 12, safeDt);
+        dampVec3Rot(s.rightKnee, ikR.kneeX, 0, 0, 12, safeDt);
+        dampVec3Rot(s.leftAnkle, ikL.ankleX + 0.06, 0, -0.04, 12, safeDt);
+        dampVec3Rot(s.rightAnkle, ikR.ankleX - 0.05, 0, 0.04, 12, safeDt);
+        pelvisDrop = baseDrop;
       } else {
-        // Individualized relaxed backyard contrapposto stances (unlocked knees, subtle hip shift, toes splayed!)
+        // Individualized relaxed contrapposto solved via exact 2-bone Foot IK (both soles dead-flush on flat OR sloped beach!)
         const weightSide = s.variant % 2 === 0 ? 1 : -1;
-        const softKnee = 0.12 + (s.variant % 3) * 0.015;
-        const plantKnee = 0.045;
-        const leftFlex = weightSide > 0 ? plantKnee : softKnee;
-        const rightFlex = weightSide > 0 ? softKnee : plantKnee;
+        const baseDrop = 0.011 + (s.variant % 3) * 0.003;
+        const softLegExtra = 0.006; // subtle unlocked off-leg knee softness
+        const spanL = LEG_MAX_LEN - baseDrop - leftFootLift - (weightSide > 0 ? 0 : softLegExtra);
+        const spanR = LEG_MAX_LEN - baseDrop - rightFootLift - (weightSide > 0 ? softLegExtra : 0);
+        const ikL = solveTwoBoneLegIK(spanL);
+        const ikR = solveTwoBoneLegIK(spanR);
 
-        dampVec3Rot(s.leftLeg, -leftFlex, 0.13, 0.045, 7, safeDt);
-        dampVec3Rot(s.rightLeg, -rightFlex, -0.13, -0.045, 7, safeDt);
-        dampVec3Rot(s.leftKnee, leftFlex * 2.0, 0, 0, 7, safeDt);
-        dampVec3Rot(s.rightKnee, rightFlex * 2.0, 0, 0, 7, safeDt);
-        dampVec3Rot(s.leftAnkle, -leftFlex, 0, -0.045, 7, safeDt);
-        dampVec3Rot(s.rightAnkle, -rightFlex, 0, 0.045, 7, safeDt);
+        dampVec3Rot(s.leftLeg, ikL.hipX, 0.13, 0.045, 9, safeDt);
+        dampVec3Rot(s.rightLeg, ikR.hipX, -0.13, -0.045, 9, safeDt);
+        dampVec3Rot(s.leftKnee, ikL.kneeX, 0, 0, 9, safeDt);
+        dampVec3Rot(s.rightKnee, ikR.kneeX, 0, 0, 9, safeDt);
+        dampVec3Rot(s.leftAnkle, ikL.ankleX, 0, -0.045, 9, safeDt);
+        dampVec3Rot(s.rightAnkle, ikR.ankleX, 0, 0.045, 9, safeDt);
 
-        pelvisDrop = (THIGH_LEN + SHIN_LEN) * (1 - Math.cos(Math.max(leftFlex, rightFlex))) * 0.65;
+        pelvisDrop = baseDrop;
         pelvisShiftX = weightSide * 0.014 + sway * 0.005;
         pelvisRollZ = -weightSide * 0.022;
       }
@@ -862,6 +1029,52 @@ export class CharacterRoster {
 
       s.torso.rotation.y = s.torsoYaw;
       s.head.rotation.set(s.headPitch, s.headYaw, s.headRoll);
+
+      // --- 5. FACIAL EXPRESSIONS (MORPH TARGETS), NATURAL BLINKING & EYE DART ---
+      // Eye dart leads HeadPivot slightly toward flying washers / teammate eye contact!
+      const targetEyeYaw = THREE.MathUtils.clamp((targetHeadYaw - s.headYaw) * 0.65, -0.24, 0.24);
+      const targetEyePitch = THREE.MathUtils.clamp((targetHeadPitch - s.headPitch) * 0.55, -0.18, 0.18);
+      const eyeAlpha = 1 - Math.exp(-18 * safeDt);
+      s.eyeYaw += (targetEyeYaw - s.eyeYaw) * eyeAlpha;
+      s.eyePitch += (targetEyePitch - s.eyePitch) * eyeAlpha;
+      if (s.leftEye) s.leftEye.rotation.set(s.eyePitch, s.eyeYaw, 0);
+      if (s.rightEye) s.rightEye.rotation.set(s.eyePitch, s.eyeYaw, 0);
+
+      // Natural staggered 145 ms blink cycle every 2.8 - 5.4 s
+      let blinkWeight = 0;
+      if (s.blinkElapsed >= 0) {
+        s.blinkElapsed += safeDt;
+        const dur = 0.145;
+        if (s.blinkElapsed >= dur) {
+          s.blinkElapsed = -1;
+          s.blinkTimer = 2.8 + ((Math.sin(this.elapsed * 3.7 + i * 2.9) * 0.5 + 0.5) * 2.6);
+        } else {
+          blinkWeight = Math.sin((s.blinkElapsed / dur) * Math.PI);
+        }
+      } else {
+        s.blinkTimer -= safeDt;
+        if (s.blinkTimer <= 0) {
+          s.blinkElapsed = 0;
+        }
+      }
+
+      const wantCheer = inCellyTeam || s.celebrateTime > 0 ? 1.0 : 0.0;
+      const wantFocus = !wantCheer && s.isOnBoard ? 0.85 : 0.0;
+      const wantSuspense = !wantCheer && !s.isOnBoard && this.suspenseActive ? 0.92 : 0.0;
+
+      const mAlpha = 1 - Math.exp(-10 * safeDt);
+      s.morphCheer += (wantCheer - s.morphCheer) * mAlpha;
+      s.morphFocus += (wantFocus - s.morphFocus) * mAlpha;
+      s.morphSuspense += (wantSuspense - s.morphSuspense) * mAlpha;
+
+      for (const fm of s.faceMorphs) {
+        const inf = fm.mesh.morphTargetInfluences;
+        if (!inf) continue;
+        if (fm.blink !== undefined) inf[fm.blink] = blinkWeight;
+        if (fm.cheerGrin !== undefined) inf[fm.cheerGrin] = s.morphCheer;
+        if (fm.focusSquint !== undefined) inf[fm.focusSquint] = s.morphFocus;
+        if (fm.suspenseOh !== undefined) inf[fm.suspenseOh] = s.morphSuspense;
+      }
     }
   }
 }

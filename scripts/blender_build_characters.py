@@ -123,7 +123,7 @@ def make_heather_fabric_image(name="HeatherWeaveTex", size=256):
 
 
 def make_pbr_mat(name, color=(0.8, 0.8, 0.8, 1.0), roughness=0.6, metallic=0.0,
-                 coat=0.0, use_vertex_color=False):
+                 coat=0.0, coat_roughness=0.05, use_vertex_color=False):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
@@ -133,6 +133,8 @@ def make_pbr_mat(name, color=(0.8, 0.8, 0.8, 1.0), roughness=0.6, metallic=0.0,
     bsdf.inputs["Metallic"].default_value = metallic
     if "Coat Weight" in bsdf.inputs and coat > 0:
         bsdf.inputs["Coat Weight"].default_value = coat
+        if "Coat Roughness" in bsdf.inputs:
+            bsdf.inputs["Coat Roughness"].default_value = coat_roughness
     if use_vertex_color:
         vc = nt.nodes.new("ShaderNodeVertexColor")
         vc.layer_name = "Col"
@@ -386,6 +388,8 @@ JOINTS = {
     "TorsoPivot":      (0.000,  0.000, 0.960),
     "HeadPivot":       (0.000, -0.002, 1.482),
     "CapBill":         (0.000, -0.002, 1.648),  # snug crown center -> clean 180-deg backwards cap flip!
+    "LeftEyePivot":    ( 0.0315, -0.0865, 1.6240),  # anatomical left eyeball center (behind sunglasses!)
+    "RightEyePivot":   (-0.0315, -0.0865, 1.6240),  # anatomical right eyeball center (behind sunglasses!)
     # Arms in subtle relaxed ~16-deg A-pose for silky-smooth shoulder/armpit skinning!
     "LeftArmPivot":    ( 0.194,  0.006, 1.352),
     "LeftElbowPivot":  ( 0.258,  0.016, 1.088),
@@ -407,6 +411,8 @@ BONE_PARENTS = {
     "TorsoPivot":      "PelvisPivot",
     "HeadPivot":       "TorsoPivot",
     "CapBill":         "HeadPivot",
+    "LeftEyePivot":    "HeadPivot",
+    "RightEyePivot":   "HeadPivot",
     "LeftArmPivot":    "TorsoPivot",
     "LeftElbowPivot":  "LeftArmPivot",
     "LeftHandPivot":   "LeftElbowPivot",
@@ -433,7 +439,8 @@ def create_armature():
     for bname, pos in JOINTS.items():
         eb = arm_data.edit_bones.new(bname)
         eb.head = Vector(pos)
-        eb.tail = Vector((pos[0], pos[1], pos[2] + 0.08))
+        b_len = 0.03 if "Eye" in bname else 0.08
+        eb.tail = Vector((pos[0], pos[1], pos[2] + b_len))
         eb.roll = 0.0
         eb.use_connect = False
         ebones[bname] = eb
@@ -888,14 +895,18 @@ def build_legs_and_sneakers(skin_mat, sock_mat, shoe_upper_mat, shoe_accent_mat,
 
         def leg_skin_vc(co, normal):
             ao = 1.0
-            if co.z > 0.52:
-                ao -= 0.16 * smoothstep(0.52, 0.58, co.z)
-            if 0.45 < co.z < 0.52 and co.y > 0.02:
-                ao -= 0.08
-            if co.z < 0.23:
-                ao -= 0.07 * smoothstep(0.23, 0.195, co.z)
-            ao += normal.z * 0.035
-            return (clamp(ao + 0.015, 0.76, 1.0), clamp(ao, 0.74, 1.0), clamp(ao - 0.01, 0.72, 1.0), 1.0)
+            # Deeper warm AO tucked under shorts cuffs
+            if co.z > 0.515:
+                ao -= 0.21 * smoothstep(0.515, 0.585, co.z)
+            # Behind-knee popliteal crease hollow
+            if 0.445 < co.z < 0.525 and co.y > 0.014:
+                pop = math.exp(-((co.z - 0.484) / 0.026) ** 2) * smoothstep(0.014, 0.044, co.y)
+                ao -= 0.13 * pop
+            # Subtle inner-thigh shadow & ankle/sock cuff occlusion
+            if co.z < 0.235:
+                ao -= 0.11 * smoothstep(0.235, 0.195, co.z)
+            ao += normal.z * 0.038
+            return (clamp(ao + 0.018, 0.70, 1.0), clamp(ao - 0.005, 0.66, 1.0), clamp(ao - 0.020, 0.63, 1.0), 1.0)
 
         paint_vertex_colors(leg_obj, leg_skin_vc)
         assign_weights(leg_obj, arm_obj, lambda co, _lb=leg_b, _kb=knee_b, _ab=ankle_b: {
@@ -1200,16 +1211,35 @@ def build_arms_hands_and_can(skin_mat, watch_band_mat, watch_face_mat,
 
         join_objects(arm_skin_obj, finger_parts)
 
-        def arm_skin_vc(co, normal, _wr=wr, _side=side):
+        def arm_skin_vc(co, normal, _wr=wr, _el=el, _kc=knuckle_center, _side=side):
             ao = 1.0
-            if co.z > 1.18:
-                ao -= 0.16 * smoothstep(1.18, 1.24, co.z)
-            if co.z < _wr.z - 0.03:
+            # Under short sleeve cuff ambient occlusion
+            if co.z > 1.175:
+                ao -= 0.21 * smoothstep(1.175, 1.245, co.z)
+            # Inner elbow crease (antecubital fossa)
+            d_elz = abs(co.z - _el.z)
+            if d_elz < 0.045 and normal.y < -0.15:
+                el_cr = math.exp(-(d_elz / 0.022) ** 2) * (-normal.y)
+                ao -= 0.11 * el_cr
+            # Deep palm hollow, wrist crease & interdigital finger webs!
+            if co.z < _wr.z + 0.015:
+                # Subtle inner wrist crease
+                d_wr = abs(co.z - _wr.z)
+                if d_wr < 0.018:
+                    ao -= 0.07 * (1.0 - d_wr / 0.018) * max(0.0, -normal.x * _side)
+            if co.z < _wr.z - 0.022:
                 inward = -normal.x * _side
-                if inward > 0.2:
-                    ao -= 0.11 * inward
-            ao += normal.z * 0.035
-            return (clamp(ao + 0.015, 0.76, 1.0), clamp(ao, 0.74, 1.0), clamp(ao - 0.01, 0.72, 1.0), 1.0)
+                if inward > 0.12:
+                    ao -= 0.16 * inward
+                # Interdigital finger-web crevices near knuckle bridge & curled finger insides
+                d_kc = (co - _kc).length
+                if d_kc < 0.068:
+                    # Gaps between adjacent fingers (along Y) & tucked palm web
+                    web_y = abs(math.sin((co.y - _kc.y) * 165.0))
+                    web_depth = (1.0 - web_y) * smoothstep(0.068, 0.012, d_kc)
+                    ao -= 0.14 * web_depth * (0.45 + 0.55 * max(0.0, inward))
+            ao += normal.z * 0.038
+            return (clamp(ao + 0.020, 0.68, 1.0), clamp(ao - 0.004, 0.64, 1.0), clamp(ao - 0.018, 0.61, 1.0), 1.0)
 
         paint_vertex_colors(arm_skin_obj, arm_skin_vc)
 
@@ -1294,13 +1324,14 @@ def build_arms_hands_and_can(skin_mat, watch_band_mat, watch_face_mat,
 
 
 # ==============================================================================
-# 5. EXPRESSIVE HEAD WITH INTEGRATED ATHLETIC NECK, DEFINED NOSE & SMILE,
-#    BROWS, EARS, LAYERED HAIR, SNUG 6-PANEL CAP & CLASSIC WAYFARER SUNGLASSES
+# 5. EXPRESSIVE HEAD WITH INTEGRATED ATHLETIC NECK, SCULPTED EYE SOCKETS &
+#    WET CLEARCOAT EYEBALLS, 4 FACIAL MORPH TARGETS, 14 LAYERED HAIR CLUMPS,
+#    SNUG 6-PANEL CAP & CLASSIC WAYFARER SUNGLASSES
 # ==============================================================================
-def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
+def build_head_hair_cap_shades(skin_mat, eye_sclera_mat, eye_iris_mat, eye_pupil_mat,
+                               teeth_mat, hair_mat, cap_mat, underbrim_mat,
                                shades_lens_mat, shades_frame_mat, metal_mat, arm_obj):
     # --- SEAMLESS ATHLETIC NECK SEATED CLEANLY BEHIND JAW & INSIDE CRANIUM (ZERO plug ledge!) ---
-    # Head lowered slightly to z = 1.622 so visible neck height is authentic athletic adult (~5.5 cm)!
     neck_rings = [
         oval_ring(0.0,  0.004, 1.430, 0.068, 0.066, segs=22),  # deep inside collar/trapezius
         oval_ring(0.0,  0.002, 1.468, 0.059, 0.060, segs=22),  # at flush crew-neck collar line
@@ -1310,27 +1341,127 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
     ]
     neck_obj = create_loft("NeckSkin", neck_rings, cap_start=True, cap_end=True,
                            subsurf=1, mat=skin_mat, uv_scale=4.0)
-    paint_vertex_colors(neck_obj, lambda co, n: (
-        clamp(0.95 - 0.16 * smoothstep(1.495, 1.535, co.z) - 0.08 * smoothstep(1.480, 1.452, co.z), 0.74, 1.0),
-        clamp(0.92 - 0.16 * smoothstep(1.495, 1.535, co.z) - 0.08 * smoothstep(1.480, 1.452, co.z), 0.72, 1.0),
-        clamp(0.90 - 0.16 * smoothstep(1.495, 1.535, co.z) - 0.08 * smoothstep(1.480, 1.452, co.z), 0.70, 1.0),
-        1.0,
-    ))
+
+    def neck_vc(co, n):
+        # Rich submental chin shadow, suprasternal/clavicular neck hollow, and collar rim AO!
+        ao = 0.97
+        ao -= 0.21 * smoothstep(1.495, 1.538, co.z)
+        ao -= 0.11 * smoothstep(1.482, 1.452, co.z)
+        # Front throat / suprasternal hollow shadow
+        if co.y < -0.020:
+            hollow = math.exp(-(co.x / 0.022) ** 2) * math.exp(-((co.z - 1.476) / 0.018) ** 2)
+            ao -= 0.11 * hollow
+        # Subtle sternocleidomastoid side shade
+        scm = math.exp(-((abs(co.x) - 0.036) / 0.016) ** 2) * math.exp(-((co.z - 1.500) / 0.026) ** 2)
+        ao -= 0.05 * scm
+        return (clamp(ao + 0.015, 0.66, 1.0), clamp(ao - 0.012, 0.62, 1.0), clamp(ao - 0.026, 0.59, 1.0), 1.0)
+
+    paint_vertex_colors(neck_obj, neck_vc)
     assign_weights(neck_obj, arm_obj, lambda co: {
         "TorsoPivot": smoothstep(1.515, 1.455, co.z),
         "HeadPivot": 1.0 - smoothstep(1.515, 1.455, co.z),
     })
 
-    # --- EXPRESSIVE SCULPTED HEAD CRANIUM (Crisp athletic jaw, defined nose & warm smile!) ---
-    h_mesh = bpy.data.meshes.new("HeadCranium")
-    h_obj = bpy.data.objects.new("HeadCranium", h_mesh)
+    # ==========================================================================
+    # EXPRESSIVE SCULPTED `HeadMesh` WITH FACE-DENSITY TOPOLOGY, CARVED EYE
+    # SOCKETS & ALMOND EYELID RIMS, DEFINED NOSE/SMILE, AND 4 GLTF MORPH TARGETS!
+    # ==========================================================================
+    head_center = Vector((0.0, -0.008, 1.622))
+    EYE_X = 0.0315
+    EYE_Y_LOCAL = -0.0785  # world y = -0.0865 -> cornea front -0.0999 (11 mm behind Sunglasses!)
+    EYE_Z_LOCAL = 0.0020   # world z = 1.6240
+    EYE_R = 0.0124
+    RX_AP = 0.0138         # natural almond eye opening half-width
+
+    def almond_curves(u, sx):
+        """Returns (z_up_rel, z_lo_rel) eyelid margin offsets relative to EYE_Z_LOCAL."""
+        uc = clamp(u, -1.0, 1.0)
+        sq = max(0.0, 1.0 - uc * uc)
+        canthus_tilt = 0.0010 * (sx * uc) * sq
+        z_up =  0.0070 * (sq ** 0.66) + canthus_tilt + 0.00045
+        z_lo = -0.0052 * (sq ** 0.74) + canthus_tilt * 0.60 - 0.00040
+        return z_up, z_lo
+
+    # Build smooth face-density-warped parametric UV sphere (NO Subsurf needed -> exact base vertex count!)
+    u_segs = 88
+    v_segs = 72
+
+    # Smooth monotonic latitude warp concentrating ~1.7 mm rows across eyes & lips!
+    v_weights = []
+    for iv in range(v_segs):
+        tm = (iv + 0.5) / v_segs  # 0 = bottom pole, 0.5 = equator (eyes), 1 = top pole
+        w = 1.0 / (1.0
+                   + 1.95 * math.exp(-((tm - 0.510) / 0.082) ** 2)
+                   + 1.65 * math.exp(-((tm - 0.312) / 0.072) ** 2))
+        v_weights.append(w)
+    tot_vw = sum(v_weights)
+    phis = [-math.pi * 0.5]
+    acc = 0.0
+    for w in v_weights:
+        acc += w
+        phis.append(-math.pi * 0.5 + math.pi * (acc / tot_vw))
+    phis[-1] = math.pi * 0.5
+
+    # Exact latitude indices matching upper eyelid rim, lower eyelid rim, and mouth seam
+    z_base_ring = [0.104 * 1.09 * math.sin(phis[iv]) for iv in range(v_segs + 1)]
+    iv_eye_lo = min(range(2, v_segs - 2), key=lambda k: abs(z_base_ring[k] - (EYE_Z_LOCAL - 0.0052)))
+    iv_eye_up = min(range(2, v_segs - 2), key=lambda k: abs(z_base_ring[k] - (EYE_Z_LOCAL + 0.0070)))
+    iv_mouth = min(range(2, v_segs - 2), key=lambda k: abs(z_base_ring[k] - (-0.060)))
+
+    # Smooth monotonic longitude warp concentrating ~2.5 mm columns across front face (-Y)!
+    alphas = []
+    for iu in range(u_segs):
+        a = (iu / u_segs - 0.5) * math.tau  # 0 = dead front (-Y)
+        aw = a - 0.42 * math.sin(a) - 0.08 * math.sin(2.0 * a)
+        alphas.append(aw)
+
+    h_mesh = bpy.data.meshes.new("HeadMesh")
+    h_obj = bpy.data.objects.new("HeadMesh", h_mesh)
     bpy.context.collection.objects.link(h_obj)
     bm = bmesh.new()
-    # High-res 60x44 sphere sculpted directly with ZERO blurring post-subsurf -> crisp nose & smile!
-    bmesh.ops.create_uvsphere(bm, u_segments=60, v_segments=44, radius=0.104)
 
-    head_center = Vector((0.0, -0.008, 1.622))
+    v_south = bm.verts.new((0.0, 0.0, -0.104))
+    grid_verts = []
+    for iv in range(1, v_segs):
+        cp, sp = math.cos(phis[iv]), math.sin(phis[iv])
+        row = []
+        for iu in range(u_segs):
+            aw = alphas[iu]
+            vx = 0.104 * cp * math.sin(aw)
+            vy = -0.104 * cp * math.cos(aw)
+            vz = 0.104 * sp
+            row.append(bm.verts.new((vx, vy, vz)))
+        grid_verts.append(row)
+    v_north = bm.verts.new((0.0, 0.0, 0.104))
+
+    # Build watertight quad faces + south/north pole fans
+    for iu in range(u_segs):
+        iun = (iu + 1) % u_segs
+        bm.faces.new((v_south, grid_verts[0][iun], grid_verts[0][iu]))
+    for ri in range(len(grid_verts) - 1):
+        r0, r1 = grid_verts[ri], grid_verts[ri + 1]
+        for iu in range(u_segs):
+            iun = (iu + 1) % u_segs
+            bm.faces.new((r0[iu], r0[iun], r1[iun], r1[iu]))
+    top_r = grid_verts[-1]
+    for iu in range(u_segs):
+        iun = (iu + 1) % u_segs
+        bm.faces.new((top_r[iu], top_r[iun], v_north))
+
+    # Track per-vertex grid index (iv, iu) so shape keys deform exact eyelid & lip edge loops!
+    bm.verts.index_update()
+    bm.verts.ensure_lookup_table()
+    vert_grid_info = {}  # vert_index -> (iv, iu)
+    vert_grid_info[v_south.index] = (0, 0)
+    vert_grid_info[v_north.index] = (v_segs, 0)
+    for ri, row in enumerate(grid_verts):
+        iv = ri + 1
+        for iu, v in enumerate(row):
+            vert_grid_info[v.index] = (iv, iu)
+
+    # Sculpt base anatomical head + carved almond eye sockets & crisp eyelid rims!
     for v in bm.verts:
+        iv, iu = vert_grid_info[v.index]
         x, y, z = v.co.x, v.co.y, v.co.z
         x *= 0.81
         y *= 0.96
@@ -1340,7 +1471,7 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
         if abs(x) > 0.062 and y < 0.025 and z > -0.015:
             x *= 0.95
 
-        # Strong athletic mandible/jawline with smooth submental throat transition!
+        # Strong athletic mandible/jawline with smooth submental throat transition
         if z < -0.010:
             t_low = clamp((-0.010 - z) / 0.105, 0.0, 1.0)
             jaw_taper = 1.0 - 0.17 * (t_low ** 1.55)
@@ -1349,96 +1480,244 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
             if y < 0.015:
                 chin_g = math.exp(-((z + 0.095) / 0.022) ** 2) * math.exp(-(x / 0.036) ** 2)
                 y -= chin_g * 0.017
-            # Gentle submental slope under rear/mid jaw into neck (eliminates ball-on-cylinder look!)
             if z < -0.084 and y > -0.045:
                 throat_pull = smoothstep(-0.045, 0.025, y) * smoothstep(-0.084, -0.112, z)
                 z -= throat_pull * 0.010
 
-        # Front face sculpting (-Y) — crisp, readable, warm stylized-realistic features!
+        # Front face sculpting (-Y)
         if y < -0.018:
-            # Defined brow ridge
-            brow = math.exp(-((z - 0.024) / 0.013) ** 2) * math.exp(-(x / 0.058) ** 2)
-            y -= brow * 0.0105
+            # Defined supraorbital brow ridge (framing eyes cleanly & clearing Sunglasses!)
+            brow = math.exp(-((z - 0.0235) / 0.0125) ** 2) * math.exp(-(x / 0.058) ** 2)
+            y -= brow * 0.0098
 
-            # Orbital hollows beneath brow
-            for ex in (-0.031, 0.031):
-                sock = math.exp(-((x - ex) / 0.020) ** 2) * math.exp(-((z - 0.005) / 0.013) ** 2)
-                y += sock * 0.009
+            # Gentle outer orbital socket bowl under brow ridge
+            for ex_s in (-EYE_X, EYE_X):
+                orb = math.exp(-((x - ex_s) / 0.021) ** 2) * math.exp(-((z - (EYE_Z_LOCAL + 0.001)) / 0.0145) ** 2)
+                y += orb * 0.0068
 
-            # Sculpted cheekbones catching sunlight
+            # Sculpted cheekbones catching light
             for cx_c in (-0.049, 0.049):
-                cheek = math.exp(-((x - cx_c) / 0.023) ** 2) * math.exp(-((z + 0.015) / 0.020) ** 2)
+                cheek = math.exp(-((x - cx_c) / 0.023) ** 2) * math.exp(-((z + 0.016) / 0.019) ** 2)
                 y -= cheek * 0.0105
                 x += math.copysign(cheek * 0.0065, cx_c)
 
-            # Crisp athletic nose bridge, defined nasal tip & alar wings!
+            # Crisp athletic nose bridge, defined nasal tip & alar wings
             nose_bridge = math.exp(-(x / 0.0092) ** 2) * math.exp(-((z + 0.005) / 0.025) ** 2)
             nose_tip = math.exp(-(x / 0.0125) ** 2) * math.exp(-((z + 0.026) / 0.0105) ** 2)
-            # Crisp undercut right under nasal tip
             nose_under = math.exp(-(x / 0.014) ** 2) * math.exp(-((z + 0.038) / 0.0055) ** 2)
             y -= nose_bridge * 0.0185 + nose_tip * 0.0225
-            y += nose_under * 0.0065
+            y += nose_under * 0.0068
             for nx in (-0.0135, 0.0135):
                 wing = math.exp(-((x - nx) / 0.0068) ** 2) * math.exp(-((z + 0.030) / 0.0068) ** 2)
                 y -= wing * 0.0095
 
-            # Defined philtrum + warm natural closed-mouth smile (upturned corners!) + chin cleft
+            # Clean row-aligned mouth & warm natural closed smile!
             smile_lift = (x * x) * 4.8
+            mw = smoothstep(0.038, 0.016, abs(x))
+            if iv_mouth - 2 <= iv <= iv_mouth + 2 and mw > 0.0:
+                m_targets = {
+                    iv_mouth - 2: -0.0660,
+                    iv_mouth - 1: -0.0612,
+                    iv_mouth:     -0.0600,
+                    iv_mouth + 1: -0.0588,
+                    iv_mouth + 2: -0.0538,
+                }
+                z = z * (1.0 - mw) + (m_targets[iv] + smile_lift) * mw
+
             zm = z - smile_lift
-            u_lip = math.exp(-(x / 0.024) ** 2) * math.exp(-((zm + 0.054) / 0.0055) ** 2)
-            l_lip = math.exp(-(x / 0.020) ** 2) * math.exp(-((zm + 0.066) / 0.0065) ** 2)
-            m_seam = math.exp(-(x / 0.027) ** 2) * math.exp(-((zm + 0.060) / 0.0024) ** 2)
-            # Subtle smile dimples at mouth corners
-            dimple = (math.exp(-((abs(x) - 0.027) / 0.005) ** 2)
-                      * math.exp(-((zm + 0.060) / 0.006) ** 2))
-            mento = math.exp(-(x / 0.022) ** 2) * math.exp(-((z + 0.078) / 0.0075) ** 2)
-            y -= u_lip * 0.0095 + l_lip * 0.0090
-            y += m_seam * 0.0072 + dimple * 0.0045 + mento * 0.0065
+            # Subtle cupid's bow on upper lip
+            cupid = math.exp(-((abs(x) - 0.0065) / 0.005) ** 2) * 0.0012
+            u_lip = math.exp(-(x / 0.024) ** 2) * math.exp(-((zm + 0.0545 - cupid) / 0.0052) ** 2)
+            l_lip = math.exp(-(x / 0.0205) ** 2) * math.exp(-((zm + 0.0658) / 0.0062) ** 2)
+            m_seam = math.exp(-(x / 0.0275) ** 2) * math.exp(-((zm + 0.0600) / 0.0022) ** 2)
+            dimple = (math.exp(-((abs(x) - 0.0275) / 0.005) ** 2)
+                      * math.exp(-((zm + 0.0600) / 0.0058) ** 2))
+            mento = math.exp(-(x / 0.022) ** 2) * math.exp(-((z + 0.078) / 0.0072) ** 2)
+            y -= u_lip * 0.0095 + l_lip * 0.0092
+            y += m_seam * 0.0060 + dimple * 0.0045 + mento * 0.0068
+            if iv == iv_mouth and abs(x) < 0.028:
+                # Gently tucked closed mouth seam (sits cleanly IN FRONT of UpperTeeth at y=-0.0825!)
+                seam_in = math.exp(-(x / 0.022) ** 2)
+                y += seam_in * 0.0018
+
+            # --- CLEAN ROW-ALIGNED ALMOND EYE SOCKETS & UPPER/LOWER EYELID RIMS ---
+            for sx in (-1, 1):
+                dx = x - sx * EYE_X
+                u_raw = dx / RX_AP
+                if abs(u_raw) > 1.48:
+                    continue
+                wx = smoothstep(1.42, 0.86, abs(u_raw))
+                inside_x = smoothstep(1.04, 0.84, abs(u_raw))
+                wrap_x = smoothstep(1.24, 0.70, abs(u_raw))
+                z_up, z_lo = almond_curves(u_raw, sx)
+
+                # Smoothly align eyelid edge loops to almond contour (ZERO sawtooth edges!)
+                if iv_eye_lo - 2 <= iv <= iv_eye_up + 3 and wx > 0.0:
+                    if iv == iv_eye_up + 3:
+                        zt = EYE_Z_LOCAL + z_up + 0.0078
+                    elif iv == iv_eye_up + 2:
+                        zt = EYE_Z_LOCAL + z_up + 0.0049
+                    elif iv == iv_eye_up + 1:
+                        zt = EYE_Z_LOCAL + z_up + 0.0023
+                    elif iv == iv_eye_up:
+                        zt = EYE_Z_LOCAL + z_up
+                    elif iv == iv_eye_lo:
+                        zt = EYE_Z_LOCAL + z_lo
+                    elif iv == iv_eye_lo - 1:
+                        zt = EYE_Z_LOCAL + z_lo - 0.0024
+                    elif iv == iv_eye_lo - 2:
+                        zt = EYE_Z_LOCAL + z_lo - 0.0052
+                    else:
+                        frac = (iv - iv_eye_lo) / float(iv_eye_up - iv_eye_lo)
+                        zt = EYE_Z_LOCAL + z_lo + (z_up - z_lo) * frac
+                    z = z * (1.0 - wx) + zt * wx
+
+                dz = z - EYE_Z_LOCAL
+                r_xz = math.hypot(dx, dz)
+
+                # Sculpt spherical eyelid wrap & recessed orbital interior!
+                if iv_eye_lo < iv < iv_eye_up and inside_x > 0.0:
+                    if iv == iv_eye_up - 1 or iv == iv_eye_lo + 1:
+                        # Inner eyelid margin thickness wall tucking neatly ~1.5 mm inside sclera!
+                        r_in = EYE_R - 0.0014
+                        y_in = EYE_Y_LOCAL - math.sqrt(max(0.0, r_in * r_in - min(r_xz * r_xz, r_in * r_in)))
+                        y = y * (1.0 - inside_x) + y_in * inside_x
+                    else:
+                        # Deep orbital socket behind eyeball (ZERO head skin cutting through eyeball!)
+                        y_back = EYE_Y_LOCAL + 0.0032
+                        y = y * (1.0 - inside_x) + y_back * inside_x
+                elif iv in (iv_eye_up, iv_eye_up + 1, iv_eye_up + 2) and wrap_x > 0.0:
+                    r_lid = EYE_R + 0.0022
+                    y_sph = EYE_Y_LOCAL - math.sqrt(max(0.00002, r_lid * r_lid - min(r_xz * r_xz, r_lid * r_lid * 0.94)))
+                    if iv == iv_eye_up:
+                        # Crisp sculpted upper lash rim
+                        y_t = y_sph - 0.0011
+                    elif iv == iv_eye_up + 1:
+                        # Soft full upper pretarsal lid
+                        y_t = y_sph - 0.0013
+                    else:
+                        # Subtle supratarsal upper eyelid crease fold!
+                        y_t = y_sph + 0.0012
+                    w_blend = wrap_x * (0.95 if iv <= iv_eye_up + 1 else 0.72)
+                    y = y * (1.0 - w_blend) + y_t * w_blend
+                elif iv in (iv_eye_lo, iv_eye_lo - 1, iv_eye_lo - 2) and wrap_x > 0.0:
+                    r_lid = EYE_R + 0.0019
+                    y_sph = EYE_Y_LOCAL - math.sqrt(max(0.00002, r_lid * r_lid - min(r_xz * r_xz, r_lid * r_lid * 0.94)))
+                    if iv == iv_eye_lo:
+                        # Delicate sculpted lower eyelid rim
+                        y_t = y_sph - 0.0008
+                    elif iv == iv_eye_lo - 1:
+                        y_t = y_sph - 0.0005
+                    else:
+                        # Subtle lower tear trough transition into cheek
+                        y_t = y_sph + 0.0011
+                    w_blend = wrap_x * (0.92 if iv >= iv_eye_lo - 1 else 0.58)
+                    y = y * (1.0 - w_blend) + y_t * w_blend
 
         v.co = Vector((x, y, z)) + head_center
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    n_head_verts = len(bm.verts)
     bm.to_mesh(h_mesh)
     bm.free()
     add_box_uv(h_obj, 4.5)
     set_smooth(h_obj)
     h_obj.data.materials.append(skin_mat)
 
-    def face_vc(co, normal):
-        lx, ly, lz = co.x - head_center.x, co.y - head_center.y, co.z - head_center.z
-        r, g, b = 1.0, 0.99, 0.98
-        # Soft visor brow shadow across upper forehead
-        if lz > 0.020 and ly < -0.02:
-            sh = 0.09 * smoothstep(0.020, 0.050, lz)
-            r -= sh; g -= sh; b -= sh
-        # Crisp soft AO under nose tip & nostrils
-        if ly < -0.075 and -0.044 < lz < -0.026 and abs(lx) < 0.022:
-            d = math.exp(-((lz + 0.036) / 0.0075) ** 2) * math.exp(-(lx / 0.016) ** 2)
-            r -= 0.16 * d; g -= 0.17 * d; b -= 0.17 * d
-        # Warm natural lip tone + crisp friendly closed smile crease!
-        smile_lift = (lx * lx) * 4.8
-        zm = lz - smile_lift
-        if ly < -0.065 and abs(lx) < 0.032:
-            lip_g = math.exp(-(lx / 0.023) ** 2) * math.exp(-((zm + 0.060) / 0.0085) ** 2)
-            seam_g = math.exp(-(lx / 0.026) ** 2) * math.exp(-((zm + 0.060) / 0.0030) ** 2)
-            r -= 0.06 * lip_g + 0.28 * seam_g
-            g -= 0.16 * lip_g + 0.32 * seam_g
-            b -= 0.16 * lip_g + 0.32 * seam_g
-        # Sun-kissed cheeks & nose bridge warmth
-        if ly < -0.055:
-            for cx_c in (-0.044, 0.044):
-                chk = math.exp(-((lx - cx_c) / 0.024) ** 2) * math.exp(-((lz + 0.015) / 0.020) ** 2)
-                g -= 0.042 * chk
-                b -= 0.052 * chk
-        # Under-jaw shadow
-        if lz < -0.080 and normal.z < -0.22:
-            ush = 0.14 * (-normal.z)
-            r -= ush; g -= ush; b -= ush
-        return (clamp(r, 0.65, 1.0), clamp(g, 0.62, 1.0), clamp(b, 0.60, 1.0), 1.0)
+    # Richer Skin Crease AO on HeadMesh (eye sockets, upper lash line, nose, mouth interior, chin, jaw!)
+    def paint_head_vc(obj):
+        me = obj.data
+        if "Col" in me.color_attributes:
+            me.color_attributes.remove(me.color_attributes["Col"])
+        ca = me.color_attributes.new(name="Col", type='BYTE_COLOR', domain='CORNER')
+        v_cols = []
+        for vi, vert in enumerate(me.vertices):
+            co, normal = vert.co, vert.normal
+            lx, ly, lz = co.x - head_center.x, co.y - head_center.y, co.z - head_center.z
+            iv, _ = vert_grid_info.get(vi, (-1, -1))
+            r, g, b = 1.0, 0.99, 0.98
 
-    paint_vertex_colors(h_obj, face_vc)
+            # Soft cap visor brow shadow across upper forehead
+            if lz > 0.015 and ly < -0.02:
+                sh = 0.11 * smoothstep(0.015, 0.052, lz)
+                r -= sh; g -= sh * 1.04; b -= sh * 1.08
 
-    # Detailed sculpted ears joined cleanly with HeadCranium!
+            # Eye socket orbital AO, supratarsal crease, inner canthus & crisp dark lash line!
+            if ly < -0.045 and -0.020 < lz < 0.028:
+                for sx in (-1, 1):
+                    dx = lx - sx * EYE_X
+                    dz = lz - EYE_Z_LOCAL
+                    u_raw = dx / RX_AP
+                    if abs(u_raw) < 1.55:
+                        # Deep orbital bowl shadow under brow
+                        orb_ao = math.exp(-(dx / 0.020) ** 2) * math.exp(-((dz - 0.004) / 0.013) ** 2)
+                        r -= 0.09 * orb_ao; g -= 0.12 * orb_ao; b -= 0.14 * orb_ao
+                        # Inner canthus tear-duct pocket shadow near nose bridge
+                        in_can = math.exp(-((dx + sx * 0.013) / 0.0075) ** 2) * math.exp(-(dz / 0.008) ** 2)
+                        r -= 0.11 * in_can; g -= 0.14 * in_can; b -= 0.15 * in_can
+                        # Crisp upper eyelash rim & supratarsal crease!
+                        inside_x = smoothstep(1.12, 0.72, abs(u_raw))
+                        if iv == iv_eye_up and inside_x > 0.0:
+                            r -= 0.44 * inside_x; g -= 0.48 * inside_x; b -= 0.50 * inside_x
+                        elif iv == iv_eye_up + 2 and inside_x > 0.0:
+                            r -= 0.13 * inside_x; g -= 0.16 * inside_x; b -= 0.17 * inside_x
+                        elif iv == iv_eye_lo and inside_x > 0.0:
+                            r -= 0.17 * inside_x; g -= 0.20 * inside_x; b -= 0.21 * inside_x
+                        elif iv_eye_lo < iv < iv_eye_up and inside_x > 0.0:
+                            # Dark warm orbital interior behind eyeball
+                            r -= 0.42 * inside_x; g -= 0.46 * inside_x; b -= 0.48 * inside_x
+
+            # Crisp warm AO under nose tip, nostrils & philtrum!
+            if ly < -0.070 and -0.048 < lz < -0.024 and abs(lx) < 0.026:
+                d_no = math.exp(-((lz + 0.036) / 0.0075) ** 2) * math.exp(-(lx / 0.017) ** 2)
+                r -= 0.20 * d_no; g -= 0.23 * d_no; b -= 0.25 * d_no
+                # Nostril wing side creases
+                for nx in (-0.014, 0.014):
+                    al_cr = math.exp(-((lx - nx) / 0.0045) ** 2) * math.exp(-((lz + 0.031) / 0.0065) ** 2)
+                    r -= 0.12 * al_cr; g -= 0.15 * al_cr; b -= 0.16 * al_cr
+
+            # Warm natural lip tone + deep shadowed mouth interior seam (looks great open OR closed!)
+            smile_lift = (lx * lx) * 4.8
+            zm = lz - smile_lift
+            if ly < -0.060 and abs(lx) < 0.034:
+                lip_g = math.exp(-(lx / 0.0235) ** 2) * math.exp(-((zm + 0.060) / 0.0085) ** 2)
+                seam_g = math.exp(-(lx / 0.0265) ** 2) * math.exp(-((zm + 0.060) / 0.0028) ** 2)
+                r -= 0.06 * lip_g + 0.28 * seam_g
+                g -= 0.17 * lip_g + 0.34 * seam_g
+                b -= 0.18 * lip_g + 0.35 * seam_g
+                if iv == iv_mouth and abs(lx) < 0.029:
+                    # Deep dark warm oral cavity shadow for CheerGrin & SuspenseOh!
+                    cav = smoothstep(0.029, 0.014, abs(lx))
+                    r = r * (1.0 - 0.68 * cav)
+                    g = g * (1.0 - 0.80 * cav)
+                    b = b * (1.0 - 0.82 * cav)
+
+            # Mentolabial dip under lower lip
+            if ly < -0.068 and -0.088 < lz < -0.068 and abs(lx) < 0.026:
+                mc = math.exp(-(lx / 0.020) ** 2) * math.exp(-((lz + 0.077) / 0.0065) ** 2)
+                r -= 0.10 * mc; g -= 0.13 * mc; b -= 0.14 * mc
+
+            # Sun-kissed cheekbones & nose bridge warmth
+            if ly < -0.055:
+                for cx_c in (-0.044, 0.044):
+                    chk = math.exp(-((lx - cx_c) / 0.024) ** 2) * math.exp(-((lz + 0.015) / 0.020) ** 2)
+                    g -= 0.045 * chk
+                    b -= 0.056 * chk
+
+            # Deep under-jaw / submental crease shadow
+            if lz < -0.078 and normal.z < -0.18:
+                ush = 0.19 * (-normal.z)
+                r -= ush; g -= ush * 1.08; b -= ush * 1.12
+
+            v_cols.append((clamp(r, 0.18, 1.0), clamp(g, 0.10, 1.0), clamp(b, 0.10, 1.0), 1.0))
+
+        for poly in me.polygons:
+            for li in poly.loop_indices:
+                ca.data[li].color = v_cols[me.loops[li].vertex_index]
+
+    paint_head_vc(h_obj)
+
+    # Detailed sculpted ears with deeper concha AO joined cleanly into HeadMesh BEFORE adding shape keys!
     ear_parts = []
     for sx in (-1, 1):
         e_mesh = bpy.data.meshes.new(f"Ear_{sx}")
@@ -1453,7 +1732,7 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
             ez *= 1.18
             if sx * ex > 0.001 and ey < 0.005 and abs(ez) < 0.016:
                 dip = math.exp(-(ez / 0.011) ** 2) * math.exp(-((ey + 0.003) / 0.008) ** 2)
-                ex -= sx * dip * 0.0068
+                ex -= sx * dip * 0.0074
             v.co = Vector((ex, ey, ez))
         mat_e = (Matrix.Translation(Vector((sx * 0.083, 0.006, 1.610)))
                  @ Euler((0.12, 0.0, sx * 0.24), 'XYZ').to_matrix().to_4x4())
@@ -1464,32 +1743,376 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
         add_box_uv(e_obj, 8.0)
         set_smooth(e_obj)
         e_obj.data.materials.append(skin_mat)
-        paint_vertex_colors(e_obj, lambda co, n, _sx=sx: (
-            clamp(0.95 - (0.11 if _sx * co.x < 0.084 else 0.0), 0.78, 1.0),
-            clamp(0.91 - (0.12 if _sx * co.x < 0.084 else 0.0), 0.74, 1.0),
-            clamp(0.89 - (0.12 if _sx * co.x < 0.084 else 0.0), 0.72, 1.0),
-            1.0,
-        ))
+
+        def ear_vc(co, n, _sx=sx):
+            # Deep ear concha bowl & behind-ear attachment crease AO!
+            lx_e = _sx * co.x - 0.083
+            ly_e = co.y - 0.006
+            lz_e = co.z - 1.610
+            concha = math.exp(-(lz_e / 0.012) ** 2) * math.exp(-((ly_e + 0.003) / 0.008) ** 2) * smoothstep(0.006, -0.002, lx_e)
+            attach = smoothstep(0.004, -0.004, lx_e)
+            ao = 0.96 - 0.22 * concha - 0.14 * attach
+            return (clamp(ao, 0.64, 1.0), clamp(ao - 0.03, 0.60, 1.0), clamp(ao - 0.05, 0.58, 1.0), 1.0)
+
+        paint_vertex_colors(e_obj, ear_vc)
         ear_parts.append(e_obj)
 
     join_objects(h_obj, ear_parts)
+
+    # --- 4 GLTF FACIAL SHAPE KEYS ON `HeadMesh` (Basis, Blink, CheerGrin, FocusSquint, SuspenseOh) ---
+    # Exact base vertex count (no Subsurf modifier), ears remain at indices >= n_head_verts untouched!
+    sk_basis = h_obj.shape_key_add(name="Basis", from_mix=False)
+    sk_blink = h_obj.shape_key_add(name="Blink", from_mix=False)
+    sk_cheer = h_obj.shape_key_add(name="CheerGrin", from_mix=False)
+    sk_focus = h_obj.shape_key_add(name="FocusSquint", from_mix=False)
+    sk_oh = h_obj.shape_key_add(name="SuspenseOh", from_mix=False)
+    for sk in (sk_blink, sk_cheer, sk_focus, sk_oh):
+        sk.value = 0.0
+
+    for vi in range(n_head_verts):
+        base_co = sk_basis.data[vi].co.copy()
+        lx, ly, lz = base_co.x - head_center.x, base_co.y - head_center.y, base_co.z - head_center.z
+        iv, _ = vert_grid_info.get(vi, (-1, -1))
+
+        # Only deform front hemisphere vertices
+        if ly >= -0.018:
+            continue
+
+        # ------------------------------------------------------------------
+        # 1. `Blink`: Upper eyelid sweeps cleanly ~100% closed over eyeballs
+        #    on spherical clearance radius R = EYE_R + 0.0033 (ZERO poke-through!)
+        # ------------------------------------------------------------------
+        bx, by, bz = lx, ly, lz
+        for sx in (-1, 1):
+            dx = lx - sx * EYE_X
+            u_raw = dx / RX_AP
+            if abs(u_raw) > 1.32:
+                continue
+            m_x = smoothstep(1.28, 0.78, abs(u_raw))
+            if m_x <= 0.0:
+                continue
+            z_up, z_lo = almond_curves(u_raw, sx)
+            z_meet = EYE_Z_LOCAL + z_lo + 0.0002
+            r_blink = EYE_R + 0.0034
+
+            if iv == iv_eye_up:
+                bz = lz * (1.0 - m_x) + z_meet * m_x
+                r_xz = math.hypot(dx, bz - EYE_Z_LOCAL)
+                y_cl = EYE_Y_LOCAL - math.sqrt(max(0.00002, r_blink * r_blink - min(r_xz * r_xz, r_blink * r_blink * 0.94)))
+                by = min(by, ly * (1.0 - m_x) + y_cl * m_x)
+            elif iv == iv_eye_up - 1:
+                # Inner underside lip of upper lid follows down safely inside sclera
+                bz = lz * (1.0 - m_x) + (z_meet + 0.0001) * m_x
+                by = ly * (1.0 - m_x) + (EYE_Y_LOCAL - 0.0080) * m_x
+            elif iv == iv_eye_up + 1:
+                zt = z_meet + 0.0034
+                bz = lz * (1.0 - m_x * 0.94) + zt * (m_x * 0.94)
+                r_xz = math.hypot(dx, bz - EYE_Z_LOCAL)
+                y_cl = EYE_Y_LOCAL - math.sqrt(max(0.00002, (r_blink - 0.0002) ** 2 - min(r_xz * r_xz, (r_blink - 0.0002) ** 2 * 0.94)))
+                by = min(by, ly * (1.0 - m_x) + y_cl * m_x)
+            elif iv == iv_eye_up + 2:
+                zt = z_meet + 0.0072
+                bz = lz * (1.0 - m_x * 0.76) + zt * (m_x * 0.76)
+                r_xz = math.hypot(dx, bz - EYE_Z_LOCAL)
+                y_cl = EYE_Y_LOCAL - math.sqrt(max(0.00002, (r_blink - 0.0004) ** 2 - min(r_xz * r_xz, (r_blink - 0.0004) ** 2 * 0.94)))
+                by = min(by, ly * (1.0 - m_x * 0.85) + y_cl * (m_x * 0.85))
+            elif iv == iv_eye_up + 3:
+                zt = z_meet + 0.0114
+                bz = lz * (1.0 - m_x * 0.40) + zt * (m_x * 0.40)
+            elif iv == iv_eye_lo:
+                bz = lz + 0.0010 * m_x
+                r_xz = math.hypot(dx, bz - EYE_Z_LOCAL)
+                y_cl = EYE_Y_LOCAL - math.sqrt(max(0.00002, (EYE_R + 0.0029) ** 2 - min(r_xz * r_xz, (EYE_R + 0.0029) ** 2 * 0.94)))
+                by = min(by, ly * (1.0 - m_x * 0.75) + y_cl * (m_x * 0.75))
+        sk_blink.data[vi].co = Vector((bx, by, bz)) + head_center
+
+        # ------------------------------------------------------------------
+        # 2. `CheerGrin`: Wide joyful grin + lifted cheeks + smiling lower lids
+        #    + parted lips revealing subtle warm ivory UpperTeeth!
+        # ------------------------------------------------------------------
+        cx, cy, cz = lx, ly, lz
+        # Mouth corners pull wide, up & wrap around cheek curve
+        m_env = math.exp(-(lx / 0.040) ** 2) * math.exp(-((lz + 0.059) / 0.022) ** 2)
+        corner_g = math.exp(-((abs(lx) - 0.027) / 0.014) ** 2) * math.exp(-((lz + 0.058) / 0.016) ** 2)
+        if m_env > 1e-4 or corner_g > 1e-4:
+            cx += math.copysign(0.0052 * corner_g + 0.0020 * m_env * clamp(abs(lx) / 0.024, 0.0, 1.0), lx if abs(lx) > 1e-5 else 1.0)
+            cz += 0.0078 * corner_g
+            cy += 0.0044 * corner_g  # wrap smile corners naturally around face curve
+            # Part lips cleanly into a beaming celebration grin!
+            lip_x = math.exp(-(lx / 0.024) ** 2)
+            if iv >= iv_mouth + 1:
+                u_lift = lip_x * math.exp(-((lz + 0.055) / 0.009) ** 2)
+                cz += 0.0046 * u_lift
+                cy -= 0.0016 * u_lift
+            elif iv == iv_mouth:
+                # Push inner mouth seam cleanly behind UpperTeeth!
+                cy += 0.0140 * smoothstep(0.032, 0.010, abs(lx))
+                cz += 0.0012 * corner_g
+            else:
+                l_drop = lip_x * math.exp(-((lz + 0.065) / 0.012) ** 2)
+                cz -= 0.0068 * l_drop
+                cy += 0.0018 * l_drop
+            # Subtle jaw follow-through below lower lip
+            if lz < -0.070:
+                jaw_g = math.exp(-(lx / 0.034) ** 2) * smoothstep(-0.070, -0.098, lz)
+                cz -= 0.0024 * jaw_g
+
+        # Lifted zygomatic cheeks (classic authentic happy grin!)
+        for sx in (-1, 1):
+            chk = math.exp(-((lx - sx * 0.044) / 0.022) ** 2) * math.exp(-((lz + 0.018) / 0.019) ** 2)
+            cz += 0.0046 * chk
+            cy -= 0.0034 * chk
+            cx += sx * 0.0018 * chk
+            # Gentle Duchenne smile lift on lower eyelid!
+            dx = lx - sx * EYE_X
+            u_raw = dx / RX_AP
+            if abs(u_raw) < 1.15 and iv in (iv_eye_lo, iv_eye_lo - 1):
+                sm_w = smoothstep(1.15, 0.35, abs(u_raw)) * (1.0 if iv == iv_eye_lo else 0.72)
+                cz += 0.0017 * sm_w
+                r_xz = math.hypot(dx, cz - EYE_Z_LOCAL)
+                y_safe = EYE_Y_LOCAL - math.sqrt(max(0.00002, (EYE_R + 0.0024) ** 2 - min(r_xz * r_xz, (EYE_R + 0.0024) ** 2 * 0.94)))
+                cy = min(cy, y_safe)
+        sk_cheer.data[vi].co = Vector((cx, cy, cz)) + head_center
+
+        # ------------------------------------------------------------------
+        # 3. `FocusSquint`: Narrowed upper & lower eyelids + lowered inner brow
+        #    for determined board-aiming focus (zero eyebrow or cornea clipping!)
+        # ------------------------------------------------------------------
+        fx, fy, fz = lx, ly, lz
+        for sx in (-1, 1):
+            dx = lx - sx * EYE_X
+            u_raw = dx / RX_AP
+            if abs(u_raw) < 1.25:
+                m_x = smoothstep(1.20, 0.35, abs(u_raw))
+                r_sq = EYE_R + 0.0027
+                if iv == iv_eye_up:
+                    fz -= 0.0023 * m_x
+                    r_xz = math.hypot(dx, fz - EYE_Z_LOCAL)
+                    fy = min(fy, EYE_Y_LOCAL - math.sqrt(max(0.00002, r_sq * r_sq - min(r_xz * r_xz, r_sq * r_sq * 0.94))))
+                elif iv == iv_eye_up - 1:
+                    fz -= 0.0021 * m_x
+                elif iv == iv_eye_up + 1:
+                    fz -= 0.0019 * m_x
+                elif iv == iv_eye_up + 2:
+                    fz -= 0.0013 * m_x
+                elif iv == iv_eye_lo:
+                    fz += 0.0022 * m_x
+                    r_xz = math.hypot(dx, fz - EYE_Z_LOCAL)
+                    fy = min(fy, EYE_Y_LOCAL - math.sqrt(max(0.00002, (EYE_R + 0.0025) ** 2 - min(r_xz * r_xz, (EYE_R + 0.0025) ** 2 * 0.94))))
+                elif iv == iv_eye_lo - 1:
+                    fz += 0.0016 * m_x
+                elif iv == iv_eye_lo + 1:
+                    fz += 0.0018 * m_x
+        # Subtle furrowed inner brow / glabella (stays cleanly behind HairAndBrows eyebrows!)
+        glab = math.exp(-(lx / 0.032) ** 2) * math.exp(-((lz - 0.022) / 0.011) ** 2)
+        if glab > 1e-4:
+            fz -= 0.0024 * glab
+            fx -= math.copysign(0.0014 * glab * clamp(abs(lx) / 0.018, 0.0, 1.0), lx if abs(lx) > 1e-5 else 1.0)
+        # Slightly leveled, determined pressed lips
+        det_m = math.exp(-(lx / 0.030) ** 2) * math.exp(-((lz + 0.060) / 0.011) ** 2)
+        if det_m > 1e-4:
+            fz -= 0.0016 * det_m * clamp(abs(lx) / 0.022, 0.0, 1.0)
+            fy += 0.0012 * det_m
+        sk_focus.data[vi].co = Vector((fx, fy, fz)) + head_center
+
+        # ------------------------------------------------------------------
+        # 4. `SuspenseOh`: Alert raised inner brows + expressive open "O" mouth
+        #    for Do-Re-Mi Watch rim rattles!
+        # ------------------------------------------------------------------
+        ox, oy, oz = lx, ly, lz
+        # Alert slight upper lid widen + raised inner brows
+        for sx in (-1, 1):
+            dx = lx - sx * EYE_X
+            u_raw = dx / RX_AP
+            if abs(u_raw) < 1.18 and iv in (iv_eye_up, iv_eye_up + 1, iv_eye_up + 2):
+                m_x = smoothstep(1.15, 0.35, abs(u_raw))
+                w_row = 1.0 if iv == iv_eye_up else (0.75 if iv == iv_eye_up + 1 else 0.45)
+                oz += 0.0015 * m_x * w_row
+                r_xz = math.hypot(dx, oz - EYE_Z_LOCAL)
+                oy = min(oy, EYE_Y_LOCAL - math.sqrt(max(0.00002, (EYE_R + 0.0023) ** 2 - min(r_xz * r_xz, (EYE_R + 0.0023) ** 2 * 0.94))))
+        in_brow = math.exp(-(lx / 0.034) ** 2) * math.exp(-((lz - 0.025) / 0.012) ** 2)
+        oz += 0.0032 * in_brow
+
+        # Expressive pursed open "O" mouth + subtle jaw drop!
+        o_env = math.exp(-(lx / 0.036) ** 2) * math.exp(-((lz + 0.062) / 0.025) ** 2)
+        if o_env > 1e-4:
+            # Purse mouth corners tightly inward horizontally into clean round "O" oval!
+            ox *= (1.0 - 0.38 * o_env)
+            lip_ring = math.exp(-(lx / 0.019) ** 2)
+            if iv >= iv_mouth + 1:
+                u_o = lip_ring * math.exp(-((lz + 0.055) / 0.0085) ** 2)
+                oz += 0.0028 * u_o
+                oy -= 0.0056 * u_o
+            elif iv == iv_mouth:
+                # Deep recessed dark "O" interior cavity!
+                cav_o = smoothstep(0.028, 0.006, abs(lx))
+                oy += 0.0135 * cav_o
+                oz -= 0.0030 * cav_o
+            else:
+                l_o = lip_ring * math.exp(-((lz + 0.066) / 0.014) ** 2)
+                oz -= 0.0108 * l_o
+                oy -= 0.0044 * l_o * smoothstep(-0.076, -0.062, lz)
+        # Matching subtle chin / lower mandible drop for natural open "O" jaw!
+        if lz < -0.072:
+            j_o = math.exp(-(lx / 0.038) ** 2) * smoothstep(-0.072, -0.102, lz)
+            oz -= 0.0056 * j_o
+            oy += 0.0020 * j_o
+        sk_oh.data[vi].co = Vector((ox, oy, oz)) + head_center
+
     assign_weights(h_obj, arm_obj, lambda co: {"HeadPivot": 1.0})
 
-    # --- LAYERED HAIR + EXPRESSIVE EYEBROWS (Joined cleanly into 1 Hair mesh!) ---
+    # --- SUBTLE IVORY UPPER TEETH ARCH (Hidden cleanly behind Basis mouth seam, gleams in CheerGrin!) ---
+    t_mesh = bpy.data.meshes.new("UpperTeeth")
+    t_obj = bpy.data.objects.new("UpperTeeth", t_mesh)
+    bpy.context.collection.objects.link(t_obj)
+    bm_t = bmesh.new()
+    n_tw = 12
+    tw_front_top, tw_front_bot, tw_back_top, tw_back_bot = [], [], [], []
+    for k in range(n_tw):
+        u = (k / (n_tw - 1)) * 2.0 - 1.0
+        tx = u * 0.0195
+        # Tucked cleanly behind Basis seam (-0.085), reveals naturally in CheerGrin, discreet in SuspenseOh!
+        ty_f = -0.0802 + (tx * tx) * 9.5
+        tz_t = -0.0510 + (tx * tx) * 4.0
+        tz_b = -0.0578 + (tx * tx) * 4.8
+        tw_front_top.append(bm_t.verts.new(Vector((tx, ty_f, tz_t)) + head_center))
+        tw_front_bot.append(bm_t.verts.new(Vector((tx, ty_f + 0.0006, tz_b)) + head_center))
+        tw_back_top.append(bm_t.verts.new(Vector((tx, ty_f + 0.0045, tz_t)) + head_center))
+        tw_back_bot.append(bm_t.verts.new(Vector((tx, ty_f + 0.0045, tz_b)) + head_center))
+    for k in range(n_tw - 1):
+        bm_t.faces.new((tw_front_bot[k], tw_front_bot[k + 1], tw_front_top[k + 1], tw_front_top[k]))
+        bm_t.faces.new((tw_back_top[k], tw_back_top[k + 1], tw_back_bot[k + 1], tw_back_bot[k]))
+        bm_t.faces.new((tw_front_top[k], tw_front_top[k + 1], tw_back_top[k + 1], tw_back_top[k]))
+        bm_t.faces.new((tw_back_bot[k], tw_back_bot[k + 1], tw_front_bot[k + 1], tw_front_bot[k]))
+    bm_t.faces.new((tw_back_bot[0], tw_front_bot[0], tw_front_top[0], tw_back_top[0]))
+    bm_t.faces.new((tw_front_bot[-1], tw_back_bot[-1], tw_back_top[-1], tw_front_top[-1]))
+    bmesh.ops.recalc_face_normals(bm_t, faces=bm_t.faces)
+    bm_t.to_mesh(t_mesh)
+    bm_t.free()
+    set_smooth(t_obj)
+    t_obj.data.materials.append(teeth_mat)
+    assign_weights(t_obj, arm_obj, lambda co: {"HeadPivot": 1.0})
+
+    # ==========================================================================
+    # SCULPTED WET CLEARCOAT EYEBALLS (`EyesMesh`) WEIGHTED TO LeftEyePivot /
+    # RightEyePivot (Sclera + Radial Textured Iris + Deep Pupil + Cornea Bulge!)
+    # ==========================================================================
+    eye_objs = []
+    # Concentric polar angles from optical forward axis (-Y):
+    #   0..13.5 deg: deep black pupil
+    #   13.5..30.5 deg: rich radial iris + dark limbal ring
+    #   30.5..135 deg: glossy off-white sclera
+    eye_lat_deg = [6.0, 12.2, 13.6, 17.5, 22.5, 27.2, 30.6, 35.0, 46.0, 62.0, 82.0, 106.0, 132.0]
+    n_eseg = 28
+
+    for sx, bname in ((1, "LeftEyePivot"), (-1, "RightEyePivot")):
+        ec = Vector(JOINTS[bname])
+        e_mesh = bpy.data.meshes.new(f"Eye_{bname}")
+        e_obj = bpy.data.objects.new(f"Eye_{bname}", e_mesh)
+        bpy.context.collection.objects.link(e_obj)
+        e_obj.data.materials.append(eye_sclera_mat)  # slot 0
+        e_obj.data.materials.append(eye_iris_mat)    # slot 1
+        e_obj.data.materials.append(eye_pupil_mat)   # slot 2
+
+        bm_e = bmesh.new()
+
+        def eye_pt(th_deg, az_rad):
+            th = math.radians(th_deg)
+            # Subtle glossy wet cornea dome bulge over front 0..31 deg catches crisp catchlights!
+            cornea = 0.00105 * (math.cos((th_deg / 31.0) * math.pi * 0.5) ** 1.6) if th_deg < 31.0 else 0.0
+            rad = EYE_R + cornea
+            s_t, c_t = math.sin(th), math.cos(th)
+            return ec + Vector((math.cos(az_rad) * s_t * rad, -c_t * rad, math.sin(az_rad) * s_t * rad))
+
+        v_front = bm_e.verts.new(eye_pt(0.0, 0.0))
+        e_rings = []
+        for th_d in eye_lat_deg:
+            e_rings.append([bm_e.verts.new(eye_pt(th_d, (k / n_eseg) * math.tau)) for k in range(n_eseg)])
+        v_back = bm_e.verts.new(ec + Vector((0.0, EYE_R * 0.85, 0.0)))
+
+        # Front pupil cap
+        for k in range(n_eseg):
+            kn = (k + 1) % n_eseg
+            bm_e.faces.new((v_front, e_rings[0][k], e_rings[0][kn])).material_index = 2
+
+        for ri in range(len(e_rings) - 1):
+            th_mid = 0.5 * (eye_lat_deg[ri] + eye_lat_deg[ri + 1])
+            if th_mid < 13.5:
+                ms = 2  # EyePupilMat
+            elif th_mid < 30.5:
+                ms = 1  # EyeIrisMat
+            else:
+                ms = 0  # EyeScleraMat
+            for k in range(n_eseg):
+                kn = (k + 1) % n_eseg
+                bm_e.faces.new((e_rings[ri][k], e_rings[ri + 1][k], e_rings[ri + 1][kn], e_rings[ri][kn])).material_index = ms
+
+        for k in range(n_eseg):
+            kn = (k + 1) % n_eseg
+            bm_e.faces.new((e_rings[-1][k], v_back, e_rings[-1][kn])).material_index = 0
+
+        bmesh.ops.recalc_face_normals(bm_e, faces=bm_e.faces)
+        bm_e.to_mesh(e_mesh)
+        bm_e.free()
+        add_box_uv(e_obj, 12.0)
+        set_smooth(e_obj)
+
+        # Paint lifelike iris radial stroma fibers + dark limbal ring + soft shaded sclera edges!
+        def eye_vc(co, n, _ec=ec):
+            d = co - _ec
+            r_len = max(1e-6, d.length)
+            th_deg = math.degrees(math.acos(clamp(-d.y / r_len, -1.0, 1.0)))
+            az = math.atan2(d.z, d.x)
+            if th_deg < 13.4:
+                return (1.0, 1.0, 1.0, 1.0)
+            elif th_deg < 30.8:
+                # Radial iris texture: warm golden inner collarette + fibrous streaks + dark limbal ring!
+                fibers = (math.sin(az * 17.0) * 0.5 + math.cos(az * 29.0 + 0.7) * 0.35 + math.sin(az * 7.0) * 0.15)
+                collarette = math.exp(-((th_deg - 16.8) / 3.4) ** 2)
+                limbal = smoothstep(25.2, 30.2, th_deg)
+                top_sh = smoothstep(0.002, 0.008, d.z) * 0.18
+                base_v = 0.86 + fibers * 0.12 + collarette * 0.14 - limbal * 0.44 - top_sh
+                return (
+                    clamp(base_v + collarette * 0.08, 0.30, 1.0),
+                    clamp(base_v + collarette * 0.03, 0.30, 1.0),
+                    clamp(base_v - collarette * 0.04, 0.28, 1.0),
+                    1.0,
+                )
+            else:
+                # Crisp off-white front sclera softening subtly under upper eyelid & toward back corners
+                lid_sh = smoothstep(0.002, 0.009, d.z) * 0.12
+                rear_sh = smoothstep(38.0, 72.0, th_deg) * 0.14
+                r_s = 0.99 - lid_sh - rear_sh * 0.75
+                g_s = 0.98 - lid_sh * 1.05 - rear_sh * 1.05
+                b_s = 0.97 - lid_sh * 1.08 - rear_sh * 1.12
+                return (clamp(r_s, 0.72, 1.0), clamp(g_s, 0.68, 1.0), clamp(b_s, 0.66, 1.0), 1.0)
+
+        paint_vertex_colors(e_obj, eye_vc)
+        eye_objs.append(e_obj)
+
+    eyes_mesh = join_objects(eye_objs[0], eye_objs[1:])
+    eyes_mesh.name = "EyesMesh"
+    eyes_mesh.data.name = "EyesMesh"
+    assign_weights(eyes_mesh, arm_obj, lambda co: {"LeftEyePivot": 1.0} if co.x >= 0.0 else {"RightEyePivot": 1.0})
+
+    # ==========================================================================
+    # LAYERED SCULPTED HAIR CLUMPS (14 OVERLAPPING STRANDS TUCKED UP UNDER CAP)
+    # + EXPRESSIVE EYEBROWS (`HairAndBrows`, weighted 100% to HeadPivot!)
+    # ==========================================================================
     hair_rings = [
-        oval_ring(0.0, 0.028, 1.542, 0.064, 0.056, segs=24),
-        oval_ring(0.0, 0.022, 1.574, 0.079, 0.077, segs=24),
-        oval_ring(0.0, 0.012, 1.612, 0.088, 0.093, segs=24),
-        oval_ring(0.0, 0.002, 1.644, 0.090, 0.099, segs=24),
-        oval_ring(0.0, -0.002, 1.662, 0.085, 0.095, segs=24),
+        oval_ring(0.0, 0.026, 1.548, 0.058, 0.052, segs=24),
+        oval_ring(0.0, 0.022, 1.576, 0.075, 0.074, segs=24),
+        oval_ring(0.0, 0.012, 1.612, 0.085, 0.090, segs=24),
+        oval_ring(0.0, 0.002, 1.644, 0.088, 0.097, segs=24),
+        oval_ring(0.0, -0.002, 1.662, 0.083, 0.093, segs=24),
     ]
     for ri, ring in enumerate(hair_rings):
         new_r = []
         for si, (hx, hy, hz) in enumerate(ring):
             if hy > -0.015:
                 ang = (si / 24) * math.tau
-                tuft = (math.sin(ang * 9.0 + ri * 0.7) * 0.0028
-                        + math.cos(ang * 15.0 - ri * 1.1) * 0.0016) * (0.4 + 0.6 * (ri in (1, 2)))
+                tuft = (math.sin(ang * 9.0 + ri * 0.7) * 0.0020
+                        + math.cos(ang * 15.0 - ri * 1.1) * 0.0012) * (0.4 + 0.6 * (ri in (1, 2)))
                 hx += math.cos(ang) * tuft
                 hy += math.sin(ang) * tuft
             new_r.append((hx, hy, hz))
@@ -1500,36 +2123,197 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
         if v.co.y < -0.025 and v.co.z < 1.642:
             v.co.y = max(v.co.y, -0.025 + abs(v.co.x) * 0.35)
 
+    def make_hair_clump(cname, ctrl_pts, widths, thicks):
+        """Builds a sculpted layered ribbon-lock hair clump tucked smoothly up under the cap rim."""
+        c_rings = []
+        n_c = len(ctrl_pts)
+        for ci, cp in enumerate(ctrl_pts):
+            p = Vector(cp)
+            if ci == 0:
+                tang = (Vector(ctrl_pts[1]) - p).normalized()
+            elif ci == n_c - 1:
+                tang = (p - Vector(ctrl_pts[ci - 1])).normalized()
+            else:
+                tang = (Vector(ctrl_pts[ci + 1]) - Vector(ctrl_pts[ci - 1])).normalized()
+            out_r = Vector((p.x, p.y - 0.004, (p.z - 1.620) * 0.22))
+            out_r = (out_r - tang * out_r.dot(tang))
+            if out_r.length < 1e-5:
+                out_r = Vector((0.0, 1.0, 0.0))
+            out_r.normalize()
+            side_v = tang.cross(out_r).normalized()
+            hw = widths[ci]
+            ht = thicks[ci]
+            # Sleek flattened layered hair ribbon profile (crisp soft catchlight crest, zero sausage look!)
+            prof = [
+                ( 1.00, -0.15),
+                ( 0.50,  0.76),
+                ( 0.00,  1.05),
+                (-0.50,  0.76),
+                (-1.00, -0.15),
+                ( 0.00, -0.55),
+            ]
+            c_rings.append([p + side_v * (su * hw) + out_r * (so * ht) for su, so in prof])
+        return create_loft(cname, c_rings, cap_start=True, cap_end=True, subsurf=1,
+                           mat=hair_mat, uv_scale=8.0)
+
     hair_extras = []
+
+    # Clumps #1-#6: Temple sweeps, Over-ear arches & Post-ear locks (ALL roots tucked up INSIDE cap >= 1.656!)
     for sx in (-1, 1):
-        # Tapered sideburns
+        # Tapered sideburn hugging cheek in front of ear
         sb_rings = [
-            oval_ring(sx * 0.079, -0.016, 1.644, 0.007, 0.013, segs=10),
-            oval_ring(sx * 0.081, -0.018, 1.620, 0.006, 0.012, segs=10),
-            oval_ring(sx * 0.079, -0.016, 1.596, 0.004, 0.009, segs=10),
+            oval_ring(sx * 0.079, -0.014, 1.652, 0.0065, 0.013, segs=10),
+            oval_ring(sx * 0.080, -0.016, 1.622, 0.0055, 0.0115, segs=10),
+            oval_ring(sx * 0.078, -0.014, 1.594, 0.0032, 0.0075, segs=10),
         ]
         hair_extras.append(create_loft(f"Sideburn_{sx}", sb_rings, cap_start=True, cap_end=True,
                                        subsurf=1, mat=hair_mat, uv_scale=8.0))
-        # Sculpted eyebrows sitting cleanly BELOW the cap brim, peeking just above Wayfarers!
+        # Clump #1/#2: Snug temple lock emerging smoothly from inside cap & sweeping into sideburn!
+        hair_extras.append(make_hair_clump(
+            f"HairClump_Temple_{sx}",
+            [
+                (sx * 0.078, -0.036, 1.658),
+                (sx * 0.081, -0.032, 1.640),
+                (sx * 0.081, -0.025, 1.620),
+                (sx * 0.080, -0.018, 1.602),
+                (sx * 0.078, -0.014, 1.590),
+            ],
+            widths=[0.013, 0.012, 0.0095, 0.0062, 0.0022],
+            thicks=[0.0035, 0.0044, 0.0040, 0.0030, 0.0014],
+        ))
+        # Clump #3/#4: Layered over-ear lock sweeping gracefully from under cap behind ear helix!
+        hair_extras.append(make_hair_clump(
+            f"HairClump_OverEar_{sx}",
+            [
+                (sx * 0.084, -0.004, 1.658),
+                (sx * 0.087,  0.008, 1.640),
+                (sx * 0.086,  0.024, 1.622),
+                (sx * 0.081,  0.036, 1.602),
+                (sx * 0.074,  0.043, 1.584),
+            ],
+            widths=[0.017, 0.017, 0.0145, 0.0095, 0.0028],
+            thicks=[0.0042, 0.0054, 0.0052, 0.0038, 0.0016],
+        ))
+        # Clump #5/#6: Post-auricular flowing lock cascading smoothly into nape!
+        hair_extras.append(make_hair_clump(
+            f"HairClump_PostEar_{sx}",
+            [
+                (sx * 0.078,  0.034, 1.658),
+                (sx * 0.082,  0.046, 1.632),
+                (sx * 0.076,  0.058, 1.604),
+                (sx * 0.067,  0.064, 1.576),
+                (sx * 0.056,  0.062, 1.552),
+            ],
+            widths=[0.020, 0.020, 0.017, 0.011, 0.0030],
+            thicks=[0.0044, 0.0056, 0.0054, 0.0040, 0.0018],
+        ))
+
+    # Clumps #7..#11: Lower overlapping nape tier (5 broad flowing locks tucked INSIDE cap at z=1.658!)
+    lower_nape_specs = [
+        (-0.74,  0.14, 1.546, 0.022),
+        (-0.37,  0.09, 1.540, 0.024),
+        ( 0.02,  0.11, 1.538, 0.025),
+        ( 0.39, -0.09, 1.541, 0.024),
+        ( 0.75, -0.15, 1.547, 0.022),
+    ]
+    for idx_n, (ang_n, sway_n, z_tip, w_base) in enumerate(lower_nape_specs):
+        pts_n = []
+        for zf, r_mul, sw_f, rad_off in [
+            (1.658, 0.94, 0.00, -0.006),  # tucked cleanly UP INSIDE cap dome (ZERO rim poke!)
+            (1.630, 1.00, 0.25,  0.002),
+            (1.598, 0.96, 0.65,  0.003),
+            (1.568, 0.85, 1.00,  0.002),
+            (z_tip, 0.72, 1.30, -0.002),  # gently curves inward hugging the nape!
+        ]:
+            a_cur = ang_n + sway_n * sw_f
+            rx_h = (0.087 * r_mul) + rad_off
+            ry_h = (0.096 * r_mul) + rad_off
+            pts_n.append((math.sin(a_cur) * rx_h, 0.006 + math.cos(a_cur) * ry_h, zf))
+        hair_extras.append(make_hair_clump(
+            f"HairClump_NapeLow_{idx_n}",
+            pts_n,
+            widths=[w_base, w_base * 0.96, w_base * 0.78, w_base * 0.48, 0.0028],
+            thicks=[0.0044, 0.0058, 0.0055, 0.0040, 0.0018],
+        ))
+
+    # Clumps #12..#14: Upper layered overlapping crown-edge clumps (3 proud swept locks emerging under cap/strap!)
+    upper_nape_specs = [
+        (-0.54,  0.16, 1.568, 0.021),
+        ( 0.04, -0.14, 1.562, 0.022),
+        ( 0.55,  0.15, 1.570, 0.021),
+    ]
+    for idx_u, (ang_u, sway_u, z_tip, w_base) in enumerate(upper_nape_specs):
+        pts_u = []
+        for zf, r_mul, sw_f, rad_off in [
+            (1.658, 0.93, 0.00, -0.006),  # tucked cleanly INSIDE cap rim & strap (ZERO poke!)
+            (1.632, 1.01, 0.30,  0.004),
+            (1.604, 0.99, 0.75,  0.006),
+            (1.582, 0.91, 1.15,  0.004),
+            (z_tip, 0.81, 1.45,  0.000),
+        ]:
+            a_cur = ang_u + sway_u * sw_f
+            rx_h = (0.087 * r_mul) + rad_off
+            ry_h = (0.096 * r_mul) + rad_off
+            pts_u.append((math.sin(a_cur) * rx_h, 0.006 + math.cos(a_cur) * ry_h, zf))
+        hair_extras.append(make_hair_clump(
+            f"HairClump_NapeTop_{idx_u}",
+            pts_u,
+            widths=[w_base, w_base * 0.94, w_base * 0.74, w_base * 0.44, 0.0024],
+            thicks=[0.0042, 0.0055, 0.0052, 0.0036, 0.0016],
+        ))
+
+    # Expressive sculpted eyebrows framing the eyes naturally (~13-16 mm above eye center, visible BELOW cap brim!)
+    for sx in (-1, 1):
         b_rings = []
-        for bi in range(6):
-            u = bi / 5.0
-            bx = sx * (0.014 + u * 0.043)
-            by = -0.103 + (bx * bx) * 2.45
-            bz = 1.644 + math.sin(u * math.pi) * 0.0038 - u * 0.0022
-            r_th = 0.0038 * (1.0 - 0.45 * (u ** 1.6))
-            b_rings.append([(bx, by + math.cos((k / 8) * math.tau) * r_th * 0.72,
+        for bi in range(7):
+            u = bi / 6.0
+            bx = sx * (0.0115 + u * 0.0425)
+            # Tight flush hug along sculpted supraorbital brow ridge (clears Sunglasses by > 8 mm!)
+            by = -0.1045 + (bx * bx) * 2.65
+            # Natural athletic arch framing the eye sockets cleanly right below the cap brim!
+            bz = 1.6368 + math.sin(u * math.pi) * 0.0042 + (0.0012 * u) - (0.0026 * (u ** 2.2))
+            r_th = 0.0036 * (1.0 - 0.45 * (u ** 1.6))
+            b_rings.append([(bx, by + math.cos((k / 8) * math.tau) * r_th * 0.65,
                              bz + math.sin((k / 8) * math.tau) * r_th) for k in range(8)])
         hair_extras.append(create_loft(f"Eyebrow_{sx}", b_rings, cap_start=True, cap_end=True,
                                        subsurf=1, mat=hair_mat, uv_scale=8.0))
 
     join_objects(hair_obj, hair_extras)
-    paint_vertex_colors(hair_obj, lambda co, n: (
-        clamp(0.86 + 0.14 * smoothstep(1.54, 1.63, co.z) + noise.noise(co * 36.0) * 0.08, 0.72, 1.0),
-        clamp(0.86 + 0.14 * smoothstep(1.54, 1.63, co.z) + noise.noise(co * 36.0) * 0.08, 0.72, 1.0),
-        clamp(0.86 + 0.14 * smoothstep(1.54, 1.63, co.z) + noise.noise(co * 36.0) * 0.08, 0.72, 1.0),
-        1.0,
-    ))
+
+    # Rich per-vertex hair AO: darker at roots/under-cap & inner crevices, warm highlight on clump ridges!
+    def hair_vc(co, n):
+        # Eyebrow vertices sit cleanly at front (co.y < -0.075)
+        if co.y < -0.075:
+            b_v = clamp(0.84 + n.z * 0.08 + noise.noise(co * 48.0) * 0.05, 0.72, 0.96)
+            return (b_v, b_v, b_v, 1.0)
+        # Under-cap root shadow (darker near z >= 1.632 where hair emerges from cap brim!)
+        cap_root_ao = 0.28 * smoothstep(1.618, 1.650, co.z)
+        # Outward radial ridge highlight vs deep crevice between overlapping clumps
+        out_dir = Vector((co.x, co.y - 0.004, 0.0))
+        out_dot = out_dir.normalized().dot(Vector((n.x, n.y, 0.0))) if out_dir.length > 1e-4 else 0.5
+        ridge_hi = 0.16 * clamp(out_dot, 0.0, 1.0) + 0.07 * clamp(n.z, -0.3, 1.0)
+        strand_n = noise.noise(Vector((co.x * 42.0, co.y * 42.0, co.z * 14.0))) * 0.085
+        v = 0.85 - cap_root_ao + ridge_hi + strand_n
+        return (clamp(v + 0.025, 0.54, 1.0), clamp(v + 0.005, 0.52, 1.0), clamp(v - 0.015, 0.50, 1.0), 1.0)
+
+    paint_vertex_colors(hair_obj, hair_vc)
+
+    # Matching subtle eyebrow morph targets on HairAndBrows (only moves eyebrows, zero hair shift!)
+    hb_basis = hair_obj.shape_key_add(name="Basis", from_mix=False)
+    hb_blink = hair_obj.shape_key_add(name="Blink", from_mix=False)
+    hb_cheer = hair_obj.shape_key_add(name="CheerGrin", from_mix=False)
+    hb_focus = hair_obj.shape_key_add(name="FocusSquint", from_mix=False)
+    hb_oh = hair_obj.shape_key_add(name="SuspenseOh", from_mix=False)
+    for sk in (hb_blink, hb_cheer, hb_focus, hb_oh):
+        sk.value = 0.0
+    for vi, vert in enumerate(hair_obj.data.vertices):
+        co = hb_basis.data[vi].co
+        if co.y < -0.075 and 1.628 < co.z < 1.652:
+            in_w = smoothstep(0.056, 0.015, abs(co.x))
+            hb_cheer.data[vi].co = co + Vector((0.0, 0.0, 0.0014 * (0.5 + 0.5 * in_w)))
+            hb_focus.data[vi].co = co + Vector((-math.copysign(0.0012 * in_w, co.x), -0.0004, -0.0026 * (0.35 + 0.65 * in_w)))
+            hb_oh.data[vi].co = co + Vector((0.0, 0.0, 0.0032 * (0.30 + 0.70 * in_w)))
+
     assign_weights(hair_obj, arm_obj, lambda co: {"HeadPivot": 1.0})
 
     # --- SLEEK SNUG 6-PANEL BASEBALL CAP (ZERO forehead/brow poke-through, sleek low crown!) ---
@@ -1757,6 +2541,7 @@ def build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
 
     shades_obj = join_objects(shades_parts[0], shades_parts[1:])
     shades_obj.name = "Sunglasses"
+    shades_obj.data.name = "Sunglasses"
     assign_weights(shades_obj, arm_obj, lambda co: {"HeadPivot": 1.0})
 
 
@@ -1818,6 +2603,14 @@ def build_player_character():
     # Include vertex color on ClothShadow too so multi-slot cloth meshes export COLOR_0 cleanly with 0 warnings!
     shadow_mat = make_pbr_mat("ClothShadow", (0.015, 0.018, 0.025, 1.0), roughness=0.96,
                               use_vertex_color=True)
+    # Wet clearcoat eyeball materials + subtle warm ivory teeth
+    eye_sclera_mat = make_pbr_mat("EyeScleraMat", (0.92, 0.90, 0.87, 1.0), roughness=0.12,
+                                  coat=0.90, coat_roughness=0.025, use_vertex_color=True)
+    eye_iris_mat = make_pbr_mat("EyeIrisMat", (0.42, 0.48, 0.50, 1.0), roughness=0.14,
+                                coat=0.95, coat_roughness=0.02, use_vertex_color=True)
+    eye_pupil_mat = make_pbr_mat("EyePupilMat", (0.006, 0.006, 0.008, 1.0), roughness=0.04,
+                                 coat=1.0, coat_roughness=0.015, use_vertex_color=True)
+    teeth_mat = make_pbr_mat("TeethMat", (0.86, 0.82, 0.75, 1.0), roughness=0.26, coat=0.45)
 
     arm_obj = create_armature()
     build_tshirt_mesh(shirt_mat, shirt_accent_mat, shadow_mat, arm_obj)
@@ -1826,7 +2619,8 @@ def build_player_character():
                             shoe_mid_mat, shoe_sole_mat, shoe_lace_mat, arm_obj)
     build_arms_hands_and_can(skin_mat, watch_band_mat, watch_face_mat,
                              can_metal_mat, can_label_mat, can_stripe_mat, arm_obj)
-    build_head_hair_cap_shades(skin_mat, hair_mat, cap_mat, underbrim_mat,
+    build_head_hair_cap_shades(skin_mat, eye_sclera_mat, eye_iris_mat, eye_pupil_mat,
+                               teeth_mat, hair_mat, cap_mat, underbrim_mat,
                                shades_lens_mat, shades_frame_mat, can_metal_mat, arm_obj)
 
     bpy.context.view_layer.update()
@@ -1850,6 +2644,9 @@ def build_player_character():
         export_apply=False,
         export_skins=True,
         export_all_influences=False,
+        export_morph=True,
+        export_morph_normal=True,
+        export_morph_tangent=False,
         export_texcoords=True,
         export_normals=True,
         export_attributes=True,
@@ -1869,14 +2666,24 @@ def verify_glb_nodes(glb_path):
         chunk_len, _ = struct.unpack("<II", f.read(8))
         gltf = json.loads(f.read(chunk_len).decode("utf-8"))
     nodes = gltf.get("nodes", [])
+    meshes = gltf.get("meshes", [])
+    mats = gltf.get("materials", [])
     print(f"  [GLB CHECK] {len(nodes)} nodes, {len(gltf.get('skins', []))} skin(s), "
-          f"{len(gltf.get('meshes', []))} mesh(es), {len(gltf.get('materials', []))} material(s)")
+          f"{len(meshes)} mesh(es), {len(mats)} material(s)")
     for idx, n in enumerate(nodes):
         name = n.get("name", "")
-        if name in JOINTS or name in ("CharacterRoot", "DrinkCan"):
+        if name in JOINTS or name in ("CharacterRoot", "DrinkCan", "Sunglasses", "HeadMesh", "EyesMesh", "HairAndBrows"):
             rot = n.get("rotation", [0, 0, 0, 1])
             tr = n.get("translation", [0, 0, 0])
-            print(f"    node[{idx:2d}] {name:16s} tr={[round(v, 3) for v in tr]} rot={[round(v, 3) for v in rot]}")
+            print(f"    node[{idx:2d}] {name:16s} tr={[round(v, 4) for v in tr]} rot={[round(v, 3) for v in rot]}")
+    for m in meshes:
+        mname = m.get("name", "")
+        tnames = m.get("extras", {}).get("targetNames", [])
+        n_targs = len(m.get("primitives", [{}])[0].get("targets", []))
+        attrs = sorted(m.get("primitives", [{}])[0].get("attributes", {}).keys())
+        if tnames or mname in ("HeadMesh", "EyesMesh", "HairAndBrows", "Sunglasses"):
+            print(f"    mesh {mname:16s} attrs={attrs} morphTargets({n_targs})={tnames}")
+    print(f"    materials={[m.get('name', '') for m in mats]}")
 
 
 # ==============================================================================
@@ -1955,23 +2762,53 @@ def render_studio_previews(arm_obj, preview_dir):
 
     shoot("preview_front.png",        (0.0, -3.15, 1.00), (0.0, 0.0, 0.88), lens=55)
     shoot("preview_3q_front.png",     (-1.95, -2.55, 1.06), (0.0, 0.0, 0.90), lens=55)
-    shoot("preview_rear.png",         (0.0,  3.15, 1.06), (0.0, 0.0, 0.92), lens=55)
     shoot("preview_3q_rear.png",      (1.95,  2.45, 1.10), (0.0, 0.0, 0.92), lens=55)
-    shoot("preview_head_closeup.png", (-0.50, -0.92, 1.60), (0.0, 0.0, 1.54), lens=72)
 
-    # 2. Fist-Bump & Backwards-Cap Pose Verification!
-    can_obj = bpy.data.objects.get("DrinkCan")
-    if can_obj:
-        can_obj.hide_render = True
-    set_pose_rot(arm_obj, "CapBill",          0.00,  math.pi, 0.00)
-    set_pose_rot(arm_obj, "RightArmPivot",   -0.88, -0.18,  0.24)
-    set_pose_rot(arm_obj, "RightElbowPivot", -0.58,  0.20,  0.14)
-    set_pose_rot(arm_obj, "RightHandPivot",   0.08,  0.55,  0.00)
-    set_pose_rot(arm_obj, "LeftArmPivot",     0.18,  0.00,  0.10)
-    set_pose_rot(arm_obj, "LeftElbowPivot",  -0.75,  0.00, -0.10)
-    set_pose_rot(arm_obj, "TorsoPivot",       0.08, -0.18,  0.00)
-    set_pose_rot(arm_obj, "HeadPivot",       -0.04,  0.15,  0.03)
-    shoot("preview_fistbump_backcap.png", (-1.55, -2.10, 1.24), (-0.08, -0.18, 1.12), lens=55)
+    # Close-up Portraits: Sunglasses VISIBLE vs HIDDEN + Facial Morph Targets + Hair Clumps!
+    set_pose_rot(arm_obj, "TorsoPivot", 0.0, 0.0, 0.0)
+    set_pose_rot(arm_obj, "HeadPivot",  0.0, 0.0, 0.0)
+    shades_obj = bpy.data.objects.get("Sunglasses")
+    head_obj = bpy.data.objects.get("HeadMesh")
+    hair_obj = bpy.data.objects.get("HairAndBrows")
+
+    def set_morph(mname, val):
+        for mo in (head_obj, hair_obj):
+            if mo and mo.data.shape_keys:
+                for kb in mo.data.shape_keys.key_blocks:
+                    if kb.name != "Basis":
+                        kb.value = val if kb.name == mname else 0.0
+
+    # A. Sunglasses VISIBLE close-up (verify ZERO lens/brow/cornea clipping!)
+    if shades_obj:
+        shades_obj.hide_render = False
+    set_morph("", 0.0)
+    shoot("preview_face_with_shades.png", (-0.28, -0.58, 1.63), (0.0, -0.02, 1.615), lens=85)
+
+    # B. Sunglasses HIDDEN: Basis (eyes, sclera/iris/pupil catchlights, eyelids, brows, skin AO!)
+    if shades_obj:
+        shades_obj.hide_render = True
+    set_morph("", 0.0)
+    shoot("preview_face_noshades_basis.png", (-0.24, -0.54, 1.625), (0.0, -0.02, 1.615), lens=92)
+
+    # C. Sunglasses HIDDEN: CheerGrin = 1.0
+    set_morph("CheerGrin", 1.0)
+    shoot("preview_face_noshades_cheergrin.png", (-0.24, -0.54, 1.625), (0.0, -0.02, 1.615), lens=92)
+
+    # D. Sunglasses HIDDEN: Blink = 1.0 (verify 100% closed eyelids, ZERO eyeball poke-through!)
+    set_morph("Blink", 1.0)
+    shoot("preview_face_noshades_blink.png", (-0.24, -0.54, 1.625), (0.0, -0.02, 1.615), lens=92)
+
+    # E. Sunglasses HIDDEN: FocusSquint = 1.0 (head only + with brows!)
+    set_morph("FocusSquint", 1.0)
+    shoot("preview_face_noshades_focus.png", (-0.24, -0.54, 1.625), (0.0, -0.02, 1.615), lens=92)
+
+    # F. Sunglasses HIDDEN: SuspenseOh = 1.0
+    set_morph("SuspenseOh", 1.0)
+    shoot("preview_face_noshades_oh.png", (-0.24, -0.54, 1.625), (0.0, -0.02, 1.615), lens=92)
+
+    # G. Rear-3/4 Hair Clumps Close-Up (verify 14 overlapping sculpted hair clumps under cap!)
+    set_morph("", 0.0)
+    shoot("preview_hair_clumps_rear3q.png", (0.48, 0.44, 1.62), (0.0, 0.02, 1.60), lens=78)
 
 
 if __name__ == "__main__":

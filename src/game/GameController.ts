@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   BloomEffect,
+  DepthOfFieldEffect,
   EffectComposer,
   EffectPass,
   RenderPass,
@@ -152,6 +153,12 @@ export class HolyBoardGame {
   private renderer!: THREE.WebGLRenderer;
   private composer!: EffectComposer;
   private bloomEffect!: BloomEffect;
+  private dofEffect!: DepthOfFieldEffect;
+  private dofPass!: EffectPass;
+  private currentBokehScale = 0;
+  private dofFocusTarget = new THREE.Vector3();
+  private baseVignetteDarkness = 0.34;
+  private chromaPulseTimer = 0;
   private cinematicGradeEffect!: CinematicGradeEffect;
   private vignetteEffect!: VignetteEffect;
   private scene!: THREE.Scene;
@@ -325,6 +332,19 @@ export class HolyBoardGame {
       multisampling: msaaSamples,
     });
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+    // Contextual HDR Bokeh Depth of Field (ONLY enabled on Title, Do-Re-Mi slow-mo, Fist-Bump Celly & Victory;
+    // 100% bypassed with 0 GPU cost during FPV aim & washer flight!)
+    this.dofEffect = new DepthOfFieldEffect(this.camera, {
+      focusDistance: 3.5,
+      focusRange: 2.8,
+      bokehScale: 0,
+      resolutionScale: 0.5,
+    });
+    this.dofPass = new EffectPass(this.camera, this.dofEffect);
+    this.dofPass.enabled = false;
+    this.composer.addPass(this.dofPass);
+
     this.bloomEffect = new BloomEffect({
       mipmapBlur: true,
       luminanceThreshold: 0.96,
@@ -712,6 +732,7 @@ export class HolyBoardGame {
     this.bloomEffect.luminanceMaterial.smoothing = pp.bloomSmoothing;
     this.bloomEffect.intensity = pp.bloomIntensity;
     this.vignetteEffect.offset = pp.vignetteOffset;
+    this.baseVignetteDarkness = pp.vignetteDarkness;
     this.vignetteEffect.darkness = pp.vignetteDarkness;
     this.cinematicGradeEffect.setGrading({
       colorTemp: pp.colorTemp ?? (isGarage ? 0.06 : 0.0),
@@ -721,6 +742,9 @@ export class HolyBoardGame {
       filmGrain: pp.filmGrain ?? (isGarage ? 0.018 : 0.014),
       sharpen: pp.sharpen ?? (isGarage ? 0.34 : 0.3),
     });
+
+    // Take dark Wayfarer sunglasses OFF indoors (The Man Cave) & at night (Night Glow) to showcase expressive eyes!
+    this.characters?.setSunglassesVisible(!meta.isEnclosed && !meta.isNightGlow);
 
     // Enhance painted steel washer reflections inside The Man Cave so warm amber & cyan fridge glint crisply!
     const washerEnvIntensity = meta.id === 'garage' ? 1.25 : 1.0;
@@ -883,10 +907,13 @@ export class HolyBoardGame {
     this.cellyElapsed = 0;
     this.cellyContactFired = false;
     this.hitStopTimer = 0;
+    this.chromaPulseTimer = 0;
   }
 
   private triggerHitStop(durationSec: number): void {
     this.hitStopTimer = Math.max(this.hitStopTimer, durationSec);
+    // Pair every tactile micro hit-stop (knock-in, cancel, fist-bump) with a subtle 180ms radial chroma pulse!
+    this.chromaPulseTimer = Math.max(this.chromaPulseTimer, 0.18);
   }
 
   private initWasherShadowPool(count: number): void {
@@ -2373,7 +2400,10 @@ export class HolyBoardGame {
     this.updateWasherContactShadows();
     this.env.update(rawDt);
     const charDt = inHitStop && this.phase === 'doremi_celly' ? 0 : rawDt;
-    this.characters.update(charDt);
+    this.characters.setSuspenseActive(
+      this.slowMoActive || (this.phase === 'flight' && this.doReMiWatch !== null),
+    );
+    this.characters.update(charDt, (x, z) => this.env.getGroundHeight(x, z));
     this.fpvHands.update(rawDt);
     this.aimIndicator.update(rawDt);
     this.updateFlightTrail(rawDt, simDt);
@@ -2425,7 +2455,46 @@ export class HolyBoardGame {
     this.cameraRig.update(rawDt);
     this.env.updateDynamicProbe(this.tmpProbeFocus);
 
-    // 3. Render through MSAA + Bloom + AgX + CinematicGrade (CAS/Grade/Grain) + Vignette (+ post-AgX SMAA)
+    // Contextual Bokeh Depth of Field:
+    // Keep Title Screen, FPV aim & flight 100% razor-sharp so the Man Cave walls & Cottage shine;
+    // activate creamy HDR bokeh strictly on dramatic close-up beats (Do-Re-Mi slow-mo, Fist-Bump Celly & subtle Victory)!
+    let targetBokeh = 0;
+    let targetFocusRange = 3.0;
+    if (this.cameraRig.mode === 'doremi_closeup') {
+      targetBokeh = 2.6;
+      targetFocusRange = 1.65;
+    } else if (this.cameraRig.mode === 'fist_bump_celly') {
+      targetBokeh = 2.2;
+      targetFocusRange = 2.05;
+    } else if (this.cameraRig.mode === 'victory') {
+      targetBokeh = 0.85;
+      targetFocusRange = 6.5;
+    }
+    this.currentBokehScale +=
+      (targetBokeh - this.currentBokehScale) * (1 - Math.exp(-7.5 * rawDt));
+    if (this.currentBokehScale >= 0.04) {
+      this.dofPass.enabled = true;
+      this.dofEffect.bokehScale = this.currentBokehScale;
+      this.dofEffect.circleOfConfusionMaterial.focusRange = targetFocusRange;
+      this.dofEffect.target = this.cameraRig.getFocusTarget(this.dofFocusTarget);
+    } else {
+      this.dofPass.enabled = false;
+      this.dofEffect.bokehScale = 0;
+    }
+
+    // Contextual vignette drama on Do-Re-Mi / rim slow-mo + decaying radial chromatic micro-pulse!
+    const targetVignette = this.baseVignetteDarkness + (this.slowMoActive ? 0.11 : 0);
+    this.vignetteEffect.darkness +=
+      (targetVignette - this.vignetteEffect.darkness) * (1 - Math.exp(-8 * rawDt));
+    if (this.chromaPulseTimer > 0) {
+      this.chromaPulseTimer = Math.max(0, this.chromaPulseTimer - rawDt);
+      const frac = this.chromaPulseTimer / 0.18;
+      this.cinematicGradeEffect.setChromaticPulse(0.0026 * frac * frac);
+    } else {
+      this.cinematicGradeEffect.setChromaticPulse(0);
+    }
+
+    // 3. Render through MSAA + (contextual HDR DoF) + Bloom + AgX + CinematicGrade + Vignette (+ post-AgX SMAA)
     this.composer.render(rawDt);
   }
 

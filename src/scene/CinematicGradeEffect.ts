@@ -17,6 +17,7 @@ uniform float uContrast;
 uniform float uSaturation;
 uniform float uGrain;
 uniform float uSharpen;
+uniform float uChroma;
 uniform float uTime;
 
 float cgPerceptualLuma(vec3 rgb) {
@@ -60,6 +61,19 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
     // Fade CAS cleanly in crushed blacks and saturated bloom peaks
     float detailGuard = smoothstep(0.015, 0.08, curLum) * (1.0 - smoothstep(0.72, 0.96, curLum));
     color *= mix(1.0, ratio * ratio, detailGuard);
+  }
+
+  // 1b. Transient radial micro chromatic-aberration pulse on hard knock-ins, cancels & fist-bumps!
+  // Zero cost during normal play (uChroma == 0); runs cleanly post-AgX with zero extra pass.
+  if (uChroma > 0.00005) {
+    vec2 dir = uv - vec2(0.5);
+    float radial = dot(dir, dir) * 2.2;
+    vec2 shift = dir * uChroma * radial;
+    vec3 caR = texture2D(inputBuffer, clamp(uv + shift, vec2(0.001), vec2(0.999))).rgb;
+    vec3 caB = texture2D(inputBuffer, clamp(uv - shift, vec2(0.001), vec2(0.999))).rgb;
+    float caMix = clamp(uChroma * 110.0, 0.0, 0.55);
+    color.r = mix(color.r, caR.r, caMix);
+    color.b = mix(color.b, caB.b, caMix);
   }
 
   // 2. White balance (color temperature & green-magenta tint) in post-AgX linear space
@@ -119,9 +133,14 @@ export class CinematicGradeEffect extends Effect {
         ['uSaturation', new THREE.Uniform(initial.saturation ?? 1.04)],
         ['uGrain', new THREE.Uniform(initial.filmGrain ?? 0.016)],
         ['uSharpen', new THREE.Uniform(initial.sharpen ?? 0.32)],
+        ['uChroma', new THREE.Uniform(0.0)],
         ['uTime', new THREE.Uniform(0.0)],
       ]),
     });
+  }
+
+  public setChromaticPulse(amount: number): void {
+    this.uniforms.get('uChroma')!.value = Math.max(0, Math.min(0.008, amount));
   }
 
   public setGrading(params: CinematicGradeParams): void {

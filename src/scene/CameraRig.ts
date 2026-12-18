@@ -140,6 +140,16 @@ export class CameraRig {
   }
 
   private getTargetFov(): number {
+    // Cine telephoto lens compression on dramatic Do-Re-Mi slow-mo & fist-bump celebration!
+    if (this.mode === 'doremi_closeup') {
+      return Math.max(35, this.baseFov - 10);
+    }
+    if (this.mode === 'fist_bump_celly') {
+      return Math.max(38, this.baseFov - 7);
+    }
+    if (this.mode === 'step_on_board') {
+      return this.baseFov + 2;
+    }
     if (!this.indoorBounds) return this.baseFov;
     if (this.mode === 'title_orbit' && this.indoorBounds.titleOrbit?.fovBoost) {
       return this.baseFov + this.indoorBounds.titleOrbit.fovBoost;
@@ -148,6 +158,14 @@ export class CameraRig {
       return this.baseFov + this.indoorBounds.victoryOrbit.fovBoost;
     }
     return this.baseFov;
+  }
+
+  /** Returns the current 3D focal point so contextual Bokeh Depth of Field locks razor-sharp focus! */
+  public getFocusTarget(out: THREE.Vector3): THREE.Vector3 {
+    if (this.mode === 'doremi_closeup') {
+      return out.copy(this.doReMiHolePos);
+    }
+    return out.copy(this.currentLook);
   }
 
   private clampToIndoorBounds(v: THREE.Vector3): void {
