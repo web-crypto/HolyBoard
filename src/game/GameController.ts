@@ -11,7 +11,7 @@ import {
   ToneMappingMode,
   VignetteEffect,
 } from 'postprocessing';
-import { SoundEngine } from '../audio/SoundEngine';
+import { SoundEngine, type FootstepSurface, type TensionLevel } from '../audio/SoundEngine';
 import { computeAiThrow } from './AiPlayer';
 import {
   BOARD_HEIGHT,
@@ -252,6 +252,13 @@ export class HolyBoardGame {
   private skipAiRequested = false;
   private stats = { fivesSunk: 0, perfectFlats: 0, totalThrows: 0 };
   private tmpProbeFocus = new THREE.Vector3();
+  private tmpCamForward = new THREE.Vector3();
+  private tmpCamUp = new THREE.Vector3();
+  private pendingFootsteps: Array<{
+    delay: number;
+    surface: FootstepSurface;
+    pos: [number, number, number];
+  }> = [];
 
   // Flight ribbon trail (high-visibility luminous arc behind thin 5.6mm spinning washer)
   private trailMesh!: THREE.Mesh;
@@ -395,15 +402,17 @@ export class HolyBoardGame {
 
     // 7. Real 240Hz Rapier3D Physics World using exact welded 3-hole Trimesh board geometry
     this.physics = new PhysicsWorld({
-      onImpactSound: (kind, intensity) => {
-        this.sound.playImpact(kind, intensity);
+      onImpactSound: (kind, intensity, worldPos, inCup) => {
+        this.sound.playImpact(kind, intensity, worldPos, inCup);
         this.cameraRig.triggerImpactPulse(intensity, kind);
 
         if (kind === 'washer' && intensity >= 0.25) {
           const nowMs = performance.now();
           if (nowMs - this.lastSparkSpawnMs > 45) {
             this.lastSparkSpawnMs = nowMs;
-            const hitPos = this.estimateWasherCollisionPos();
+            const hitPos = worldPos
+              ? new THREE.Vector3(worldPos[0], worldPos[1], worldPos[2])
+              : this.estimateWasherCollisionPos();
             if (hitPos) {
               this.spawnWasherSparks(hitPos.x, hitPos.y, hitPos.z, intensity);
               if (this.phase === 'flight' && this.activeWasher) {
@@ -412,6 +421,7 @@ export class HolyBoardGame {
                   kind: 'washer',
                   intensity,
                   pos: [hitPos.x, hitPos.y, hitPos.z],
+                  inCup,
                 });
               }
             }
@@ -428,22 +438,25 @@ export class HolyBoardGame {
           if (nowMs - this.lastDustSpawnMs > 55) {
             this.lastDustSpawnMs = nowMs;
             const t = this.activeWasher.rigidBody.translation();
+            const px = worldPos ? worldPos[0] : t.x;
+            const pz = worldPos ? worldPos[2] : t.z;
             const surfY =
               kind === 'ground'
                 ? 0.012
                 : kind === 'carpet'
                   ? BOARD_HEIGHT + 0.008
-                  : Math.max(0.025, t.y);
-            this.spawnImpactDust(t.x, surfY, t.z, kind, intensity);
+                  : Math.max(0.025, worldPos ? worldPos[1] : t.y);
+            this.spawnImpactDust(px, surfY, pz, kind, intensity);
             this.broadcastOnlineThrowFx({
               fx: 'impact',
               kind,
               intensity,
-              pos: [t.x, surfY, t.z],
+              pos: [px, surfY, pz],
+              inCup,
             });
           }
         } else if (this.phase === 'flight' && this.activeWasher) {
-          this.broadcastOnlineThrowFx({ fx: 'impact', kind, intensity });
+          this.broadcastOnlineThrowFx({ fx: 'impact', kind, intensity, pos: worldPos, inCup });
         }
       },
       onHoleDrop: (boardSide, holeVal, team, washer) => {
@@ -453,6 +466,7 @@ export class HolyBoardGame {
         const holeSpec = getBoardHoleWorldPositions(boardSide).find((h) => h.value === holeVal);
         const holeX = holeSpec?.x ?? 0;
         const holeZ = holeSpec?.z ?? (boardSide === 'south' ? SOUTH_BOARD_Z : NORTH_BOARD_Z);
+        const holeWorldPos: [number, number, number] = [holeX, BOARD_HEIGHT + 0.04, holeZ];
 
         const isKnockIn = Boolean(washer && washer !== this.activeWasher);
         if (isKnockIn) {
@@ -481,10 +495,10 @@ export class HolyBoardGame {
             true,
           );
           if (knockInCancelled) {
-            this.sound.playCancelSound(holeVal);
+            this.sound.playCancelSound(holeVal, holeWorldPos);
             this.hud.showCallout(`🚫 KNOCK-IN · CANCELLED ${holeVal}!`, 'cancel', 1950);
           } else {
-            this.sound.playKnockInChime(holeVal);
+            this.sound.playKnockInChime(holeVal, holeWorldPos);
             this.hud.showCallout(
               `💥 KNOCK-IN! +${holeVal} FOR ${team.toUpperCase()}!`,
               'knockin',
@@ -524,9 +538,9 @@ export class HolyBoardGame {
           );
           if (isCancel) {
             this.holeDropCancelFiredThisThrow = true;
-            this.sound.playCancelSound(holeVal);
+            this.sound.playCancelSound(holeVal, holeWorldPos);
           } else {
-            this.sound.playScoreChime(holeVal);
+            this.sound.playScoreChime(holeVal, holeWorldPos);
           }
           this.broadcastOnlineThrowFx({
             fx: 'hole_drop',
@@ -876,6 +890,8 @@ export class HolyBoardGame {
     this.aimIndicator.setTargetHoleHint('south', null);
     this.cameraRig.setTitleOrbit();
     this.phase = 'title';
+    this.pendingFootsteps.length = 0;
+    this.syncAudioTension();
     this.hud.setTeamHeaderLabels('Blue Crew', 'Red Squad');
     this.hud.setOnlineInGameChrome(false);
     this.hud.showTitle();
@@ -1062,6 +1078,42 @@ export class HolyBoardGame {
     const watch = computeDoReMiWatch(activeTurnThrows);
     this.doReMiWatch = watch;
     this.aimIndicator.setTargetHoleHint(this.activeSide, watch ? watch.neededHole : null);
+    this.syncAudioTension();
+  }
+
+  private getActiveGroundSurface(): FootstepSurface {
+    const s = this.env.getSettingMetadata().groundSurface;
+    if (s === 'sand') return 'sand';
+    if (s === 'carpet') return 'carpet';
+    return 'grass';
+  }
+
+  private queueStepOntoBoardFootsteps(side: BoardSide, team: TeamId): void {
+    const boardZ = side === 'south' ? SOUTH_BOARD_Z : NORTH_BOARD_Z;
+    const approachDir = side === 'south' ? 1 : -1;
+    const sideSign = team === 'blue' ? -1 : 1;
+    const surf = this.getActiveGroundSurface();
+    this.pendingFootsteps.push(
+      { delay: 0.02, surface: surf, pos: [sideSign * 0.65, 0.02, boardZ + approachDir * 0.45] },
+      { delay: 0.23, surface: surf, pos: [sideSign * 0.28, 0.02, boardZ + approachDir * 0.2] },
+      { delay: 0.44, surface: 'board', pos: [0, BOARD_HEIGHT, boardZ - approachDir * 0.25] },
+    );
+  }
+
+  private syncAudioTension(): void {
+    let level: TensionLevel = 'none';
+    if (
+      this.phase !== 'title' &&
+      this.phase !== 'round_tally' &&
+      this.phase !== 'victory'
+    ) {
+      if (this.doReMiWatch !== null || this.pendingDoReMiTeam !== null) {
+        level = 'doremi_watch';
+      } else if (Math.max(this.scores.blue, this.scores.red) >= 16) {
+        level = 'match_point';
+      }
+    }
+    this.sound.setTensionState(level);
   }
 
   private beginPlayerTurn(): void {
@@ -1095,7 +1147,9 @@ export class HolyBoardGame {
     this.fpvHands.setVisible(false);
 
     this.characters.stepThrowerOntoBoard(this.activeTeam, this.activeSide);
-    this.sound.playWasherClink();
+    const boardZ = this.activeSide === 'south' ? SOUTH_BOARD_Z : NORTH_BOARD_Z;
+    this.sound.playWasherClink([0, 1.0, boardZ]);
+    this.queueStepOntoBoardFootsteps(this.activeSide, this.activeTeam);
 
     if (this.isHumanTurn(this.activeTeam)) {
       this.hud.setAiTurnBanner(false);
@@ -1311,7 +1365,7 @@ export class HolyBoardGame {
 
     this.startFlightTrail(team, body.flatnessError, washerMesh.position);
     this.setCharactersLookAt(washerMesh.position);
-    this.sound.playThrowWhoosh(body.flatnessError);
+    this.sound.playThrowWhoosh(body.flatnessError, input.arc ?? this.selectedArc);
     if (this.fpvHands.isThrowing()) {
       // Keep FPV hands visible through their ~220ms wrist-snap follow-through & add a subtle release punch!
       this.cameraRig.triggerReleasePunch(input.powerNormalized);
@@ -1373,7 +1427,7 @@ export class HolyBoardGame {
     // Crisp result callout — call out cancellations immediately instead of "+1/+3/+5"!
     if (isCancel && scoredHole > 0) {
       if (!this.holeDropCancelFiredThisThrow) {
-        this.sound.playCancelSound(scoredHole as 1 | 3 | 5);
+        this.sound.playCancelSound(scoredHole as 1 | 3 | 5, [p.x, p.y, p.z]);
       }
       this.hud.showCallout(`🚫 CANCELLED ${scoredHole}!`, 'cancel', 1750);
     } else if (scoredHole === 5) {
@@ -1462,6 +1516,13 @@ export class HolyBoardGame {
     this.characters.setThrowerHiddenForFPV(team, this.activeSide, false);
     this.characters.startFistBumpCelly(team, this.activeSide);
     this.cameraRig.setFistBumpCelly(this.activeSide);
+    const cellyPos = this.characters.getFistBumpContactPos(this.activeSide);
+    const surf = this.getActiveGroundSurface();
+    this.pendingFootsteps.push(
+      { delay: 0.12, surface: surf, pos: [cellyPos.x - 0.5, 0.02, cellyPos.z] },
+      { delay: 0.30, surface: surf, pos: [cellyPos.x + 0.35, 0.02, cellyPos.z] },
+      { delay: 0.48, surface: surf, pos: [cellyPos.x, 0.02, cellyPos.z] },
+    );
     this.syncScoreboard();
   }
 
@@ -1485,6 +1546,8 @@ export class HolyBoardGame {
 
     if (res.winner) {
       this.phase = 'victory';
+      this.pendingFootsteps.length = 0;
+      this.syncAudioTension();
       this.cameraRig.setVictoryOrbit();
       this.characters.resetAllToIdle();
       this.characters.triggerTeamCelebrate(res.winner, 12);
@@ -1508,6 +1571,7 @@ export class HolyBoardGame {
     }
 
     this.phase = 'round_tally';
+    this.syncAudioTension();
     this.hud.showRoundTally(res, this.getBlueTeamLabel());
   }
 
@@ -2455,6 +2519,23 @@ export class HolyBoardGame {
     this.cameraRig.update(rawDt);
     this.env.updateDynamicProbe(this.tmpProbeFocus);
 
+    // Sync Web Audio 3D HRTF AudioListener to live camera position, forward & up!
+    this.camera.getWorldDirection(this.tmpCamForward);
+    this.tmpCamUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
+    this.sound.updateListener(this.camera.position, this.tmpCamForward, this.tmpCamUp);
+
+    // Tick surface-aware scheduled footsteps (stepping onto board & celly jog-in!)
+    if (this.pendingFootsteps.length > 0) {
+      for (let i = this.pendingFootsteps.length - 1; i >= 0; i--) {
+        const step = this.pendingFootsteps[i];
+        step.delay -= rawDt;
+        if (step.delay <= 0) {
+          this.sound.playFootstep(step.surface, step.pos);
+          this.pendingFootsteps.splice(i, 1);
+        }
+      }
+    }
+
     // Contextual Bokeh Depth of Field:
     // Keep Title Screen, FPV aim & flight 100% razor-sharp so the Man Cave walls & Cottage shine;
     // activate creamy HDR bokeh strictly on dramatic close-up beats (Do-Re-Mi slow-mo, Fist-Bump Celly & subtle Victory)!
@@ -2817,6 +2898,8 @@ export class HolyBoardGame {
       this.aimIndicator.setTargetHoleHint('south', null);
       this.cameraRig.setTitleOrbit();
       this.phase = 'title';
+      this.pendingFootsteps.length = 0;
+      this.syncAudioTension();
       this.onlineLastPhase = 'lobby';
       this.onlineTurnSeq = room.turnSeq;
       this.onlineMatchId = room.matchId;
@@ -2859,6 +2942,7 @@ export class HolyBoardGame {
       const iAmReady = room.tallyReadyIds.includes(this.roomClient.clientId);
 
       this.phase = 'round_tally';
+      this.syncAudioTension();
       this.onlineLastPhase = 'tally';
       this.onlineTurnSeq = room.turnSeq;
       this.hud.showRoundTally(
@@ -2892,6 +2976,8 @@ export class HolyBoardGame {
       }
 
       this.phase = 'victory';
+      this.pendingFootsteps.length = 0;
+      this.syncAudioTension();
       this.onlineLastPhase = 'victory';
       this.onlineTurnSeq = room.turnSeq;
       this.hud.showVictory({
@@ -2995,6 +3081,9 @@ export class HolyBoardGame {
       this.hud.setThrowStep('hidden');
       this.characters.setThrowerHiddenForFPV(room.activeTeam, room.activeSide, false);
       this.characters.stepThrowerOntoBoard(room.activeTeam, room.activeSide);
+      if (!continuingOwnTurn) {
+        this.queueStepOntoBoardFootsteps(room.activeSide, room.activeTeam);
+      }
       this.hud.setAiTurnBanner(true, `${who} throwing...`);
       this.phase = 'ai_thinking';
       this.phaseTimer = continuingOwnTurn ? 0.7 : 0.95;
@@ -3009,6 +3098,9 @@ export class HolyBoardGame {
     this.hud.setThrowStep('hidden');
     this.characters.setThrowerHiddenForFPV(room.activeTeam, room.activeSide, false);
     this.characters.stepThrowerOntoBoard(room.activeTeam, room.activeSide);
+    if (!continuingOwnTurn) {
+      this.queueStepOntoBoardFootsteps(room.activeSide, room.activeTeam);
+    }
     this.hud.setAiTurnBanner(true, `${who}'s throw...`);
     this.phase = 'online_spectate';
     this.cameraRig.setAiSpectate(room.activeSide, room.activeTeam);
@@ -3049,7 +3141,7 @@ export class HolyBoardGame {
   ): void {
     this.characters.triggerThrowAnim(msg.team, msg.side);
     const flatnessErr = Math.min(1, Math.abs(msg.input.flatnessNormalized));
-    this.sound.playThrowWhoosh(flatnessErr);
+    this.sound.playThrowWhoosh(flatnessErr, msg.input.arc ?? 'mid');
 
     const rw = this.getOrCreateRemoteWasher(msg.washerId, msg.team, msg.startPos, msg.startQuat);
     rw.mesh.position.set(msg.startPos[0], msg.startPos[1], msg.startPos[2]);
@@ -3081,7 +3173,7 @@ export class HolyBoardGame {
 
   private handleRemoteThrowFx(event: ThrowFxEvent): void {
     if (event.fx === 'impact') {
-      this.sound.playImpact(event.kind, event.intensity);
+      this.sound.playImpact(event.kind, event.intensity, event.pos, event.inCup);
       this.cameraRig.triggerImpactPulse(event.intensity, event.kind);
       if (event.pos && event.kind === 'washer') {
         this.spawnWasherSparks(event.pos[0], event.pos[1], event.pos[2], event.intensity);
@@ -3118,10 +3210,10 @@ export class HolyBoardGame {
       );
       if (event.isKnockIn) {
         if (event.isCancel) {
-          this.sound.playCancelSound(event.holeVal);
+          this.sound.playCancelSound(event.holeVal, event.pos);
           this.hud.showCallout(`🚫 KNOCK-IN · CANCELLED ${event.holeVal}!`, 'cancel', 1950);
         } else {
-          this.sound.playKnockInChime(event.holeVal);
+          this.sound.playKnockInChime(event.holeVal, event.pos);
           this.hud.showCallout(
             `💥 KNOCK-IN! +${event.holeVal} FOR ${event.team.toUpperCase()}!`,
             'knockin',
@@ -3137,9 +3229,9 @@ export class HolyBoardGame {
         );
       } else {
         if (event.isCancel) {
-          this.sound.playCancelSound(event.holeVal);
+          this.sound.playCancelSound(event.holeVal, event.pos);
         } else {
-          this.sound.playScoreChime(event.holeVal);
+          this.sound.playScoreChime(event.holeVal, event.pos);
         }
         if (event.holeVal === 5) {
           this.spawnConfetti(event.pos[0], event.pos[1], event.pos[2], 38, event.team);

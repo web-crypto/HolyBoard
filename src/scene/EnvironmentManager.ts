@@ -19,7 +19,8 @@ import type {
 } from './environments/types';
 
 interface SmokeParticle {
-  sprite: THREE.Sprite;
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
   origin: THREE.Vector3;
   age: number;
   maxAge: number;
@@ -29,11 +30,15 @@ interface SmokeParticle {
   baseScale: number;
   maxScale: number;
   maxOpacity: number;
+  rot: number;
   rotSpeed: number;
+  frameOffset: number;
+  fireTint: number;
 }
 
 interface FlameBill {
-  sprite: THREE.Sprite;
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
   offsetX: number;
   offsetZ: number;
   phase: number;
@@ -41,6 +46,23 @@ interface FlameBill {
   baseW: number;
   baseH: number;
   baseY: number;
+}
+
+interface PBRTreeArchetype {
+  branchesGeo: THREE.BufferGeometry;
+  branchesMat: THREE.MeshStandardMaterial;
+  leavesGeo: THREE.BufferGeometry;
+  leavesMat: THREE.MeshStandardMaterial;
+  height: number;
+}
+
+interface TreePlacement {
+  x: number;
+  y: number;
+  z: number;
+  scale: number;
+  rotY: number;
+  colorJitter?: number;
 }
 
 interface EmberParticle {
@@ -265,8 +287,16 @@ export class EnvironmentManager {
   private cottageGroup = new THREE.Group();
   private grassUniformTime = { value: 0 };
 
+  // Shared outdoor atmosphere, sun backlighting & GPU wind uniforms
+  private outdoorSunDir = { value: new THREE.Vector3(0.56, 0.28, -0.78).normalize() };
+  private outdoorSunLightCol = { value: new THREE.Color(0xffb56b) };
+  private outdoorHeightFogColor = { value: new THREE.Color(0xc88e6b) };
+  private outdoorHeightFogDensity = { value: 0.012 };
+  private outdoorHeightFogMaxY = { value: 2.4 };
+  private outdoorMieStrength = { value: 0.22 };
+  private flipbookQuadGeo = new THREE.PlaneGeometry(1, 1);
+
   // Dynamic visual actors
-  private animatedTrees: Tree[] = [];
   private stringBulbMat!: THREE.MeshStandardMaterial;
   private stringBulbHaloMat!: THREE.SpriteMaterial;
   private stringBulbHaloGroup = new THREE.Group();
@@ -407,13 +437,127 @@ export class EnvironmentManager {
     parent.add(m);
   }
 
-  /** Creates a real branching ez-tree scaled cleanly to targetHeight meters with grounded min.y = 0! */
+  /**
+   * Injects subtle exponential height mist & warm Mie sun forward-scatter right after Three.js fog_fragment.
+   * Requires the material shader to already declare `varying vec3 vWorldPos;`.
+   */
+  private injectOutdoorAtmosphereFog(shader: THREE.WebGLProgramParametersWithUniforms): void {
+    shader.uniforms.uSunDir = this.outdoorSunDir;
+    shader.uniforms.uSunLightCol = this.outdoorSunLightCol;
+    shader.uniforms.uHeightFogColor = this.outdoorHeightFogColor;
+    shader.uniforms.uHeightFogDensity = this.outdoorHeightFogDensity;
+    shader.uniforms.uHeightFogMaxY = this.outdoorHeightFogMaxY;
+    shader.uniforms.uMieStrength = this.outdoorMieStrength;
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <fog_pars_fragment>',
+        /* glsl */ `
+        #include <fog_pars_fragment>
+        uniform vec3 uSunDir;
+        uniform vec3 uSunLightCol;
+        uniform vec3 uHeightFogColor;
+        uniform float uHeightFogDensity;
+        uniform float uHeightFogMaxY;
+        uniform float uMieStrength;
+        `,
+      )
+      .replace(
+        '#include <fog_fragment>',
+        /* glsl */ `
+        #include <fog_fragment>
+        #ifdef USE_FOG
+          float hfDist = length(vWorldPos - cameraPosition);
+          float hfHeight = exp(-max(0.0, vWorldPos.y + 0.16) * 1.12) * smoothstep(uHeightFogMaxY + 1.6, -0.20, vWorldPos.y);
+          float hfFactor = clamp(1.0 - exp(-hfDist * uHeightFogDensity * hfHeight), 0.0, 0.36);
+          vec3 hfRay = normalize(vWorldPos - cameraPosition);
+          float miePhase = pow(max(0.0, dot(hfRay, uSunDir)), 6.0) * uMieStrength * smoothstep(5.0, 28.0, hfDist);
+          vec3 mistCol = uHeightFogColor + uSunLightCol * miePhase;
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, mistCol, hfFactor);
+          gl_FragColor.rgb += uSunLightCol * miePhase * 0.20 * (1.0 - hfFactor);
+        #endif
+        `,
+      );
+  }
+
+  /** Rasterizes analytical getCottageTerrainHeight(x, z) into a 128x128 DataTexture for zero-pass water depth queries. */
+  private createCottageHeightMapTexture(): THREE.DataTexture {
+    const size = 128;
+    const data = new Uint8Array(size * size * 4);
+    const minH = -1.5;
+    const rangeH = 2.1; // [-1.5m .. +0.6m] -> 8.2mm resolution with seamless linear filtering!
+    for (let iz = 0; iz < size; iz++) {
+      const z = -42 + (iz / (size - 1)) * 84;
+      for (let ix = 0; ix < size; ix++) {
+        const x = -42 + (ix / (size - 1)) * 84;
+        const h = getCottageTerrainHeight(x, z);
+        const norm = Math.max(0, Math.min(1, (h - minH) / rangeH));
+        const byte = Math.round(norm * 255);
+        const idx = (iz * size + ix) * 4;
+        data[idx] = byte;
+        data[idx + 1] = byte;
+        data[idx + 2] = byte;
+        data[idx + 3] = 255;
+      }
+    }
+    const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  /** Soft worn-earth/scuffed-turf footwork decal placed subtly behind outdoor throwing boards. */
+  private createPlayLaneScuffTexture(): THREE.CanvasTexture {
+    const size = 128;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d')!;
+    let seed = 314159;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+    const base = ctx.createRadialGradient(64, 64, 8, 64, 64, 58);
+    base.addColorStop(0, 'rgba(72, 54, 34, 0.36)');
+    base.addColorStop(0.55, 'rgba(66, 52, 34, 0.16)');
+    base.addColorStop(1, 'rgba(66, 52, 34, 0.0)');
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, size, size);
+
+    for (let i = 0; i < 24; i++) {
+      const ang = rand() * Math.PI * 2;
+      const dist = Math.pow(rand(), 0.7) * 34;
+      const sx = 64 + Math.cos(ang) * dist;
+      const sy = 64 + Math.sin(ang) * dist;
+      const sr = 6 + rand() * 14;
+      const g = ctx.createRadialGradient(sx, sy, 1, sx, sy, sr);
+      g.addColorStop(0, `rgba(60, 44, 28, ${0.06 + rand() * 0.08})`);
+      g.addColorStop(1, 'rgba(60, 44, 28, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, size, size);
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  /**
+   * Builds a normalized, GPU-instanced PBR ez-tree archetype:
+   * - Upgrades ez-tree MeshPhongMaterial -> PBR MeshStandardMaterial (unlocks real HDRI IBL + bark normal/rough/AO maps!)
+   * - Applies outward spherical canopy normals on leaves + alphaToCoverage antialiasing
+   * - Injects 2-tier world-space GPU wind (trunk lean + leaf flutter per instance) & two-sided backlit leaf translucency!
+   */
   private createEzTreeArchetype(
     presetName: string,
     targetHeight: number,
     seed: number,
     customize?: (tree: Tree) => void,
-  ): Tree {
+  ): PBRTreeArchetype {
     const tree = new Tree();
     tree.loadPreset(presetName);
     tree.options.seed = seed;
@@ -424,21 +568,226 @@ export class EnvironmentManager {
     customize?.(tree);
     tree.generate();
 
-    // Scale to realistic world meters & ground base cleanly at y = 0
+    // Measure & bake normalization (min.y = 0, height = targetHeight) directly into geometries for InstancedMesh batching!
     const box = new THREE.Box3().setFromObject(tree);
     const curH = Math.max(0.1, box.max.y - box.min.y);
     const scale = targetHeight / curH;
-    tree.scale.setScalar(scale);
-    tree.position.y = -box.min.y * scale;
+    const normMat = new THREE.Matrix4()
+      .makeScale(scale, scale, scale)
+      .multiply(new THREE.Matrix4().makeTranslation(0, -box.min.y, 0));
 
-    tree.traverse((obj) => {
-      if ((obj as THREE.Mesh).isMesh) {
-        const mesh = obj as THREE.Mesh;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
+    const branchesGeo = tree.branchesMesh.geometry.clone();
+    branchesGeo.applyMatrix4(normMat);
+    branchesGeo.computeBoundingBox();
+    branchesGeo.computeBoundingSphere();
+
+    const leavesGeo = tree.leavesMesh.geometry.clone();
+    leavesGeo.applyMatrix4(normMat);
+    leavesGeo.computeBoundingBox();
+
+    // Bend leaf vertex normals gently outward from the canopy center (spherical canopy normals!)
+    // so foliage crowns shade softly and volumetrically under sunlight & sky IBL instead of looking like flat cards!
+    const lBox = leavesGeo.boundingBox;
+    const lPos = leavesGeo.getAttribute('position');
+    const lNorm = leavesGeo.getAttribute('normal');
+    if (lBox && lPos && lNorm) {
+      const cCenter = new THREE.Vector3();
+      lBox.getCenter(cCenter);
+      cCenter.y -= (lBox.max.y - lBox.min.y) * 0.12;
+      const vPos = new THREE.Vector3();
+      const vOrig = new THREE.Vector3();
+      const vSph = new THREE.Vector3();
+      for (let i = 0; i < lPos.count; i++) {
+        vPos.fromBufferAttribute(lPos, i);
+        vOrig.fromBufferAttribute(lNorm, i);
+        vSph.subVectors(vPos, cCenter);
+        vSph.y += 0.22 * targetHeight * 0.12;
+        if (vSph.lengthSq() > 1e-5) {
+          vSph.normalize();
+          vOrig.lerp(vSph, 0.68).normalize();
+          lNorm.setXYZ(i, vOrig.x, vOrig.y, vOrig.z);
+        }
       }
+      lNorm.needsUpdate = true;
+    }
+    leavesGeo.computeBoundingSphere();
+
+    // 1. PBR Bark Material (upgraded from MeshPhongMaterial -> MeshStandardMaterial!)
+    const origBark = tree.branchesMesh.material as THREE.MeshPhongMaterial & {
+      roughnessMap?: THREE.Texture | null;
+    };
+    if (origBark.aoMap) {
+      origBark.aoMap.channel = 0;
+    }
+    const branchesMat = new THREE.MeshStandardMaterial({
+      name: `PBR_${presetName}_Bark`,
+      color: origBark.color ? origBark.color.clone() : new THREE.Color(0xffffff),
+      map: origBark.map ?? null,
+      normalMap: origBark.normalMap ?? null,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: origBark.roughnessMap ?? null,
+      aoMap: origBark.aoMap ?? null,
+      aoMapIntensity: 0.68,
+      roughness: 0.92,
+      metalness: 0.0,
+      flatShading: origBark.flatShading,
     });
-    return tree;
+    branchesMat.customProgramCacheKey = () => 'pbr_eztree_bark_v4';
+    branchesMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWindTime = this.grassUniformTime;
+      shader.uniforms.uTreeHeight = { value: targetHeight };
+      shader.vertexShader =
+        `uniform float uWindTime;\nuniform float uTreeHeight;\nvarying vec3 vWorldPos;\n` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          /* glsl */ `
+          #include <begin_vertex>
+          #ifdef USE_INSTANCING
+            vec3 treeOrigin = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+          #else
+            vec3 treeOrigin = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+          #endif
+          float treePhase = treeOrigin.x * 0.41 + treeOrigin.z * 0.37;
+          float hNorm = clamp(position.y / max(uTreeHeight, 0.5), 0.0, 1.0);
+          float lean = (sin(uWindTime * 1.15 + treePhase) * 0.11 + sin(uWindTime * 2.05 + treePhase * 1.7) * 0.038) * pow(hNorm, 1.65);
+          transformed.x += lean;
+          transformed.z += lean * 0.58;
+          vec4 barkWp = vec4(transformed, 1.0);
+          #ifdef USE_INSTANCING
+            barkWp = instanceMatrix * barkWp;
+          #endif
+          vWorldPos = (modelMatrix * barkWp).xyz;
+          `,
+        );
+      shader.fragmentShader = `varying vec3 vWorldPos;\n` + shader.fragmentShader;
+      this.injectOutdoorAtmosphereFog(shader);
+    };
+
+    // 2. PBR Leaf Material with alphaToCoverage, 2-Tier GPU World-Space Wind & Backlit Sun Translucency!
+    const origLeaf = tree.leavesMesh.material as THREE.MeshPhongMaterial;
+    const leavesMat = new THREE.MeshStandardMaterial({
+      name: `PBR_${presetName}_Leaves`,
+      color: origLeaf.color ? origLeaf.color.clone() : new THREE.Color(0xffffff),
+      map: origLeaf.map ?? null,
+      side: THREE.DoubleSide,
+      alphaTest: Math.min(0.42, Math.max(0.28, origLeaf.alphaTest || 0.36)),
+      alphaToCoverage: true,
+      roughness: 0.74,
+      metalness: 0.0,
+    });
+    leavesMat.customProgramCacheKey = () => 'pbr_eztree_leaves_v4';
+    leavesMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWindTime = this.grassUniformTime;
+      shader.uniforms.uTreeHeight = { value: targetHeight };
+      shader.vertexShader =
+        `uniform float uWindTime;\nuniform float uTreeHeight;\nvarying vec3 vWorldPos;\nvarying float vLeafH;\n` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          /* glsl */ `
+          #include <begin_vertex>
+          #ifdef USE_INSTANCING
+            vec3 treeOrigin = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+          #else
+            vec3 treeOrigin = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+          #endif
+          float treePhase = treeOrigin.x * 0.41 + treeOrigin.z * 0.37;
+          float hNorm = clamp(position.y / max(uTreeHeight, 0.5), 0.0, 1.0);
+          vLeafH = hNorm;
+          // Tier 1: matching slow trunk lean; Tier 2: brisk per-leaf flutter!
+          float lean = (sin(uWindTime * 1.15 + treePhase) * 0.11 + sin(uWindTime * 2.05 + treePhase * 1.7) * 0.038) * pow(hNorm, 1.65);
+          float flutter = (sin(uWindTime * 3.7 + treePhase * 2.1 + position.x * 2.4 + position.y * 1.8) * 0.030
+                        + cos(uWindTime * 5.1 + position.z * 2.6 - treePhase) * 0.014) * uv.y;
+          transformed.x += lean + flutter;
+          transformed.z += lean * 0.58 + flutter * 0.72;
+          vec4 leafWp = vec4(transformed, 1.0);
+          #ifdef USE_INSTANCING
+            leafWp = instanceMatrix * leafWp;
+          #endif
+          vWorldPos = (modelMatrix * leafWp).xyz;
+          `,
+        );
+      shader.fragmentShader =
+        `varying vec3 vWorldPos;\nvarying float vLeafH;\n` +
+        shader.fragmentShader.replace(
+          '#include <opaque_fragment>',
+          /* glsl */ `
+          // Two-sided backlit chlorophyll leaf translucency when looking toward sunlight through tree crowns!
+          vec3 leafViewDir = normalize(cameraPosition - vWorldPos);
+          float backScatter = pow(clamp(dot(leafViewDir, -uSunDir), 0.0, 1.0), 3.0);
+          float crownSun = smoothstep(0.14, 0.85, vLeafH);
+          outgoingLight += diffuseColor.rgb * uSunLightCol * vec3(1.12, 1.28, 0.62) * (backScatter * 0.58 + 0.045) * crownSun;
+          #include <opaque_fragment>
+          `,
+        );
+      this.injectOutdoorAtmosphereFog(shader);
+    };
+
+    // Dispose raw source geometries & Phong materials now that PBR geometries/materials are built
+    tree.branchesMesh.geometry.dispose();
+    tree.leavesMesh.geometry.dispose();
+    (tree.branchesMesh.material as THREE.Material).dispose();
+    (tree.leavesMesh.material as THREE.Material).dispose();
+
+    return {
+      branchesGeo,
+      branchesMat,
+      leavesGeo,
+      leavesMat,
+      height: targetHeight,
+    };
+  }
+
+  /** Batches an arbitrary list of tree placements into 2 GPU InstancedMeshes (bark + leaves). */
+  private addInstancedTrees(
+    parent: THREE.Object3D,
+    archetype: PBRTreeArchetype,
+    placements: TreePlacement[],
+    castShadow: boolean,
+  ): void {
+    if (placements.length === 0) return;
+
+    const branchesInst = new THREE.InstancedMesh(
+      archetype.branchesGeo,
+      archetype.branchesMat,
+      placements.length,
+    );
+    const leavesInst = new THREE.InstancedMesh(
+      archetype.leavesGeo,
+      archetype.leavesMat,
+      placements.length,
+    );
+    branchesInst.castShadow = castShadow;
+    branchesInst.receiveShadow = true;
+    leavesInst.castShadow = castShadow;
+    leavesInst.receiveShadow = true;
+
+    const dummy = new THREE.Object3D();
+    const tint = new THREE.Color();
+    for (let i = 0; i < placements.length; i++) {
+      const p = placements[i];
+      dummy.position.set(p.x, p.y - 0.06, p.z);
+      dummy.rotation.set(0, p.rotY, 0);
+      dummy.scale.setScalar(p.scale);
+      dummy.updateMatrix();
+      branchesInst.setMatrixAt(i, dummy.matrix);
+      leavesInst.setMatrixAt(i, dummy.matrix);
+
+      // Subtle natural per-tree chlorophyll/lightness variation so instanced forests never look cloned
+      const j = p.colorJitter ?? ((i * 0.6180339887) % 1);
+      const l = 0.88 + j * 0.22;
+      const gBoost = 0.96 + ((i * 0.381966) % 1) * 0.09;
+      tint.setRGB(l * 0.98, l * gBoost, l * 0.94);
+      leavesInst.setColorAt(i, tint);
+    }
+
+    branchesInst.instanceMatrix.needsUpdate = true;
+    leavesInst.instanceMatrix.needsUpdate = true;
+    if (leavesInst.instanceColor) leavesInst.instanceColor.needsUpdate = true;
+    branchesInst.computeBoundingSphere();
+    leavesInst.computeBoundingSphere();
+
+    parent.add(branchesInst);
+    parent.add(leavesInst);
   }
 
   /** Crisp pinpoint star sprite texture (pure razor-sharp star core, zero warm orange firefly halo). */
@@ -538,29 +887,23 @@ export class EnvironmentManager {
     return tex;
   }
 
-  private cloneTreeArchetype(archetype: Tree, x: number, y: number, z: number, scaleJitter: number, rotY: number): THREE.Group {
-    const clone = archetype.clone(true);
-    const s = archetype.scale.x * scaleJitter;
-    clone.scale.setScalar(s);
-    clone.position.set(x, y - 0.06, z);
-    clone.rotation.y = rotY;
-    return clone;
-  }
-
   // ============================================================================
   // BACKYARD WORLD (Golden Hour / Sunny BBQ / Night Glow)
   // ============================================================================
   private buildBackyardWorld(): void {
     const grassTex = this.assets.textures.grass;
     const plankTex = this.assets.textures.woodPlanks;
+    const rockTex = this.assets.textures.rock;
 
-    // 1. Real Photoscanned Poly Haven Lush Summer Lawn with Anti-Tiling Macro Variation!
+    // 1. Real Photoscanned Poly Haven Lush Summer Lawn with 2-Tap Stochastic Anti-Tiling + ARM Micro-AO + Height Mist!
     const groundMat = new THREE.MeshStandardMaterial({
       color: 0x72ad58,
       map: grassTex.map,
       normalMap: grassTex.normalMap,
       normalScale: new THREE.Vector2(1.1, 1.1),
       roughnessMap: grassTex.roughnessMap,
+      aoMap: grassTex.aoMap,
+      aoMapIntensity: 0.45,
       roughness: 0.94,
       metalness: 0.0,
     });
@@ -571,6 +914,18 @@ export class EnvironmentManager {
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
         .replace(
+          '#include <map_fragment>',
+          /* glsl */ `
+          #ifdef USE_MAP
+            mat2 lawnRot = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+            vec2 lawnUvB = lawnRot * (vMapUv * 0.73) + vec2(0.37, 0.61);
+            float lawnTileMix = smoothstep(0.24, 0.76, sin(vWorldPos.x * 0.42 + cos(vWorldPos.z * 0.37)) * 0.5 + 0.5);
+            vec4 sampledDiffuseColor = mix(texture2D(map, vMapUv), texture2D(map, lawnUvB), lawnTileMix * 0.48);
+            diffuseColor *= sampledDiffuseColor;
+          #endif
+          `,
+        )
+        .replace(
           '#include <color_fragment>',
           /* glsl */ `
           #include <color_fragment>
@@ -580,12 +935,29 @@ export class EnvironmentManager {
           diffuseColor.rgb *= vec3(lawnVar * 0.92, lawnVar * 1.08, lawnVar * 0.88);
           `,
         );
+      this.injectOutdoorAtmosphereFog(shader);
     };
 
     const groundMesh = new THREE.Mesh(new THREE.CircleGeometry(46, 56), groundMat);
     groundMesh.rotation.x = -Math.PI / 2;
     groundMesh.receiveShadow = true;
     this.backyardGroup.add(groundMesh);
+
+    // Subtle trampled play-lane dirt/scuff footwork decals behind both outdoor HolyBoards
+    const scuffMat = new THREE.MeshBasicMaterial({
+      map: this.createPlayLaneScuffTexture(),
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    for (const laneZ of [SOUTH_BOARD_Z + 0.62, NORTH_BOARD_Z - 0.62]) {
+      const scuff = new THREE.Mesh(new THREE.PlaneGeometry(1.48, 1.15), scuffMat);
+      scuff.rotation.x = -Math.PI / 2;
+      scuff.position.set(0, 0.004, laneZ);
+      this.backyardGroup.add(scuff);
+    }
 
     // 2. Lush Clustered 3-Blade Curved Grass Tufts (5,600 tufts = 16,800 natural leaning blades with root AO!)
     const tuftCount = 5600;
@@ -650,8 +1022,11 @@ export class EnvironmentManager {
         Math.abs(x) < BOARD_WIDTH * 0.56 && Math.abs(z - SOUTH_BOARD_Z) < BOARD_LENGTH * 0.54;
       const inNorthBoard =
         Math.abs(x) < BOARD_WIDTH * 0.56 && Math.abs(z - NORTH_BOARD_Z) < BOARD_LENGTH * 0.54;
+      const inPatioDeck =
+        Math.abs(x + 3.72) < 1.56 && Math.abs(z + 2.85) < 1.38;
+      const inBbqPad = Math.hypot(x + 1.12, z + 4.58) < 0.78;
 
-      const underBoard = inSouthBoard || inNorthBoard;
+      const underBoard = inSouthBoard || inNorthBoard || inPatioDeck || inBbqPad;
       const scaleY = underBoard ? 0.18 + rand() * 0.08 : 0.42 + rand() * 0.48;
       const scaleXZ = 1.05 + rand() * 0.75;
 
@@ -723,11 +1098,14 @@ export class EnvironmentManager {
     addFenceRun(fenceSize, fenceSize, -fenceSize, fenceSize);
     addFenceRun(-fenceSize, fenceSize, -fenceSize, -fenceSize);
 
-    // 4. REAL Branching Backyard Trees & Bushes (@dgreenheck/ez-tree — ZERO icosahedrons!)
+    // 4. REAL Branching PBR Instanced Backyard Trees & Bushes (@dgreenheck/ez-tree -> MeshStandardMaterial + GPU InstancedMesh!)
     const oakA = this.createEzTreeArchetype('Oak Medium', 8.5, 1024);
     const ashA = this.createEzTreeArchetype('Ash Medium', 7.8, 2048);
     const bushA = this.createEzTreeArchetype('Bush 1', 2.2, 3072);
-    this.animatedTrees.push(oakA, ashA, bushA);
+
+    const oakPlacements: TreePlacement[] = [];
+    const ashPlacements: TreePlacement[] = [];
+    const bushPlacements: TreePlacement[] = [];
 
     const treeSpots: Array<[number, number, number, 'oak' | 'ash' | 'bush', number]> = [
       [-9.5, -12.2, 1.1, 'oak', 0.4],
@@ -745,11 +1123,13 @@ export class EnvironmentManager {
       [-8.8, 8.6, 1.0, 'bush', 3.8],
     ];
     for (const [tx, tz, sc, kind, ry] of treeSpots) {
-      const arch = kind === 'oak' ? oakA : kind === 'ash' ? ashA : bushA;
-      const tObj = this.cloneTreeArchetype(arch, tx, 0, tz, sc, ry);
-      this.backyardGroup.add(tObj);
+      const target = kind === 'oak' ? oakPlacements : kind === 'ash' ? ashPlacements : bushPlacements;
+      target.push({ x: tx, y: 0, z: tz, scale: sc, rotY: ry });
       this.addContactShadow(this.backyardGroup, tx, 0, tz, kind === 'bush' ? 2.4 : 4.2, kind === 'bush' ? 2.4 : 4.2, 0.42);
     }
+    this.addInstancedTrees(this.backyardGroup, oakA, oakPlacements, true);
+    this.addInstancedTrees(this.backyardGroup, ashA, ashPlacements, true);
+    this.addInstancedTrees(this.backyardGroup, bushA, bushPlacements, true);
 
     // 5. Overhead Patio String Lights (wooden posts + catenary wires + HDR glowing Edison bulbs!)
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x3b2a1e, map: plankTex.map, roughness: 0.85 });
@@ -822,30 +1202,72 @@ export class EnvironmentManager {
       this.stringLights.push(ptLight);
     }
 
-    // 6. Blender-Sculpted Backyard Hero Props (Picnic Table, Kettle BBQ, Red Cooler + Contact Shadows!)
+    // 6. Blender-Sculpted Backyard Hero Props (Weathered Cedar Patio Deck Pad + Picnic Table, Flagstone BBQ Pad, Kettle BBQ, Red Cooler!)
     // Framed inside portrait Title Orbit & FPV sightlines without ever intruding on court or players!
+    const patioDeckGroup = new THREE.Group();
+    patioDeckGroup.position.set(-3.72, 0, -2.85);
+    patioDeckGroup.rotation.y = 0.28;
+    const deckPlankMat = new THREE.MeshStandardMaterial({
+      color: 0x9b7a5a,
+      map: plankTex.map,
+      normalMap: plankTex.normalMap,
+      roughnessMap: plankTex.roughnessMap,
+      aoMap: plankTex.aoMap,
+      aoMapIntensity: 0.5,
+      roughness: 0.86,
+    });
+    const deckRim = new THREE.Mesh(new THREE.BoxGeometry(2.86, 0.048, 2.52), postMat);
+    deckRim.position.y = 0.024;
+    deckRim.receiveShadow = true;
+    patioDeckGroup.add(deckRim);
+    for (let i = 0; i < 11; i++) {
+      const dp = new THREE.Mesh(new THREE.BoxGeometry(2.74, 0.016, 0.195), deckPlankMat);
+      dp.position.set(0, 0.056, -1.06 + i * 0.212);
+      dp.receiveShadow = true;
+      patioDeckGroup.add(dp);
+    }
+    this.backyardGroup.add(patioDeckGroup);
+    this.addContactShadow(this.backyardGroup, -3.72, 0, -2.85, 3.3, 3.0, 0.42);
+
     const picnic = this.assets.models.picnicTable.clone(true);
-    picnic.position.set(-3.65, 0, -2.85);
+    picnic.position.set(-3.65, 0.064, -2.85);
     picnic.rotation.y = 0.28;
     this.backyardGroup.add(picnic);
-    this.addContactShadow(this.backyardGroup, -3.65, 0, -2.85, 2.4, 2.4, 0.52);
+    this.addContactShadow(this.backyardGroup, -3.65, 0.064, -2.85, 2.35, 2.35, 0.48);
+
+    // Flagstone paver pad cleanly grounding the Kettle BBQ off the grass
+    const bbqPadMat = new THREE.MeshStandardMaterial({
+      color: 0x8d8882,
+      map: rockTex.map,
+      normalMap: rockTex.normalMap,
+      roughnessMap: rockTex.roughnessMap,
+      aoMap: rockTex.aoMap,
+      aoMapIntensity: 0.45,
+      roughness: 0.9,
+    });
+    const bbqPad = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.72, 0.024, 8), bbqPadMat);
+    bbqPad.position.set(-1.12, 0.012, -4.58);
+    bbqPad.rotation.y = 0.32;
+    bbqPad.receiveShadow = true;
+    this.backyardGroup.add(bbqPad);
 
     const bbq = this.assets.models.kettleBbq.clone(true);
-    bbq.position.set(-1.12, 0, -4.58);
+    bbq.position.set(-1.12, 0.024, -4.58);
     bbq.rotation.y = 0.65;
     this.backyardGroup.add(bbq);
-    this.addContactShadow(this.backyardGroup, -1.12, 0, -4.58, 0.95, 0.95, 0.56);
+    this.addContactShadow(this.backyardGroup, -1.12, 0.024, -4.58, 0.92, 0.92, 0.54);
 
-    // Realistic wispy semi-transparent charcoal BBQ smoke curling up against the fence & summer sky!
+    // Realistic animated 4x4 flipbook charcoal BBQ smoke curling up against the fence & summer sky!
     this.spawnSmokeEmitter(
       this.backyardGroup,
-      new THREE.Vector3(-1.08, 1.06, -4.56),
+      new THREE.Vector3(-1.08, 1.08, -4.56),
       this.bbqSmokeParticles,
       11,
-      0.26,
-      1.3,
+      0.28,
+      1.35,
       0.34,
       0.42,
+      0.0,
     );
 
     const cooler = this.assets.models.cooler.clone(true);
@@ -1139,37 +1561,58 @@ export class EnvironmentManager {
     }
     beachGeo.computeVertexNormals();
 
-    // Real Poly Haven Beach Sand -> Pine-Needle Forest Floor (cottage bluff & south woods) + Glossy Wet Shoreline + Mossy Granite Far Ridge!
+    // Real Poly Haven Beach Sand -> Height-Blended Pine-Needle Forest Floor + Multi-Layer Normal Maps + Wave-Synced Wet Shoreline + Shallow Caustics!
     const sandMat = new THREE.MeshStandardMaterial({
       map: sandTex.map,
       normalMap: sandTex.normalMap,
       normalScale: new THREE.Vector2(0.95, 0.95),
       roughnessMap: sandTex.roughnessMap,
+      aoMap: sandTex.aoMap,
+      aoMapIntensity: 0.4,
       roughness: 0.92,
       metalness: 0.02,
     });
     const rockMapTex = rockTex.map ?? sandTex.map;
     const forestMapTex = this.assets.textures.grass.map ?? sandTex.map;
     const barkMapTex = this.assets.textures.bark.map ?? rockMapTex;
+    const rockNormTex = rockTex.normalMap ?? sandTex.normalMap;
+    const barkNormTex = this.assets.textures.bark.normalMap ?? rockNormTex;
     sandMat.onBeforeCompile = (shader) => {
       shader.uniforms.uFarRockMap = { value: rockMapTex };
       shader.uniforms.uFarForestMap = { value: forestMapTex };
       shader.uniforms.uPineDuffMap = { value: barkMapTex };
+      shader.uniforms.uRockNormalMap = { value: rockNormTex };
+      shader.uniforms.uBarkNormalMap = { value: barkNormTex };
+      shader.uniforms.uTime = this.grassUniformTime;
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
         .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <common>',
-          '#include <common>\nuniform sampler2D uFarRockMap;\nuniform sampler2D uFarForestMap;\nuniform sampler2D uPineDuffMap;\nvarying vec3 vWorldPos;',
+          '#include <common>\nuniform sampler2D uFarRockMap;\nuniform sampler2D uFarForestMap;\nuniform sampler2D uPineDuffMap;\nuniform sampler2D uRockNormalMap;\nuniform sampler2D uBarkNormalMap;\nuniform float uTime;\nvarying vec3 vWorldPos;',
+        )
+        .replace(
+          '#include <map_fragment>',
+          /* glsl */ `
+          #ifdef USE_MAP
+            // 2-tap rotated stochastic anti-tiling erases visible sand grid repetition across the beach!
+            mat2 sandRot = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+            vec2 sandUvB = sandRot * (vMapUv * 0.71) + vec2(0.29, 0.53);
+            float sandTileW = smoothstep(0.22, 0.78, sin(vWorldPos.x * 0.38 + cos(vWorldPos.z * 0.33)) * 0.5 + 0.5);
+            vec4 sampledDiffuseColor = mix(texture2D(map, vMapUv), texture2D(map, sandUvB), sandTileW * 0.46);
+            diffuseColor *= sampledDiffuseColor;
+          #endif
+          `,
         )
         .replace(
           '#include <color_fragment>',
           /* glsl */ `
           #include <color_fragment>
-          // Wet dark wave-wash shoreline zone right along lake waterline (-0.14m -> +0.24m)!
+          // Wave-synced wet dark shoreline wash zone right along lake waterline (-0.14m -> +0.26m)!
           float aboveWater = vWorldPos.y - (${WATER_LEVEL.toFixed(3)});
-          float wetBand = 1.0 - smoothstep(-0.04, 0.24, aboveWater);
+          float waveWash = sin(uTime * 1.45 + vWorldPos.x * 0.85 + vWorldPos.z * 0.65) * 0.032;
+          float wetBand = 1.0 - smoothstep(-0.04, 0.24 + waveWash, aboveWater);
 
           // Organic shoreline edge noise so sand-to-forest transitions curve like a real Muskoka cove!
           float edgeWobble = sin(vWorldPos.z * 0.46 + 0.7) * 0.52
@@ -1178,22 +1621,32 @@ export class EnvironmentManager {
           float southWobble = sin(vWorldPos.x * 0.44 + 1.1) * 0.56
                             + cos(vWorldPos.x * 0.92 - vWorldPos.z * 0.28) * 0.26;
 
-          // Smooth golden beach sand -> pine-needle duff -> mossy boreal forest floor on cottage bluff (x < -3.4) & south woods (z > 6.5)
+          // Smooth golden beach sand -> pine-needle duff -> mossy boreal forest floor on cottage bluff & south woods
           float bluffMask = smoothstep(-3.15, -5.05, vWorldPos.x + edgeWobble * 0.55);
           float southMask = smoothstep(5.85, 8.10, vWorldPos.z + southWobble * 0.55);
           float dryGround = smoothstep(-0.04, 0.16, aboveWater);
-          float nearForest = max(bluffMask, southMask) * dryGround;
+          float rawNearForest = max(bluffMask, southMask) * dryGround;
 
           // Distant Canadian Shield shoreline across the lake (z < -13.5 || x > 13.5)
-          float farIsland = smoothstep(12.2, 15.2, max(vWorldPos.x, -vWorldPos.z));
+          float rawFarIsland = smoothstep(12.2, 15.2, max(vWorldPos.x, -vWorldPos.z));
 
-          if (nearForest > 0.001 || farIsland > 0.001) {
+          float hNearForest = 0.0;
+          float hFarIsland = 0.0;
+
+          if (rawNearForest > 0.001 || rawFarIsland > 0.001) {
             vec2 rockUv = vWorldPos.xz * 0.22;
             vec2 forestUv = vWorldPos.xz * 0.17;
             vec2 duffUv = vWorldPos.xz * 0.34;
             vec3 rockSample = texture2D(uFarRockMap, rockUv).rgb;
             vec3 forestSample = texture2D(uFarForestMap, forestUv).rgb;
             vec3 duffSample = texture2D(uPineDuffMap, duffUv).rgb;
+
+            // Height-sharpened layer masks so pine needles & mossy granite settle into micro-crevices organically!
+            float sandH = dot(diffuseColor.rgb, vec3(0.35, 0.45, 0.20));
+            float duffH = dot(duffSample, vec3(0.4, 0.4, 0.2));
+            float rockH = dot(rockSample, vec3(0.35, 0.45, 0.2));
+            hNearForest = clamp(smoothstep(-0.18, 0.18, (rawNearForest - 0.46) + (duffH - sandH) * 0.32), 0.0, 1.0);
+            hFarIsland = clamp(smoothstep(-0.16, 0.16, (rawFarIsland - 0.48) + (rockH - sandH) * 0.26), 0.0, 1.0);
 
             // Rich dark fallen pine-needle humus + boreal woodland moss patches (deep linear RGB!)
             float mossPatch = clamp(
@@ -1208,14 +1661,13 @@ export class EnvironmentManager {
             vec3 borealMoss = forestSample * vec3(0.125, 0.225, 0.105) + vec3(0.010, 0.020, 0.009);
             vec3 nearWoodsEarth = mix(pineNeedles, borealMoss, smoothstep(0.28, 0.78, mossPatch) * 0.72) * duffCrevice;
 
-            if (nearForest > 0.001) {
-              // Warm dry pine-needle scatter fringe right along the sand-to-woods border
-              float needleFringe = smoothstep(0.02, 0.45, nearForest) * (1.0 - smoothstep(0.50, 0.92, nearForest));
-              vec3 sandWithNeedles = mix(diffuseColor.rgb, pineNeedles * 1.35, needleFringe * 0.55);
-              diffuseColor.rgb = mix(sandWithNeedles, nearWoodsEarth, smoothstep(0.14, 0.88, nearForest));
+            if (rawNearForest > 0.001) {
+              float needleFringe = smoothstep(0.02, 0.42, rawNearForest) * (1.0 - smoothstep(0.48, 0.90, rawNearForest));
+              vec3 sandWithNeedles = mix(diffuseColor.rgb, pineNeedles * 1.35, needleFringe * 0.58);
+              diffuseColor.rgb = mix(sandWithNeedles, nearWoodsEarth, hNearForest);
             }
 
-            if (farIsland > 0.001) {
+            if (rawFarIsland > 0.001) {
               float farMossMask = clamp(
                 smoothstep(0.16, 1.15, aboveWater) * 0.58 + mossPatch * 0.46,
                 0.0,
@@ -1224,11 +1676,22 @@ export class EnvironmentManager {
               vec3 darkGranite = rockSample * vec3(0.20, 0.21, 0.20) + vec3(0.014, 0.016, 0.015);
               vec3 darkBoreal = mix(pineNeedles * 0.92, borealMoss * 0.95, 0.58);
               vec3 farEarth = mix(darkGranite, darkBoreal, farMossMask) * duffCrevice;
-              diffuseColor.rgb = mix(diffuseColor.rgb, farEarth, farIsland);
+              diffuseColor.rgb = mix(diffuseColor.rgb, farEarth, hFarIsland);
             }
           }
 
-          diffuseColor.rgb *= mix(1.0, 0.48, wetBand * (1.0 - nearForest * 0.65));
+          diffuseColor.rgb *= mix(1.0, 0.46, wetBand * (1.0 - hNearForest * 0.65));
+
+          // Gentle dual-sine refracted water caustics shimmering on shallow submerged shoreline sand!
+          float subMask = smoothstep(0.03, -0.05, aboveWater) * smoothstep(-0.78, -0.10, aboveWater);
+          if (subMask > 0.001) {
+            vec2 cUv = vWorldPos.xz * 2.55;
+            float c1 = sin(cUv.x + uTime * 1.32 + sin(cUv.y * 1.18 - uTime * 0.88));
+            float c2 = cos(cUv.y * 1.12 - uTime * 1.12 + cos(cUv.x * 1.28 + uTime * 0.76));
+            float caust = pow(clamp((c1 * c2) * 0.5 + 0.5, 0.0, 1.0), 2.8);
+            diffuseColor.rgb += vec3(0.26, 0.20, 0.13) * caust * subMask * 0.62;
+          }
+
           // Subtle macro beach variation to avoid tiling
           float duneVar = sin(vWorldPos.x * 0.35 + vWorldPos.z * 0.25) * 0.06;
           diffuseColor.rgb *= (1.0 + duneVar);
@@ -1238,56 +1701,201 @@ export class EnvironmentManager {
           '#include <roughnessmap_fragment>',
           /* glsl */ `
           #include <roughnessmap_fragment>
-          float wetR = 1.0 - smoothstep(-0.02, 0.22, vWorldPos.y - (${WATER_LEVEL.toFixed(3)}));
-          float farR = smoothstep(12.2, 15.2, max(vWorldPos.x, -vWorldPos.z));
-          float woodsR = max(
-            smoothstep(-3.15, -5.05, vWorldPos.x),
-            smoothstep(5.85, 8.10, vWorldPos.z)
-          ) * smoothstep(-0.04, 0.16, vWorldPos.y - (${WATER_LEVEL.toFixed(3)}));
-          float earthMatte = max(farR, woodsR);
+          float earthMatte = max(hFarIsland, hNearForest);
           roughnessFactor = mix(roughnessFactor, 0.96, earthMatte);
-          roughnessFactor = mix(roughnessFactor, 0.16, wetR * (1.0 - earthMatte * 0.6));
+          roughnessFactor = mix(roughnessFactor, 0.14, wetBand * (1.0 - earthMatte * 0.62));
+          `,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          /* glsl */ `
+          #ifdef USE_NORMALMAP_TANGENTSPACE
+            vec3 sandN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
+            vec3 blendedN = sandN;
+            if (hNearForest > 0.005) {
+              vec3 duffN = texture2D( uBarkNormalMap, vWorldPos.xz * 0.34 ).xyz * 2.0 - 1.0;
+              blendedN = mix(blendedN, duffN, hNearForest);
+            }
+            if (hFarIsland > 0.005) {
+              vec3 rockN = texture2D( uRockNormalMap, vWorldPos.xz * 0.22 ).xyz * 2.0 - 1.0;
+              blendedN = mix(blendedN, rockN, hFarIsland);
+            }
+            // Water-smoothed wet sand shows sleeker specular reflections
+            float wetSmooth = 1.0 - wetBand * 0.45 * (1.0 - max(hNearForest, hFarIsland));
+            blendedN.xy *= normalScale * wetSmooth;
+            normal = normalize( tbn * normalize(blendedN) );
+          #endif
           `,
         );
+      this.injectOutdoorAtmosphereFog(shader);
     };
 
     const beachMesh = new THREE.Mesh(beachGeo, sandMat);
     beachMesh.receiveShadow = true;
     this.cottageGroup.add(beachMesh);
 
-    // 2. REAL Planar-Reflective Twilight Lake Water (Three.js Water.js with Deep Indigo Reflections & Sunset/Bonfire Glints!)
-    this.lakeWater = new Water(new THREE.PlaneGeometry(78, 78), {
-      textureWidth: 768,
-      textureHeight: 768,
+    // Cottage boardwalk flagstone stepping stones leading from cabin porch stairs out toward bonfire & court!
+    const stepStoneMat = new THREE.MeshStandardMaterial({
+      color: 0x7b7874,
+      map: rockTex.map,
+      normalMap: rockTex.normalMap,
+      roughnessMap: rockTex.roughnessMap,
+      aoMap: rockTex.aoMap,
+      aoMapIntensity: 0.45,
+      roughness: 0.9,
+    });
+    const stepStoneCoords: Array<[number, number, number, number, number]> = [
+      [-6.05, -1.78, 0.56, 0.38, 0.24],
+      [-5.25, -2.06, 0.50, 0.36, -0.18],
+      [-4.48, -2.38, 0.54, 0.40, 0.35],
+      [-3.68, -2.66, 0.48, 0.35, -0.12],
+      [-2.88, -2.86, 0.52, 0.36, 0.22],
+    ];
+    const stepStoneGeo = new THREE.CylinderGeometry(0.5, 0.55, 0.045, 7);
+    for (const [sx, sz, sw, sd, srot] of stepStoneCoords) {
+      const sy = getCottageTerrainHeight(sx, sz);
+      const stone = new THREE.Mesh(stepStoneGeo, stepStoneMat);
+      stone.scale.set(sw, 1.0, sd);
+      stone.position.set(sx, sy + 0.012, sz);
+      stone.rotation.y = srot;
+      stone.receiveShadow = true;
+      stone.castShadow = false;
+      this.cottageGroup.add(stone);
+    }
+
+    // 2. ZERO-EXTRA-PASS AAA PLANAR-REFLECTIVE TWILIGHT LAKE WATER
+    //    - 128x128 analytical terrain heightmap DataTexture for exact shoreline depth feathering (0 extra passes!)
+    //    - 3 gentle shore-damped Gerstner vertex swells
+    //    - True 0.02 water Schlick Fresnel + Beer-Lambert shallow-to-deep color absorption
+    //    - Animated shoreline swash foam + concentric ripples around canoe & 6 dock pilings + Normal-Map Specular AA!
+    const isMobileWater =
+      typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+    const waterRtSize = isMobileWater ? 512 : 768;
+    const cottageHeightMapTex = this.createCottageHeightMapTexture();
+
+    this.lakeWater = new Water(new THREE.PlaneGeometry(78, 78, 44, 44), {
+      textureWidth: waterRtSize,
+      textureHeight: waterRtSize,
       waterNormals: this.assets.sprites.waterNormals,
       sunDirection: new THREE.Vector3(0.56, 0.13, -0.82).normalize(),
       sunColor: 0xff9438,
       waterColor: 0x091c40,
-      distortionScale: 1.95,
+      distortionScale: 1.85,
       fog: true,
     });
     this.lakeWater.rotation.x = -Math.PI / 2;
     this.lakeWater.position.set(6, WATER_LEVEL, -6);
 
-    // Tune ripple wave scale & enhance Water.js fragment shader for deep twilight blue-indigo & warm bonfire/sunset glints!
     const waterMat = this.lakeWater.material;
+    // Upgrade Water.js planar reflection texture to HalfFloatType for unclipped HDR sky & fire reflections!
+    const mirrorTex = waterMat.uniforms['mirrorSampler']?.value as THREE.Texture | undefined;
+    if (mirrorTex) {
+      mirrorTex.type = THREE.HalfFloatType;
+      mirrorTex.needsUpdate = true;
+    }
+
+    waterMat.transparent = true;
+    waterMat.depthWrite = false;
     waterMat.uniforms['size'].value = 3.1;
+    waterMat.uniforms['uTerrainHeightMap'] = { value: cottageHeightMapTex };
     waterMat.uniforms['uBonfirePos'] = {
       value: new THREE.Vector3(BONFIRE_POS.x, 0.78, BONFIRE_POS.z),
     };
     waterMat.uniforms['uBonfireFlicker'] = this.lakeBonfireFlicker;
+    waterMat.uniforms['uHeightFogColor'] = this.outdoorHeightFogColor;
+    waterMat.uniforms['uHeightFogDensity'] = this.outdoorHeightFogDensity;
+    waterMat.uniforms['uHeightFogMaxY'] = this.outdoorHeightFogMaxY;
+    waterMat.uniforms['uMieStrength'] = this.outdoorMieStrength;
+
+    // Gentle shore-damped 3-wave Gerstner swells in vertex shader!
+    waterMat.vertexShader = waterMat.vertexShader
+      .replace(
+        'uniform float time;',
+        'uniform float time;\nuniform sampler2D uTerrainHeightMap;',
+      )
+      .replace(
+        /void main\(\)\s*\{[\s\S]*?gl_Position\s*=\s*projectionMatrix\s*\*\s*mvPosition;/,
+        /* glsl */ `void main() {
+          vec4 wp = modelMatrix * vec4( position, 1.0 );
+          vec2 vhUv = clamp( ( wp.xz + 42.0 ) / 84.0, 0.0, 1.0 );
+          float vBedY = -1.5 + texture2D( uTerrainHeightMap, vhUv ).r * 2.1;
+          float vDepth = max( 0.0, (${WATER_LEVEL.toFixed(3)}) - vBedY );
+          float shoreDamp = smoothstep( 0.06, 0.45, vDepth );
+
+          float tG = time * 2.1;
+          float p1 = dot( wp.xz, vec2( -0.82, 0.57 ) ) * 0.62 + tG * 1.15;
+          float p2 = dot( wp.xz, vec2( -0.42, -0.91 ) ) * 0.95 + tG * 1.42;
+          float p3 = dot( wp.xz, vec2( 0.35, 0.94 ) ) * 1.38 + tG * 1.78;
+          float dy = ( sin( p1 ) * 0.014 + sin( p2 ) * 0.009 + sin( p3 ) * 0.005 ) * shoreDamp;
+          vec2 dxz = ( vec2( -0.82, 0.57 ) * cos( p1 ) * 0.012 + vec2( -0.42, -0.91 ) * cos( p2 ) * 0.007 ) * shoreDamp;
+          wp.y += dy;
+          wp.xz += dxz;
+
+          worldPosition = wp;
+          mirrorCoord = textureMatrix * wp;
+          vec4 mvPosition = viewMatrix * wp;
+          gl_Position = projectionMatrix * mvPosition;`,
+      );
+
     waterMat.fragmentShader = waterMat.fragmentShader
       .replace(
         'uniform vec3 waterColor;',
-        'uniform vec3 waterColor;\nuniform vec3 uBonfirePos;\nuniform float uBonfireFlicker;',
+        /* glsl */ `
+        uniform vec3 waterColor;
+        uniform sampler2D uTerrainHeightMap;
+        uniform vec3 uBonfirePos;
+        uniform float uBonfireFlicker;
+        uniform vec3 uHeightFogColor;
+        uniform float uHeightFogDensity;
+        uniform float uHeightFogMaxY;
+        uniform float uMieStrength;
+
+        vec2 concentricRipple( vec2 p, vec2 center, float t, float freq, float decay ) {
+          vec2 dVec = p - center;
+          float d = length( dVec );
+          if ( d > 2.4 || d < 0.04 ) return vec2( 0.0 );
+          float wave = cos( d * freq - t * 3.6 ) * exp( -d * decay ) * smoothstep( 0.04, 0.16, d );
+          return ( dVec / d ) * wave;
+        }
+        `,
+      )
+      .replace(
+        'vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );',
+        /* glsl */ `
+        // Query exact lakebed depth from zero-extra-pass analytical terrain heightmap!
+        vec2 hUv = clamp( ( worldPosition.xz + 42.0 ) / 84.0, 0.0, 1.0 );
+        float bedY = -1.5 + texture2D( uTerrainHeightMap, hUv ).r * 2.1;
+        float waterDepth = max( 0.0, (${WATER_LEVEL.toFixed(3)}) - bedY );
+
+        // Gentle concentric rings radiating from the red cottage canoe & all 6 dock pilings!
+        vec2 wpXZ = worldPosition.xz;
+        float rt = time * 1.8;
+        vec2 ringN = vec2( 0.0 );
+        ringN += concentricRipple( wpXZ, vec2( 2.95, -1.65 ), rt, 15.0, 1.75 ) * 0.16;
+        ringN += concentricRipple( wpXZ, vec2( 2.30, -4.27 ), rt + 0.4, 20.0, 2.6 ) * 0.10;
+        ringN += concentricRipple( wpXZ, vec2( 2.30, -2.83 ), rt + 1.1, 20.0, 2.6 ) * 0.10;
+        ringN += concentricRipple( wpXZ, vec2( 3.80, -4.27 ), rt + 1.8, 20.0, 2.6 ) * 0.10;
+        ringN += concentricRipple( wpXZ, vec2( 3.80, -2.83 ), rt + 2.5, 20.0, 2.6 ) * 0.10;
+        ringN += concentricRipple( wpXZ, vec2( 5.40, -4.27 ), rt + 3.2, 20.0, 2.6 ) * 0.10;
+        ringN += concentricRipple( wpXZ, vec2( 5.40, -2.83 ), rt + 3.9, 20.0, 2.6 ) * 0.10;
+
+        vec3 surfaceNormal = normalize( vec3( noise.x * 1.45 + ringN.x, max( 0.25, noise.z ), noise.y * 1.45 + ringN.y ) );
+
+        // Normal-Map Specular Anti-Aliasing (Kaplanyan/Toksvig variance dampening suppresses far-lake glitter!)
+        vec3 dNdx = dFdx( surfaceNormal );
+        vec3 dNdy = dFdy( surfaceNormal );
+        float normVar = clamp( dot( dNdx, dNdx ) + dot( dNdy, dNdy ), 0.0, 1.0 );
+        float specAA = 1.0 / ( 1.0 + normVar * 14.0 );
+        float aaShiny = mix( 150.0, 34.0, clamp( normVar * 10.0, 0.0, 1.0 ) );
+        `,
       )
       .replace(
         'sunLight( surfaceNormal, eyeDirection, 100.0, 2.0, 0.5, diffuseLight, specularLight );',
         /* glsl */ `
-        sunLight( surfaceNormal, eyeDirection, 145.0, 2.6, 0.42, diffuseLight, specularLight );
+        sunLight( surfaceNormal, eyeDirection, aaShiny, 2.55 * specAA, 0.42, diffuseLight, specularLight );
         // Crisp warm twilight sunset sheen + flickering shoreline bonfire glints across lake ripples!
         vec3 sunRefl = normalize( reflect( -sunDirection, surfaceNormal ) );
-        float sunBroad = pow( max( 0.0, dot( eyeDirection, sunRefl ) ), 26.0 );
+        float sunBroad = pow( max( 0.0, dot( eyeDirection, sunRefl ) ), 26.0 ) * specAA;
         specularLight += sunBroad * sunColor * 0.34;
 
         vec3 toFire = uBonfirePos - worldPosition.xyz;
@@ -1295,19 +1903,63 @@ export class EnvironmentManager {
         vec3 fireDir = toFire / max( fireDist, 0.001 );
         vec3 fireRefl = normalize( reflect( -fireDir, surfaceNormal ) );
         float fireAtten = 1.0 / ( 1.0 + fireDist * fireDist * 0.042 );
-        float fireSpec = pow( max( 0.0, dot( eyeDirection, fireRefl ) ), 48.0 );
+        float fireSpec = pow( max( 0.0, dot( eyeDirection, fireRefl ) ), 48.0 ) * specAA;
         float fireBroad = pow( max( 0.0, dot( eyeDirection, fireRefl ) ), 10.0 );
-        vec3 bonfireGlint = vec3( 1.0, 0.48, 0.12 ) * ( fireSpec * 2.2 + fireBroad * 0.48 ) * fireAtten * uBonfireFlicker;
+        vec3 bonfireGlint = vec3( 1.0, 0.48, 0.12 ) * ( fireSpec * 1.9 + fireBroad * 0.24 ) * fireAtten * uBonfireFlicker;
         `,
+      )
+      .replace(
+        'float rf0 = 0.3;',
+        'float rf0 = 0.02;',
       )
       .replace(
         'vec3 albedo = mix( ( sunColor * diffuseLight * 0.3 + scatter ) * getShadowMask(), ( vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight ), reflectance);',
         /* glsl */ `
-        // Rich deep twilight blue-indigo water body + crisp sky/shore mirror reflection + warm sunset & bonfire glints!
-        vec3 deepWater = ( sunColor * diffuseLight * 0.18 + scatter * vec3( 0.72, 0.88, 1.38 ) + vec3( 0.010, 0.026, 0.068 ) ) * getShadowMask();
-        vec3 twilightRefl = reflectionSample * vec3( 0.84, 0.90, 1.08 ) + vec3( 0.012, 0.025, 0.062 );
+        // Beer-Lambert shallow-to-deep color absorption (clear golden-teal shoreline -> deep twilight indigo lake!)
+        vec3 absorption = exp( -waterDepth * vec3( 2.35, 1.05, 0.58 ) );
+        float shMask = getShadowMask();
+        vec3 shallowBody = vec3( 0.12, 0.18, 0.19 ) * ( 0.65 + 0.35 * shMask ) + sunColor * diffuseLight * 0.16;
+        vec3 deepWater = ( sunColor * diffuseLight * 0.18 + scatter * vec3( 0.72, 0.88, 1.38 ) + vec3( 0.008, 0.024, 0.064 ) ) * shMask;
+        vec3 waterBody = mix( deepWater, shallowBody, absorption * 0.72 );
+
+        vec3 twilightRefl = reflectionSample * vec3( 0.84, 0.90, 1.08 ) + vec3( 0.010, 0.022, 0.056 );
         vec3 glints = specularLight * ( 0.42 + reflectionSample * 0.65 ) + bonfireGlint;
-        vec3 albedo = mix( deepWater, twilightRefl, clamp( reflectance * 0.94, 0.18, 0.95 ) ) + glints;
+        vec3 albedo = mix( waterBody, twilightRefl, clamp( reflectance * 0.98 + 0.06, 0.06, 0.96 ) ) + glints;
+
+        // Animated lacy shoreline swash foam bands hugging the sandy cove & boulders (domain-warped for organic curves!)
+        float foamWarp = noise.x * 0.055 + sin( wpXZ.x * 0.95 + wpXZ.y * 0.72 ) * 0.028;
+        float foamDepth = max( 0.0, waterDepth + foamWarp );
+        float swash = sin( foamDepth * 32.0 - time * 3.8 + noise.x * 5.0 + noise.y * 3.8 );
+        float swashBreak = smoothstep( -0.35, 0.55, sin( wpXZ.x * 2.1 - wpXZ.y * 1.7 + noise.y * 4.2 ) );
+        float swashBand = smoothstep( 0.36, 0.88, swash ) * swashBreak * smoothstep( 0.28, 0.025, foamDepth ) * smoothstep( 0.0, 0.032, waterDepth );
+        float lapLine = smoothstep( 0.064, 0.014, foamDepth ) * smoothstep( 0.0, 0.018, waterDepth ) * ( 0.38 + 0.62 * smoothstep( -0.2, 0.8, sin( wpXZ.x * 2.9 + wpXZ.y * 2.4 - time * 3.2 + noise.x * 5.5 ) ) );
+        float foamMask = clamp( swashBand * 0.36 + lapLine * 0.32, 0.0, 0.54 );
+        vec3 foamColor = vec3( 0.56, 0.54, 0.60 ) + sunColor * 0.18;
+        albedo = mix( albedo, foamColor, foamMask );
+        `,
+      )
+      .replace(
+        'gl_FragColor = vec4( outgoingLight, alpha );',
+        /* glsl */ `
+        // Soft shoreline depth-feathered alpha (eliminates hard sand-water intersection seam!)
+        float shoreAlpha = smoothstep( 0.0, 0.068, waterDepth );
+        float bodyAlpha = mix( shoreAlpha * 0.76, 1.0, smoothstep( 0.05, 0.24, waterDepth ) );
+        float finalAlpha = clamp( bodyAlpha + foamMask * 0.38, 0.0, 1.0 ) * alpha;
+        gl_FragColor = vec4( outgoingLight, finalAlpha );
+        `,
+      )
+      .replace(
+        '#include <fog_fragment>',
+        /* glsl */ `
+        #include <fog_fragment>
+        #ifdef USE_FOG
+          float wfDist = length( worldPosition.xyz - cameraPosition );
+          float wfHeight = exp( -max( 0.0, worldPosition.y + 0.16 ) * 1.12 ) * smoothstep( uHeightFogMaxY + 1.6, -0.20, worldPosition.y );
+          float wfFactor = clamp( 1.0 - exp( -wfDist * uHeightFogDensity * wfHeight ), 0.0, 0.36 );
+          vec3 wfRay = normalize( worldPosition.xyz - cameraPosition );
+          float wfMie = pow( max( 0.0, dot( wfRay, sunDirection ) ), 6.0 ) * uMieStrength * smoothstep( 5.0, 28.0, wfDist );
+          gl_FragColor.rgb = mix( gl_FragColor.rgb, uHeightFogColor + sunColor * wfMie * 0.55, wfFactor );
+        #endif
         `,
       );
     waterMat.needsUpdate = true;
@@ -1518,7 +2170,16 @@ export class EnvironmentManager {
       t.options.leaves.size = 4.1;
       t.options.leaves.tint = 0x4b6e4a;
     });
-    this.animatedTrees.push(pineSm, pineMd, evergreenBushTall, evergreenBushLow);
+
+    // Collect batched GPU InstancedMesh placements (near-shore casts shadows; far-shore skips shadow pass for 60fps!)
+    const nearPineSmBatch: TreePlacement[] = [];
+    const nearPineMdBatch: TreePlacement[] = [];
+    const nearBushTallBatch: TreePlacement[] = [];
+    const nearBushLowBatch: TreePlacement[] = [];
+    const farPineSmBatch: TreePlacement[] = [];
+    const farPineMdBatch: TreePlacement[] = [];
+    const farBushTallBatch: TreePlacement[] = [];
+    const farBushLowBatch: TreePlacement[] = [];
 
     // Near-shore cottage bluff & south woods pine trees — EVERY single one sits on dark mossy forest floor
     // with sculpted mossy root mounds, Poly Haven granite forest rocks, woodland tufts & low Bush 3 undergrowth!
@@ -1567,9 +2228,14 @@ export class EnvironmentManager {
 
     for (const [px, pz, sc, kind, ry] of nearPineSpots) {
       const py = getCottageTerrainHeight(px, pz);
-      const arch = kind === 'md' ? pineMd : pineSm;
-      const pTree = this.cloneTreeArchetype(arch, px, py - 0.52, pz, sc, ry);
-      this.cottageGroup.add(pTree);
+      (kind === 'md' ? nearPineMdBatch : nearPineSmBatch).push({
+        x: px,
+        y: py - 0.52,
+        z: pz,
+        scale: sc,
+        rotY: ry,
+        colorJitter: fRand(),
+      });
 
       // 1. Dark mossy pine-needle root mound hugging the trunk collar
       const mound = new THREE.Mesh(rootMoundGeo, rootMoundMat);
@@ -1608,8 +2274,14 @@ export class EnvironmentManager {
       const b1x = px + Math.cos(bushAng1) * b1Dist;
       const b1z = pz + Math.sin(bushAng1) * b1Dist;
       const b1y = getCottageTerrainHeight(b1x, b1z);
-      const b1 = this.cloneTreeArchetype(evergreenBushLow, b1x, b1y - 0.36, b1z, 0.78 + fRand() * 0.26, fRand() * Math.PI * 2);
-      this.cottageGroup.add(b1);
+      nearBushLowBatch.push({
+        x: b1x,
+        y: b1y - 0.36,
+        z: b1z,
+        scale: 0.78 + fRand() * 0.26,
+        rotY: fRand() * Math.PI * 2,
+        colorJitter: fRand(),
+      });
 
       if (kind === 'md' || pz > 7.5 || px > -7.8) {
         const bushAng2 = toCenterAng + (fRand() > 0.5 ? 1 : -1) * (1.15 + fRand() * 0.55);
@@ -1617,8 +2289,14 @@ export class EnvironmentManager {
         const b2x = px + Math.cos(bushAng2) * b2Dist;
         const b2z = pz + Math.sin(bushAng2) * b2Dist;
         const b2y = getCottageTerrainHeight(b2x, b2z);
-        const b2 = this.cloneTreeArchetype(evergreenBushLow, b2x, b2y - 0.38, b2z, 0.68 + fRand() * 0.26, fRand() * Math.PI * 2);
-        this.cottageGroup.add(b2);
+        nearBushLowBatch.push({
+          x: b2x,
+          y: b2y - 0.38,
+          z: b2z,
+          scale: 0.68 + fRand() * 0.26,
+          rotY: fRand() * Math.PI * 2,
+          colorJitter: fRand(),
+        });
       }
 
       // 5. Woodland moss/fern soil tufts ringing every pine root mound
@@ -1668,6 +2346,44 @@ export class EnvironmentManager {
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
+    // GPU wind sway + root-to-tip ambient occlusion + subtle sunset backlit rim on Cottage woodland tufts!
+    forestTuftMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWindTime = this.grassUniformTime;
+      shader.vertexShader =
+        `uniform float uWindTime;\nvarying float vBladeH;\nvarying vec3 vWorldPos;\n` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          /* glsl */ `
+          #include <begin_vertex>
+          vBladeH = clamp(position.y / 0.125, 0.0, 1.0);
+          #ifdef USE_INSTANCING
+            vec4 instWorld = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          #else
+            vec4 instWorld = vec4(0.0, 0.0, 0.0, 1.0);
+          #endif
+          float gust = sin(uWindTime * 1.65 + instWorld.x * 0.62 + instWorld.z * 0.48) * 0.028
+                     + sin(uWindTime * 3.1 + instWorld.z * 1.15) * 0.010;
+          transformed.x += gust * vBladeH * vBladeH;
+          transformed.z += gust * 0.52 * vBladeH * vBladeH;
+          vec4 ftWp = vec4(transformed, 1.0);
+          #ifdef USE_INSTANCING
+            ftWp = instanceMatrix * ftWp;
+          #endif
+          vWorldPos = (modelMatrix * ftWp).xyz;
+          `,
+        );
+      shader.fragmentShader =
+        `varying float vBladeH;\nvarying vec3 vWorldPos;\n` +
+        shader.fragmentShader.replace(
+          '#include <color_fragment>',
+          /* glsl */ `
+          #include <color_fragment>
+          float ao = mix(0.45, 1.12, smoothstep(0.0, 0.85, vBladeH));
+          diffuseColor.rgb *= ao;
+          `,
+        );
+      this.injectOutdoorAtmosphereFog(shader);
+    };
     const forestTuftInst = new THREE.InstancedMesh(forestTuftGeo, forestTuftMat, forestTuftTransforms.length);
     forestTuftInst.receiveShadow = true;
     const fDummy = new THREE.Object3D();
@@ -1804,14 +2520,6 @@ export class EnvironmentManager {
     ];
     for (const [px, pz, sc, kind, ry] of pineSpots) {
       const py = getCottageTerrainHeight(px, pz);
-      const arch =
-        kind === 'md'
-          ? pineMd
-          : kind === 'sm'
-            ? pineSm
-            : kind === 'bushA'
-              ? evergreenBushTall
-              : evergreenBushLow;
       const isFarShore = pz < -13.5 || px > 13.5;
       // Root deeply into hillside slope so ZERO horizontal trunk cutoffs ever appear from any orbit/FPV angle!
       const sinkDepth =
@@ -1822,9 +2530,36 @@ export class EnvironmentManager {
           : isFarShore
             ? 0.95
             : 0.55;
-      const pTree = this.cloneTreeArchetype(arch, px, py - sinkDepth, pz, sc, ry);
-      this.cottageGroup.add(pTree);
+      const entry: TreePlacement = {
+        x: px,
+        y: py - sinkDepth,
+        z: pz,
+        scale: sc,
+        rotY: ry,
+        colorJitter: fRand(),
+      };
+      if (isFarShore) {
+        if (kind === 'md') farPineMdBatch.push(entry);
+        else if (kind === 'sm') farPineSmBatch.push(entry);
+        else if (kind === 'bushA') farBushTallBatch.push(entry);
+        else farBushLowBatch.push(entry);
+      } else {
+        if (kind === 'md') nearPineMdBatch.push(entry);
+        else if (kind === 'sm') nearPineSmBatch.push(entry);
+        else if (kind === 'bushA') nearBushTallBatch.push(entry);
+        else nearBushLowBatch.push(entry);
+      }
     }
+
+    // Batch entire Cottage evergreen forest into 8 GPU InstancedMesh pairs (drops ~240 draw calls -> 16!)
+    this.addInstancedTrees(this.cottageGroup, pineSm, nearPineSmBatch, true);
+    this.addInstancedTrees(this.cottageGroup, pineMd, nearPineMdBatch, true);
+    this.addInstancedTrees(this.cottageGroup, evergreenBushTall, nearBushTallBatch, true);
+    this.addInstancedTrees(this.cottageGroup, evergreenBushLow, nearBushLowBatch, true);
+    this.addInstancedTrees(this.cottageGroup, pineSm, farPineSmBatch, false);
+    this.addInstancedTrees(this.cottageGroup, pineMd, farPineMdBatch, false);
+    this.addInstancedTrees(this.cottageGroup, evergreenBushTall, farBushTallBatch, false);
+    this.addInstancedTrees(this.cottageGroup, evergreenBushLow, farBushLowBatch, false);
   }
 
   private tintChairWood(chair: THREE.Object3D, hexColor: number): void {
@@ -1840,8 +2575,114 @@ export class EnvironmentManager {
     });
   }
 
+  /** Creates a camera-facing GPU billboard ShaderMaterial sampling a 4x4 animated flipbook with smooth cross-frame blending. */
+  private createFlipbookBillboardMaterial(options: {
+    map: THREE.Texture;
+    color: THREE.Color;
+    additive: boolean;
+    isFlame: boolean;
+    fireTint?: number;
+  }): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: options.map },
+        uColor: { value: options.color.clone() },
+        uScale: { value: new THREE.Vector2(1, 1) },
+        uRot: { value: 0 },
+        uFrame: { value: 0 },
+        uOpacity: { value: 1 },
+        uTime: this.grassUniformTime,
+        uPhase: { value: 0 },
+        uFireTint: { value: options.fireTint ?? 0 },
+      },
+      vertexShader: /* glsl */ `
+        uniform vec2 uScale;
+        uniform float uRot;
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          // Spherical camera-aligned billboard in view space (matches THREE.Sprite with zero CPU lookAt!)
+          vec4 mvCenter = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float c = cos(uRot);
+          float s = sin(uRot);
+          vec2 rPos = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
+          mvCenter.xy += rPos * uScale;
+          gl_Position = projectionMatrix * mvCenter;
+        }
+      `,
+      fragmentShader: options.isFlame
+        ? /* glsl */ `
+          uniform sampler2D uMap;
+          uniform vec3 uColor;
+          uniform float uFrame;
+          uniform float uOpacity;
+          uniform float uTime;
+          uniform float uPhase;
+          varying vec2 vUv;
+
+          vec4 sampleCell(vec2 uv, float idx) {
+            float i = mod(floor(idx), 16.0);
+            float col = mod(i, 4.0);
+            float row = floor(i / 4.0);
+            vec2 cellUv = (uv * 0.94 + 0.03 + vec2(col, 3.0 - row)) * 0.25;
+            return texture2D(uMap, cellUv);
+          }
+
+          void main() {
+            vec2 uv = vUv;
+            // Subtle upward heat-shimmer turbulence inside each flame tongue
+            uv.x = clamp(uv.x + sin(uv.y * 9.0 - uTime * 7.5 + uPhase) * 0.035 * uv.y, 0.02, 0.98);
+            float f0 = floor(uFrame);
+            float f1 = mod(f0 + 1.0, 16.0);
+            float blend = fract(uFrame);
+            vec4 tex = mix(sampleCell(uv, f0), sampleCell(uv, f1), blend);
+            // Soft bottom & radial fade so flames meld smoothly out of glowing logs (zero hard clipping edge!)
+            float bottomSoft = smoothstep(0.0, 0.16, vUv.y);
+            float edgeSoft = smoothstep(0.0, 0.12, vUv.x) * smoothstep(1.0, 0.88, vUv.x);
+            float a = tex.a * uOpacity * bottomSoft * edgeSoft;
+            if (a < 0.008) discard;
+            // HDR blackbody emission drives authentic warm AgX Bloom!
+            gl_FragColor = vec4(tex.rgb * uColor * 1.48, a);
+          }
+        `
+        : /* glsl */ `
+          uniform sampler2D uMap;
+          uniform vec3 uColor;
+          uniform float uFrame;
+          uniform float uOpacity;
+          uniform float uFireTint;
+          varying vec2 vUv;
+
+          vec4 sampleCell(vec2 uv, float idx) {
+            float i = mod(floor(idx), 16.0);
+            float col = mod(i, 4.0);
+            float row = floor(i / 4.0);
+            vec2 cellUv = (uv * 0.94 + 0.03 + vec2(col, 3.0 - row)) * 0.25;
+            return texture2D(uMap, cellUv);
+          }
+
+          void main() {
+            float f0 = floor(uFrame);
+            float f1 = mod(f0 + 1.0, 16.0);
+            float blend = fract(uFrame);
+            vec4 tex = mix(sampleCell(vUv, f0), sampleCell(vUv, f1), blend);
+            float a = tex.a * uOpacity;
+            if (a < 0.004) discard;
+            // Subtle warm campfire under-lighting on the bottom belly of rising woodsmoke!
+            vec3 smokeCol = mix(uColor, vec3(0.95, 0.48, 0.18), (1.0 - vUv.y) * uFireTint);
+            gl_FragColor = vec4(tex.rgb * smokeCol, a);
+          }
+        `,
+      transparent: true,
+      depthWrite: false,
+      blending: options.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+      toneMapped: !options.isFlame,
+      fog: false,
+    });
+  }
+
   private buildVolumetricBonfireFX(origin: THREE.Vector3): void {
-    // 11 Camera-facing organic flickering flame tongue billboards (HDR toneMapped: false -> natural Bloom glow!)
+    // 11 Camera-facing 4x4 animated flipbook flame billboards (HDR toneMapped: false -> natural Bloom glow!)
     const flameSpecs: Array<[number, number, number, number, number, number]> = [
       // [ox, oz, baseY, w, h, speed]
       [0.0, 0.0, 0.62, 0.72, 1.25, 4.2],
@@ -1858,21 +2699,22 @@ export class EnvironmentManager {
     ];
 
     flameSpecs.forEach(([ox, oz, by, bw, bh, sp], idx) => {
-      const mat = new THREE.SpriteMaterial({
-        map: this.assets.sprites.flameTongue,
-        color: idx % 3 === 0 ? 0xffd27a : 0xff7b29,
-        transparent: true,
-        opacity: 0.92,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
+      const mat = this.createFlipbookBillboardMaterial({
+        map: this.assets.sprites.flameFlipbook,
+        color: new THREE.Color(idx % 3 === 0 ? 0xffd682 : 0xff8432),
+        additive: true,
+        isFlame: true,
       });
-      const sprite = new THREE.Sprite(mat);
-      sprite.position.set(origin.x + ox, by, origin.z + oz);
-      sprite.scale.set(bw, bh, 1);
-      this.cottageGroup.add(sprite);
+      mat.uniforms.uScale.value.set(bw, bh);
+      mat.uniforms.uOpacity.value = 0.90;
+      mat.uniforms.uPhase.value = idx * 1.37;
+      const mesh = new THREE.Mesh(this.flipbookQuadGeo, mat);
+      mesh.position.set(origin.x + ox, by, origin.z + oz);
+      mesh.frustumCulled = false;
+      this.cottageGroup.add(mesh);
       this.flameBillboards.push({
-        sprite,
+        mesh,
+        mat,
         offsetX: ox,
         offsetZ: oz,
         phase: idx * 1.37,
@@ -1883,16 +2725,17 @@ export class EnvironmentManager {
       });
     });
 
-    // Wispy curling campfire woodsmoke drifting above the roaring flames!
+    // Wispy curling 4x4 flipbook campfire woodsmoke drifting above the roaring flames (with warm fire-lit underside!)
     this.spawnSmokeEmitter(
       this.cottageGroup,
       new THREE.Vector3(origin.x, 1.12, origin.z),
       this.bonfireSmokeParticles,
       9,
-      0.55,
-      2.1,
-      0.24,
+      0.58,
+      2.15,
+      0.26,
       0.52,
+      0.42,
     );
 
     // 55 Soft Round Glowing Bonfire Sparks rising & swirling into the evening sky!
@@ -1941,21 +2784,25 @@ export class EnvironmentManager {
     maxScale: number,
     maxOpacity: number,
     riseSpeed: number,
+    fireTint = 0,
   ): void {
     for (let i = 0; i < count; i++) {
-      const mat = new THREE.SpriteMaterial({
-        map: this.assets.sprites.smokePuff,
-        color: 0xdce4ee,
-        transparent: true,
-        opacity: 0,
-        depthWrite: false,
+      const mat = this.createFlipbookBillboardMaterial({
+        map: this.assets.sprites.smokeFlipbook,
+        color: new THREE.Color(0xdce4ee),
+        additive: false,
+        isFlame: false,
+        fireTint,
       });
-      const sprite = new THREE.Sprite(mat);
-      sprite.position.copy(origin);
-      parent.add(sprite);
+      mat.uniforms.uOpacity.value = 0;
+      const mesh = new THREE.Mesh(this.flipbookQuadGeo, mat);
+      mesh.position.copy(origin);
+      mesh.frustumCulled = false;
+      parent.add(mesh);
       const maxAge = 2.8 + (i % 3) * 0.7;
       targetArr.push({
-        sprite,
+        mesh,
+        mat,
         origin: origin.clone(),
         age: (i / count) * maxAge,
         maxAge,
@@ -1965,31 +2812,39 @@ export class EnvironmentManager {
         baseScale,
         maxScale,
         maxOpacity,
-        rotSpeed: (Math.random() - 0.5) * 0.45,
+        rot: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 0.42,
+        frameOffset: (i / count) * 16,
+        fireTint,
       });
     }
   }
 
   private updateSmokeList(list: SmokeParticle[], dt: number, visible: boolean, tintHex: number): void {
     for (const p of list) {
-      p.sprite.visible = visible;
+      p.mesh.visible = visible;
       if (!visible) continue;
       p.age += dt;
       if (p.age >= p.maxAge) {
         p.age = 0;
       }
       const t = p.age / p.maxAge; // 0..1
-      const mat = p.sprite.material as THREE.SpriteMaterial;
-      mat.color.setHex(tintHex);
-      mat.rotation += p.rotSpeed * dt;
+      p.rot += p.rotSpeed * dt;
+      const u = p.mat.uniforms;
+      (u.uColor.value as THREE.Color).setHex(tintHex);
+      u.uRot.value = p.rot;
+      // Advance smoothly through all 16 gaseous curling flipbook frames across the puff's lifetime!
+      u.uFrame.value = (p.frameOffset + t * 14.0) % 16.0;
+      // Warm campfire glow fades out naturally as smoke rises away from the firebed
+      u.uFireTint.value = p.fireTint * Math.max(0, 1.0 - t * 1.45);
       // Smooth fade-in then graceful dissolve
       const fadeIn = Math.min(1, t / 0.22);
       const fadeOut = Math.pow(Math.max(0, 1 - t), 1.4);
-      mat.opacity = fadeIn * fadeOut * p.maxOpacity;
+      u.uOpacity.value = fadeIn * fadeOut * p.maxOpacity;
 
       const sc = p.baseScale + (p.maxScale - p.baseScale) * Math.pow(t, 0.78);
-      p.sprite.scale.set(sc, sc, 1);
-      p.sprite.position.set(
+      (u.uScale.value as THREE.Vector2).set(sc, sc);
+      p.mesh.position.set(
         p.origin.x + p.driftX * p.age + Math.sin(this.elapsed * 1.1 + p.maxAge * 3) * 0.1 * t,
         p.origin.y + p.riseSpeed * p.age,
         p.origin.z + p.driftZ * p.age,
@@ -2139,6 +2994,32 @@ export class EnvironmentManager {
       this.scene.fog = new THREE.FogExp2(0x322a48, 0.0064);
     }
 
+    // Sync shared outdoor foliage backlighting, height mist & warm Mie sun-scatter uniforms!
+    this.outdoorSunDir.value.copy(this.sunLight.position).normalize();
+    const sunScale = Math.min(1.18, Math.max(0.08, this.sunLight.intensity / 2.8));
+    this.outdoorSunLightCol.value.copy(this.sunLight.color).multiplyScalar(sunScale);
+    if (theme === 'golden') {
+      this.outdoorHeightFogColor.value.setHex(0xd6966a);
+      this.outdoorHeightFogDensity.value = 0.013;
+      this.outdoorHeightFogMaxY.value = 2.5;
+      this.outdoorMieStrength.value = 0.28;
+    } else if (theme === 'sunny') {
+      this.outdoorHeightFogColor.value.setHex(0x9ed2ff);
+      this.outdoorHeightFogDensity.value = 0.0045;
+      this.outdoorHeightFogMaxY.value = 2.2;
+      this.outdoorMieStrength.value = 0.14;
+    } else if (theme === 'night') {
+      this.outdoorHeightFogColor.value.setHex(0x0a142d);
+      this.outdoorHeightFogDensity.value = 0.017;
+      this.outdoorHeightFogMaxY.value = 2.0;
+      this.outdoorMieStrength.value = 0.04;
+    } else if (theme === 'cottage') {
+      this.outdoorHeightFogColor.value.setHex(0x4b3f66);
+      this.outdoorHeightFogDensity.value = 0.022;
+      this.outdoorHeightFogMaxY.value = 1.9;
+      this.outdoorMieStrength.value = 0.28;
+    }
+
     this.callbacks.onNightModeChanged?.(meta.isNightGlow);
     this.callbacks.onSettingChanged?.(meta);
   }
@@ -2154,11 +3035,6 @@ export class EnvironmentManager {
 
     this.grassUniformTime.value = this.elapsed;
     this.sunnySkyTime.value = this.elapsed;
-
-    // Live subtle foliage wind sway on ez-tree branching archetypes
-    for (const t of this.animatedTrees) {
-      t.update(this.elapsed);
-    }
 
     // Subtle crisp hero-star twinkle in Night Glow
     if (this.nightSkyGroup.visible) {
@@ -2220,18 +3096,23 @@ export class EnvironmentManager {
         m.emissiveIntensity = 3.2 * flicker;
       }
 
-      // Animate layered billboard flame tongues roaring organically!
+      // Animate layered 4x4 flipbook flame billboards roaring organically!
       for (const f of this.flameBillboards) {
         const t = this.elapsed * f.speed + f.phase;
-        const stretch = 0.88 + Math.sin(t) * 0.18 + Math.cos(t * 1.7) * 0.09;
-        const swayX = Math.sin(t * 0.75) * 0.065;
-        const swayZ = Math.cos(t * 0.68) * 0.06;
-        f.sprite.position.set(
+        const stretch = 0.90 + Math.sin(t) * 0.16 + Math.cos(t * 1.7) * 0.08;
+        const swayX = Math.sin(t * 0.75) * 0.06;
+        const swayZ = Math.cos(t * 0.68) * 0.055;
+        f.mesh.position.set(
           BONFIRE_POS.x + f.offsetX + swayX,
           f.baseY + (stretch - 1.0) * 0.22,
           BONFIRE_POS.z + f.offsetZ + swayZ,
         );
-        f.sprite.scale.set(f.baseW * (0.94 + Math.cos(t * 1.3) * 0.1), f.baseH * stretch, 1);
+        (f.mat.uniforms.uScale.value as THREE.Vector2).set(
+          f.baseW * (0.94 + Math.cos(t * 1.3) * 0.09),
+          f.baseH * stretch,
+        );
+        // Smooth 14 fps animated 4x4 fire flipbook playback with per-tongue phase offset!
+        f.mat.uniforms.uFrame.value = (this.elapsed * (11.5 + f.speed * 0.7) + f.phase * 2.3) % 16.0;
       }
 
       // Wispy bonfire woodsmoke (warm fire-lit underside tint!)

@@ -70,6 +70,8 @@ export interface HolyBoardAssets {
     glowOrb: THREE.CanvasTexture;
     smokePuff: THREE.CanvasTexture;
     flameTongue: THREE.CanvasTexture;
+    flameFlipbook: THREE.CanvasTexture;
+    smokeFlipbook: THREE.CanvasTexture;
     waterNormals: THREE.CanvasTexture;
   };
   garage: LoadedGarageAssets;
@@ -401,6 +403,167 @@ function createFlameTongueTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+/** Seamless 4x4 (16-frame) animated blackbody bonfire flame flipbook atlas! */
+function createFlameFlipbookTexture(): THREE.CanvasTexture {
+  const cols = 4;
+  const rows = 4;
+  const cell = 128;
+  const size = cell * cols;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  const TAU = Math.PI * 2;
+
+  for (let frame = 0; frame < cols * rows; frame++) {
+    const col = frame % cols;
+    const row = Math.floor(frame / cols);
+    const phi = (frame / (cols * rows)) * TAU;
+    const ox = col * cell;
+    const oy = row * cell;
+
+    for (let py = 0; py < cell; py++) {
+      // v = 0 at cell bottom, 1 at cell top
+      const v = 1 - py / (cell - 1);
+      for (let px = 0; px < cell; px++) {
+        const u = (px / (cell - 1)) * 2 - 1;
+
+        // Rising turbulent curl + detaching tip lick (periodic across phi ∈ [0, TAU))
+        const curl =
+          Math.sin(v * 6.2 - phi) * 0.16 * v +
+          Math.sin(v * 12.6 - phi * 2.0 + 1.1) * 0.075 * v +
+          Math.cos(v * 4.2 + phi) * 0.045 * (1 - v * 0.4);
+        const width =
+          Math.pow(Math.max(0.001, 1 - v), 0.68) *
+          (0.64 + 0.24 * Math.sin(v * Math.PI) + 0.08 * Math.sin(v * 7.5 - phi));
+        const dx = (u - curl) / Math.max(0.055, width);
+        const radial = Math.max(0, 1 - dx * dx);
+
+        // Multi-harmonic rising flame tongues & licking voids
+        const streak =
+          0.66 +
+          0.34 *
+            Math.sin(u * 7.5 + v * 6.8 - phi) *
+            Math.cos(v * 10.5 - phi * 2.0 - u * 3.8);
+        const tipLick =
+          0.84 + 0.24 * Math.sin(v * 9.5 - phi * 2.0 + u * 4.5) * Math.max(0, v - 0.35);
+
+        // Generous cell border margins so bilinear filtering never bleeds across flipbook tiles
+        const edgeFade = Math.min(1, Math.max(0, (0.92 - Math.abs(u)) / 0.14));
+        const bottomFade = Math.min(1, Math.max(0, (v - 0.04) / 0.16));
+        const topFade = Math.min(1, Math.max(0, (0.95 - v) / 0.28));
+        const intensity = Math.min(
+          1,
+          Math.pow(radial, 1.32) * bottomFade * topFade * edgeFade * Math.max(0, streak * tipLick),
+        );
+
+        // Blackbody campfire temperature gradient (incandescent white-yellow base -> amber -> crimson tip)
+        const heat = Math.min(1, Math.max(0, intensity * (1.32 - v * 0.72)));
+        const r = Math.min(255, Math.round(heat > 0.14 ? 255 : heat * 1820));
+        const g = Math.min(255, Math.round(Math.pow(heat, 1.42) * 248));
+        const b = Math.min(255, Math.round(Math.pow(heat, 3.1) * 218));
+        const a = Math.min(255, Math.round(Math.pow(intensity, 0.88) * 255));
+
+        const idx = ((oy + py) * size + (ox + px)) * 4;
+        d[idx] = r;
+        d[idx + 1] = g;
+        d[idx + 2] = b;
+        d[idx + 3] = a;
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+/** Seamless 4x4 (16-frame) curling gaseous smoke flipbook atlas! */
+function createSmokeFlipbookTexture(): THREE.CanvasTexture {
+  const cols = 4;
+  const rows = 4;
+  const cell = 128;
+  const size = cell * cols;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const TAU = Math.PI * 2;
+  let seed = 419283;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  // Pre-generate 22 drifting soft cloud lobes with periodic Lissajous curl orbits
+  const lobes = Array.from({ length: 22 }, () => ({
+    baseAng: rand() * TAU,
+    baseDist: Math.pow(rand(), 0.72) * 24,
+    orbitR: 3.5 + rand() * 6.5,
+    orbitPhase: rand() * TAU,
+    orbitFreq: rand() > 0.5 ? 1 : 2,
+    r: 16 + rand() * 20,
+    alpha: 0.055 + rand() * 0.06,
+  }));
+
+  for (let frame = 0; frame < cols * rows; frame++) {
+    const col = frame % cols;
+    const row = Math.floor(frame / cols);
+    const phi = (frame / (cols * rows)) * TAU;
+    const ox = col * cell;
+    const oy = row * cell;
+    const cx = ox + cell * 0.5;
+    const cy = oy + cell * 0.5;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(ox + 2, oy + 2, cell - 4, cell - 4);
+    ctx.clip();
+
+    for (const l of lobes) {
+      const ang = l.baseAng + Math.sin(phi + l.orbitPhase) * 0.35;
+      const lx = cx + Math.cos(ang) * l.baseDist + Math.cos(phi * l.orbitFreq + l.orbitPhase) * l.orbitR;
+      const ly = cy + Math.sin(ang) * l.baseDist + Math.sin(phi * l.orbitFreq + l.orbitPhase * 1.3) * l.orbitR;
+      const lr = l.r * (0.9 + 0.14 * Math.sin(phi + l.orbitPhase));
+      const g = ctx.createRadialGradient(lx, ly, 1, lx, ly, lr);
+      g.addColorStop(0, `rgba(242, 245, 250, ${l.alpha})`);
+      g.addColorStop(0.52, `rgba(218, 224, 232, ${l.alpha * 0.52})`);
+      g.addColorStop(1, 'rgba(200, 208, 220, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(ox, oy, cell, cell);
+    }
+
+    // Soft radial mask inside each cell so smoke puffs never touch flipbook tile edges
+    ctx.globalCompositeOperation = 'destination-in';
+    const mask = ctx.createRadialGradient(cx, cy, cell * 0.18, cx, cy, cell * 0.46);
+    mask.addColorStop(0, 'rgba(255,255,255,1)');
+    mask.addColorStop(0.75, 'rgba(255,255,255,0.85)');
+    mask.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = mask;
+    ctx.fillRect(ox, oy, cell, cell);
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
 /** Seamless periodic multi-octave tileable normal map for Three.js Water.js ripples! */
 function createWaterNormalsTexture(): THREE.CanvasTexture {
   const size = 256;
@@ -600,6 +763,8 @@ export async function loadAllHolyBoardAssets(
       glowOrb: createGlowOrbTexture(),
       smokePuff: createSmokePuffTexture(),
       flameTongue: createFlameTongueTexture(),
+      flameFlipbook: createFlameFlipbookTexture(),
+      smokeFlipbook: createSmokeFlipbookTexture(),
       waterNormals: createWaterNormalsTexture(),
     },
     garage,

@@ -75,7 +75,12 @@ export interface ActiveWasherBody {
 export type CollisionSoundKind = 'carpet' | 'wood' | 'washer' | 'ground' | 'hole';
 
 export interface PhysicsCallbacks {
-  onImpactSound?: (kind: CollisionSoundKind, intensity: number) => void;
+  onImpactSound?: (
+    kind: CollisionSoundKind,
+    intensity: number,
+    worldPos?: [number, number, number],
+    inCup?: boolean,
+  ) => void;
   onHoleDrop?: (
     boardSide: BoardSide,
     holeValue: 1 | 3 | 5,
@@ -778,7 +783,15 @@ export class PhysicsWorld {
         const v2 = w2.rigidBody.linvel();
         const rel = Math.hypot(v1.x - v2.x, v1.y - v2.y, v1.z - v2.z);
         if (rel > 0.3) {
-          this.callbacks.onImpactSound?.('washer', Math.min(1, rel / 4.2));
+          const t1 = w1.rigidBody.translation();
+          const t2 = w2.rigidBody.translation();
+          const worldPos: [number, number, number] = [
+            (t1.x + t2.x) * 0.5,
+            (t1.y + t2.y) * 0.5,
+            (t1.z + t2.z) * 0.5,
+          ];
+          const inCup = w1.latchedHole !== 0 || w2.latchedHole !== 0;
+          this.callbacks.onImpactSound?.('washer', Math.min(1, rel / 4.2), worldPos, inCup);
         }
         return;
       }
@@ -865,16 +878,19 @@ export class PhysicsWorld {
       }
 
       if (speed > 0.4) {
+        const t = washer.rigidBody.translation();
+        const worldPos: [number, number, number] = [t.x, t.y, t.z];
+        const inCup = washer.latchedHole !== 0;
         if (isDeck) {
-          this.callbacks.onImpactSound?.('carpet', Math.min(1, speed / 5.5));
+          this.callbacks.onImpactSound?.('carpet', Math.min(1, speed / 5.5), worldPos, inCup);
         } else if (isWood) {
-          this.callbacks.onImpactSound?.('wood', Math.min(1, speed / 5.0));
+          this.callbacks.onImpactSound?.('wood', Math.min(1, speed / 5.0), worldPos, inCup);
         } else if (isRoomWall) {
-          this.callbacks.onImpactSound?.('wood', Math.min(0.85, speed / 5.2));
+          this.callbacks.onImpactSound?.('wood', Math.min(0.85, speed / 5.2), worldPos, inCup);
         } else if (isCup) {
-          this.callbacks.onImpactSound?.('wood', Math.min(0.65, speed / 6.0));
+          this.callbacks.onImpactSound?.('wood', Math.min(0.65, speed / 6.0), worldPos, true);
         } else if (isGround) {
-          this.callbacks.onImpactSound?.('ground', Math.min(1, speed / 5.5));
+          this.callbacks.onImpactSound?.('ground', Math.min(1, speed / 5.5), worldPos, inCup);
         }
       }
     });
@@ -907,7 +923,7 @@ export class PhysicsWorld {
         const hole = this.detectHoleForWasher(w);
         if (hole !== 0) {
           w.holeTriggered = hole;
-          this.callbacks.onImpactSound?.('hole', 1.0);
+          this.callbacks.onImpactSound?.('hole', 1.0, [pos.x, pos.y, pos.z], w.latchedHole !== 0);
           this.callbacks.onHoleDrop?.(w.targetBoardSide, hole, w.team, w);
         }
       }

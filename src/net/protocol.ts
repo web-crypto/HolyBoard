@@ -75,6 +75,7 @@ export type ThrowFxEvent =
       kind: 'wood' | 'carpet' | 'ground' | 'washer' | 'hole';
       intensity: number;
       pos?: [number, number, number];
+      inCup?: boolean;
     }
   | {
       fx: 'hole_drop';
