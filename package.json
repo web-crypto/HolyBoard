@@ -7,7 +7,8 @@
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
-    "test": "vitest run"
+    "test": "vitest run",
+    "optimize:glbs": "node scripts/optimize_glbs.mjs"
   },
   "dependencies": {
     "@dgreenheck/ez-tree": "^1.1.0",
@@ -16,7 +17,12 @@
     "three": "^0.172.0"
   },
   "devDependencies": {
+    "@gltf-transform/core": "^4.5.1",
+    "@gltf-transform/extensions": "^4.5.1",
+    "@gltf-transform/functions": "^4.5.1",
     "@types/three": "^0.172.0",
+    "meshoptimizer": "^1.3.0",
+    "sharp": "^0.35.6",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
     "vitest": "^3.0.5"

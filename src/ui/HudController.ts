@@ -88,6 +88,8 @@ export class HudController {
   private onlineErrorEl = document.getElementById('online-error')!;
   private lobbyErrorEl = document.getElementById('lobby-error')!;
   private onlineStatusPill = document.getElementById('online-status-pill')!;
+  private themeLoadingPill: HTMLDivElement | null = null;
+  private perfOverlayEl: HTMLDivElement | null = null;
   private emoteBar = document.getElementById('emote-bar')!;
   private emoteFeed = document.getElementById('emote-feed')!;
   private onlineNameInput = document.getElementById('input-online-name') as HTMLInputElement;
@@ -1007,6 +1009,31 @@ export class HudController {
     }
 
     this.victoryModal.classList.remove('hidden');
+  }
+
+  public setThemeLoading(loading: boolean, label?: string): void {
+    if (!loading) {
+      if (this.themeLoadingPill) {
+        this.themeLoadingPill.classList.add('hidden');
+      }
+      return;
+    }
+    if (!this.themeLoadingPill) {
+      this.themeLoadingPill = document.createElement('div');
+      this.themeLoadingPill.className = 'theme-loading-pill';
+      document.body.appendChild(this.themeLoadingPill);
+    }
+    this.themeLoadingPill.textContent = label ?? 'Loading venue...';
+    this.themeLoadingPill.classList.remove('hidden');
+  }
+
+  public updatePerfStats(text: string): void {
+    if (!this.perfOverlayEl) {
+      this.perfOverlayEl = document.createElement('div');
+      this.perfOverlayEl.className = 'perf-overlay';
+      document.body.appendChild(this.perfOverlayEl);
+    }
+    this.perfOverlayEl.textContent = text;
   }
 }
 

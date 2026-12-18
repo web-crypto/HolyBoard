@@ -38,6 +38,7 @@ from mathutils import Euler, Matrix, Vector, noise
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 TEX_ROOT = os.path.join(PROJECT_ROOT, "public", "assets", "textures")
+SRC_TEX_ROOT = os.path.join(PROJECT_ROOT, "assets_src", "textures")
 OUT_DIR = os.path.join(PROJECT_ROOT, "public", "assets", "models")
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -201,6 +202,8 @@ def make_cloth_mat(name, color, roughness=0.84, nor_strength=0.40, uv_scale=1.45
     folder = os.path.join(TEX_ROOT, "carpet")
     nor_p = os.path.join(folder, "nor.jpg")
     rough_p = os.path.join(folder, "rough.jpg")
+    if not os.path.exists(rough_p):
+        rough_p = os.path.join(SRC_TEX_ROOT, "carpet", "rough.jpg")
 
     if os.path.exists(rough_p):
         img_r = bpy.data.images.load(rough_p, check_existing=True)

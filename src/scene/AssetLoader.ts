@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import type { ThemeId } from '../game/types';
 
@@ -10,7 +11,12 @@ export interface LoadedPBRSet {
   aoMap?: THREE.Texture;
 }
 
-export interface LoadedModels {
+export interface LoadedCoreModels {
+  fpvHands: THREE.Group;
+  playerCharacter: THREE.Group;
+}
+
+export interface LoadedOutdoorModels {
   cottage: THREE.Group;
   muskokaChair: THREE.Group;
   kettleBbq: THREE.Group;
@@ -18,8 +24,22 @@ export interface LoadedModels {
   firepit: THREE.Group;
   picnicTable: THREE.Group;
   cooler: THREE.Group;
-  fpvHands: THREE.Group;
-  playerCharacter: THREE.Group;
+}
+
+export interface OutdoorAssetsBundle {
+  models: LoadedOutdoorModels;
+  textures: {
+    grass: LoadedPBRSet;
+    sand: LoadedPBRSet;
+    woodPlanks: LoadedPBRSet;
+    rock: LoadedPBRSet;
+    bark: LoadedPBRSet;
+  };
+  sprites: {
+    flameFlipbook: THREE.CanvasTexture;
+    smokeFlipbook: THREE.CanvasTexture;
+    waterNormals: THREE.CanvasTexture;
+  };
 }
 
 export interface LoadedHdri {
@@ -55,31 +75,23 @@ export interface LoadedGarageAssets {
 }
 
 export interface HolyBoardAssets {
-  models: LoadedModels;
+  models: LoadedCoreModels;
   textures: {
-    grass: LoadedPBRSet;
-    sand: LoadedPBRSet;
-    woodPlanks: LoadedPBRSet;
     plywood: LoadedPBRSet;
-    rock: LoadedPBRSet;
-    bark: LoadedPBRSet;
     carpet: LoadedPBRSet;
   };
   sprites: {
     contactShadow: THREE.CanvasTexture;
     glowOrb: THREE.CanvasTexture;
-    smokePuff: THREE.CanvasTexture;
-    flameTongue: THREE.CanvasTexture;
-    flameFlipbook: THREE.CanvasTexture;
-    smokeFlipbook: THREE.CanvasTexture;
-    waterNormals: THREE.CanvasTexture;
   };
   garage: LoadedGarageAssets;
   getHdri: (theme: ThemeId) => Promise<LoadedHdri>;
+  loadOutdoorAssets: () => Promise<OutdoorAssetsBundle>;
 }
 
 const textureLoader = new THREE.TextureLoader();
 const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 const rgbeLoader = new RGBELoader();
 
 function loadTex(
@@ -312,92 +324,6 @@ function createGlowOrbTexture(): THREE.CanvasTexture {
   g.addColorStop(1, 'rgba(255, 120, 40, 0.0)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-/** Realistic wispy multi-lobed semi-transparent smoke cloud billboard texture! */
-function createSmokePuffTexture(): THREE.CanvasTexture {
-  const size = 256;
-  const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext('2d')!;
-  ctx.clearRect(0, 0, size, size);
-
-  // Layer 26 soft offset organic wisps so smoke looks gaseous & wispy, never like spheres!
-  let seed = 918273;
-  const rand = () => {
-    seed = (seed * 16807) % 2147483647;
-    return (seed - 1) / 2147483646;
-  };
-
-  for (let i = 0; i < 28; i++) {
-    const ang = rand() * Math.PI * 2;
-    const dist = Math.pow(rand(), 0.7) * 58;
-    const x = 128 + Math.cos(ang) * dist;
-    const y = 128 + Math.sin(ang) * dist;
-    const r = 34 + rand() * 52;
-    const g = ctx.createRadialGradient(x, y, 2, x, y, r);
-    const a = 0.055 + rand() * 0.065;
-    g.addColorStop(0, `rgba(240, 244, 248, ${a})`);
-    g.addColorStop(0.55, `rgba(218, 224, 232, ${a * 0.55})`);
-    g.addColorStop(1, 'rgba(200, 208, 220, 0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, size, size);
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-/** Organic tapered flickering bonfire flame tongue billboard texture! */
-function createFlameTongueTexture(): THREE.CanvasTexture {
-  const size = 256;
-  const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
-  const d = img.data;
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      // v = 0 at bottom, 1 at top
-      const u = (x / (size - 1)) * 2 - 1;
-      const v = 1 - y / (size - 1);
-
-      // Organic teardrop + flame wisp curl distortion
-      const curl = Math.sin(v * 7.2 + 0.5) * 0.14 * v + Math.sin(v * 14.5) * 0.06 * v;
-      const width = Math.pow(Math.max(0.001, 1 - v), 0.72) * (0.68 + 0.25 * Math.sin(v * Math.PI));
-      const dx = (u - curl) / Math.max(0.06, width);
-      const radial = Math.max(0, 1 - dx * dx);
-
-      // Multi-harmonic wispy streaks inside flame
-      const streak =
-        0.72 +
-        0.28 * Math.sin(u * 9.5 + v * 6.5) * Math.cos(v * 11.0 - u * 4.0);
-
-      const bottomFade = Math.min(1, v / 0.14);
-      const topFade = Math.min(1, Math.max(0, (1 - v) / 0.28));
-      const intensity = Math.pow(radial, 1.35) * bottomFade * topFade * streak;
-
-      // Blackbody campfire temperature gradient (white-yellow hot base -> orange -> crimson tip)
-      const heat = Math.min(1, Math.max(0, intensity * (1.28 - v * 0.72)));
-      const r = Math.min(255, Math.round(heat > 0.15 ? 255 : heat * 1700));
-      const g = Math.min(255, Math.round(Math.pow(heat, 1.45) * 245));
-      const b = Math.min(255, Math.round(Math.pow(heat, 3.2) * 210));
-      const a = Math.min(255, Math.round(Math.pow(intensity, 0.9) * 255));
-
-      const idx = (y * size + x) * 4;
-      d[idx] = r;
-      d[idx + 1] = g;
-      d[idx + 2] = b;
-      d[idx + 3] = a;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -692,82 +618,90 @@ export async function loadAllHolyBoardAssets(
     };
   };
 
-  // Pre-load default Man Cave garage bundle, all photoscanned PBR textures, and all 9 Blender GLB models in parallel!
-  const [
-    garage,
-    grass,
-    sand,
-    woodPlanks,
-    plywood,
-    rock,
-    bark,
-    carpet,
-    cottage,
-    muskokaChair,
-    kettleBbq,
-    canoe,
-    firepit,
-    picnicTable,
-    cooler,
-    fpvHands,
-    playerCharacter,
-  ] = await Promise.all([
+  // Fast Mobile Boot: Load ONLY the default Man Cave venue, HolyBoard textures, characters & FPV hands!
+  // Outdoor GLBs (7 models), outdoor PBR textures (5 sets), outdoor HDRIs (4), ez-tree & Water.js
+  // are lazy-loaded strictly on demand when a user switches to an outdoor venue!
+  const [garage, plywood, carpet, fpvHands, playerCharacter] = await Promise.all([
     loadGarageAssets(),
-    loadPBRSet('grass', 14, 14, true),
-    loadPBRSet('sand', 14, 14, true),
-    loadPBRSet('wood_planks', 3, 1, true),
     loadPBRSet('plywood', 1.4, 2.8, true),
-    loadPBRSet('rock', 2, 2, true),
-    loadPBRSet('bark', 2, 4, true),
     loadPBRSet('carpet', 2.4, 6.0, false),
-    loadGlb('cottage.glb'),
-    loadGlb('muskoka_chair.glb'),
-    loadGlb('kettle_bbq.glb'),
-    loadGlb('canoe.glb'),
-    loadGlb('firepit.glb'),
-    loadGlb('picnic_table.glb'),
-    loadGlb('cooler.glb'),
     loadGlb('fpv_hands.glb'),
     loadGlb('player_character.glb'),
   ]);
 
-  // Warm outdoor HDRIs silently in the background so switching themes is instant!
-  void getHdri('golden');
-  void getHdri('cottage');
-  void getHdri('sunny');
-  void getHdri('night');
+  let outdoorAssetsPromise: Promise<OutdoorAssetsBundle> | null = null;
+  const loadOutdoorAssets = (): Promise<OutdoorAssetsBundle> => {
+    if (!outdoorAssetsPromise) {
+      outdoorAssetsPromise = Promise.all([
+        loadPBRSet('grass', 14, 14, true),
+        loadPBRSet('sand', 14, 14, true),
+        loadPBRSet('wood_planks', 3, 1, true),
+        loadPBRSet('rock', 2, 2, true),
+        loadPBRSet('bark', 2, 4, true),
+        loadGlb('cottage.glb'),
+        loadGlb('muskoka_chair.glb'),
+        loadGlb('kettle_bbq.glb'),
+        loadGlb('canoe.glb'),
+        loadGlb('firepit.glb'),
+        loadGlb('picnic_table.glb'),
+        loadGlb('cooler.glb'),
+      ]).then(
+        ([
+          grass,
+          sand,
+          woodPlanks,
+          rock,
+          bark,
+          cottage,
+          muskokaChair,
+          kettleBbq,
+          canoe,
+          firepit,
+          picnicTable,
+          cooler,
+        ]) => ({
+          models: {
+            cottage,
+            muskokaChair,
+            kettleBbq,
+            canoe,
+            firepit,
+            picnicTable,
+            cooler,
+          },
+          textures: {
+            grass,
+            sand,
+            woodPlanks,
+            rock,
+            bark,
+          },
+          sprites: {
+            flameFlipbook: createFlameFlipbookTexture(),
+            smokeFlipbook: createSmokeFlipbookTexture(),
+            waterNormals: createWaterNormalsTexture(),
+          },
+        }),
+      );
+    }
+    return outdoorAssetsPromise;
+  };
 
   return {
     models: {
-      cottage,
-      muskokaChair,
-      kettleBbq,
-      canoe,
-      firepit,
-      picnicTable,
-      cooler,
       fpvHands,
       playerCharacter,
     },
     textures: {
-      grass,
-      sand,
-      woodPlanks,
       plywood,
-      rock,
-      bark,
       carpet,
     },
     sprites: {
       contactShadow: createContactShadowTexture(),
       glowOrb: createGlowOrbTexture(),
-      smokePuff: createSmokePuffTexture(),
-      flameTongue: createFlameTongueTexture(),
-      flameFlipbook: createFlameFlipbookTexture(),
-      smokeFlipbook: createSmokeFlipbookTexture(),
-      waterNormals: createWaterNormalsTexture(),
     },
     garage,
     getHdri,
+    loadOutdoorAssets,
   };
 }

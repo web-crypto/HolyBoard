@@ -95,9 +95,11 @@ interface RemoteWasherVisual {
 }
 
 interface ConfettiPiece {
-  mesh: THREE.Mesh;
+  pos: THREE.Vector3;
+  rot: THREE.Euler;
   vel: THREE.Vector3;
   rotVel: THREE.Vector3;
+  color: THREE.Color;
   life: number;
 }
 
@@ -108,9 +110,11 @@ interface TrailSample {
 }
 
 interface ImpactGrain {
-  mesh: THREE.Mesh;
+  pos: THREE.Vector3;
+  rot: THREE.Euler;
   vel: THREE.Vector3;
   rotVel: THREE.Vector3;
+  color: THREE.Color;
   baseScale: number;
   age: number;
   maxLife: number;
@@ -128,8 +132,9 @@ interface DustPuff {
 }
 
 interface ImpactSpark {
-  mesh: THREE.Mesh;
+  pos: THREE.Vector3;
   vel: THREE.Vector3;
+  baseColor: THREE.Color;
   age: number;
   maxLife: number;
   baseLength: number;
@@ -274,23 +279,40 @@ export class HolyBoardGame {
   private tmpView = new THREE.Vector3();
   private tmpSide = new THREE.Vector3();
 
-  // Impact sand/turf/carpet dust burst FX + HDR metallic sparks & expanding score/celly rings
+  // Pooled GPU Instanced VFX (zero mid-game Mesh/Material allocations; 1 draw call per effect!)
   private grainGeo = new THREE.DodecahedronGeometry(1, 0);
-  private grainMaterials = new Map<number, THREE.MeshLambertMaterial>();
+  private grainInst!: THREE.InstancedMesh;
   private dustTexture!: THREE.CanvasTexture;
   private impactGrains: ImpactGrain[] = [];
   private dustPuffs: DustPuff[] = [];
   private lastDustSpawnMs = 0;
   private sparkGeo = new THREE.BoxGeometry(0.0032, 0.0032, 0.048);
+  private sparkInst!: THREE.InstancedMesh;
   private impactSparks: ImpactSpark[] = [];
   private lastSparkSpawnMs = 0;
   private shockRingGeo = new THREE.RingGeometry(0.024, 0.048, 32);
   private shockRings: ShockRing[] = [];
+  private vfxDummy = new THREE.Object3D();
+  private vfxTmpColor = new THREE.Color();
   private tmpSparkLook = new THREE.Vector3();
 
-  // 3D Celebration Confetti bursts
+  // Pooled 3D Celebration Confetti (140 pieces -> 1 single InstancedMesh draw call!)
   private confetti: ConfettiPiece[] = [];
   private confettiGeo = new THREE.PlaneGeometry(0.055, 0.032);
+  private confettiInst!: THREE.InstancedMesh;
+
+  // Dynamic Resolution Scaling (DRS) Governor & optional ?perf=1 HUD stats
+  private drsTiers: number[] = [1.0];
+  private drsTierIdx = 0;
+  private drsFrameMsEma = 16.6;
+  private drsOverBudgetSec = 0;
+  private drsUnderBudgetSec = 0;
+  private drsCooldownSec = 2.0;
+  private perfOverlayEnabled =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('perf') === '1';
+  private perfAccumSec = 0;
+  private perfFrameCount = 0;
 
   private lastFrameMs = 0;
 
@@ -305,12 +327,21 @@ export class HolyBoardGame {
       powerPreference: 'high-performance',
     });
     const isMobile = window.innerWidth < 768;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.6 : 2));
+    const nativeDpr = window.devicePixelRatio || 1;
+    const rawTiers = isMobile
+      ? [Math.min(nativeDpr, 1.6), Math.min(nativeDpr, 1.3), Math.min(nativeDpr, 1.05), 0.85]
+      : [Math.min(nativeDpr, 2.0), Math.min(nativeDpr, 1.5), Math.min(nativeDpr, 1.2)];
+    this.drsTiers = rawTiers.filter((v, idx, arr) => idx === 0 || v < arr[idx - 1] - 0.06);
+    this.drsTierIdx = 0;
+    this.renderer.setPixelRatio(this.drsTiers[0]);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping; // Handled once in EffectPass via AgX!
+    if (this.perfOverlayEnabled) {
+      this.renderer.info.autoReset = false;
+    }
     this.container.appendChild(this.renderer.domElement);
 
     // 2. Scene & Camera
@@ -391,12 +422,18 @@ export class HolyBoardGame {
     this.northBoard.group.position.set(0, 0, NORTH_BOARD_Z);
     this.scene.add(this.northBoard.group);
 
-    // 6. Four Photorealistic 3D Environments (Real HDRIs, Water.js, ez-tree, Blender Hero Props & Bonfire!)
+    // 6. Photorealistic 3D Environments (Instant Man Cave boot + lazy-loaded outdoor Backyard & Cottage!)
     this.env = new EnvironmentManager(this.scene, assets, {
       onNightModeChanged: (isNight) => {
         this.southBoard.setNightGlow(isNight);
         this.northBoard.setNightGlow(isNight);
         setWashersNightGlow(isNight);
+      },
+      onThemeLoadingChanged: (loading, label) => {
+        this.hud?.setThemeLoading(loading, label);
+        if (loading) {
+          this.drsCooldownSec = Math.max(this.drsCooldownSec, 2.4);
+        }
       },
     });
 
@@ -561,6 +598,7 @@ export class HolyBoardGame {
     });
 
     this.initFlightTrail();
+    this.initPooledVfx();
     this.dustTexture = this.createSoftDustTexture();
     this.initWasherShadowPool(8);
 
@@ -1893,13 +1931,46 @@ export class HolyBoardGame {
     return tex;
   }
 
-  private getGrainMaterial(hex: number): THREE.MeshLambertMaterial {
-    let mat = this.grainMaterials.get(hex);
-    if (!mat) {
-      mat = new THREE.MeshLambertMaterial({ color: hex });
-      this.grainMaterials.set(hex, mat);
-    }
-    return mat;
+  private initPooledVfx(): void {
+    const white = new THREE.Color(0xffffff);
+
+    // 1. Pooled Impact Grains (up to 64 active -> 1 draw call!)
+    const grainMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    this.grainInst = new THREE.InstancedMesh(this.grainGeo, grainMat, 64);
+    this.grainInst.setColorAt(0, white);
+    this.grainInst.count = 0;
+    this.grainInst.visible = false;
+    this.grainInst.frustumCulled = false;
+    this.scene.add(this.grainInst);
+
+    // 2. Pooled HDR Metallic Sparks (up to 48 active -> 1 additive draw call, zero per-spark materials!)
+    const sparkMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      blending: THREE.AdditiveBlending,
+      transparent: true,
+      opacity: 1.0,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.sparkInst = new THREE.InstancedMesh(this.sparkGeo, sparkMat, 48);
+    this.sparkInst.setColorAt(0, white);
+    this.sparkInst.count = 0;
+    this.sparkInst.visible = false;
+    this.sparkInst.frustumCulled = false;
+    this.sparkInst.renderOrder = 6;
+    this.scene.add(this.sparkInst);
+
+    // 3. Pooled Celebration Confetti (up to 160 active -> 1 draw call instead of 95!)
+    const confettiMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+    });
+    this.confettiInst = new THREE.InstancedMesh(this.confettiGeo, confettiMat, 160);
+    this.confettiInst.setColorAt(0, white);
+    this.confettiInst.count = 0;
+    this.confettiInst.visible = false;
+    this.confettiInst.frustumCulled = false;
+    this.scene.add(this.confettiInst);
   }
 
   private spawnImpactDust(
@@ -1977,28 +2048,21 @@ export class HolyBoardGame {
       grainSize = 0.0038;
     }
 
-    // Cap active particle counts to stay silky on mobile GPUs
-    const grainBudget = Math.max(0, 48 - this.impactGrains.length);
+    // Cap active pooled grain count (1 single InstancedMesh draw call, zero Mesh allocations!)
+    const grainBudget = Math.max(0, 64 - this.impactGrains.length);
     const spawnGrains = Math.min(grainCount, grainBudget);
     for (let i = 0; i < spawnGrains; i++) {
       const ang = (i / Math.max(1, spawnGrains)) * Math.PI * 2 + (Math.random() - 0.5) * 0.65;
       const radial = (0.35 + Math.random() * 0.85) * grainSpeed;
-      const mesh = new THREE.Mesh(
-        this.grainGeo,
-        this.getGrainMaterial(grainPalette[i % grainPalette.length]),
-      );
       const scale = grainSize * (0.65 + Math.random() * 0.85);
-      mesh.scale.setScalar(scale);
-      mesh.position.set(
-        cx + Math.cos(ang) * 0.025,
-        cy + 0.004 + Math.random() * 0.01,
-        cz + Math.sin(ang) * 0.025,
-      );
-      mesh.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
-      this.scene.add(mesh);
 
       this.impactGrains.push({
-        mesh,
+        pos: new THREE.Vector3(
+          cx + Math.cos(ang) * 0.025,
+          cy + 0.004 + Math.random() * 0.01,
+          cz + Math.sin(ang) * 0.025,
+        ),
+        rot: new THREE.Euler(Math.random() * 6, Math.random() * 6, Math.random() * 6),
         vel: new THREE.Vector3(
           Math.cos(ang) * radial,
           (0.55 + Math.random() * 0.95) * (0.65 + power * 0.45),
@@ -2009,6 +2073,7 @@ export class HolyBoardGame {
           (Math.random() - 0.5) * 16,
           (Math.random() - 0.5) * 16,
         ),
+        color: new THREE.Color(grainPalette[i % grainPalette.length]),
         baseScale: scale,
         age: 0,
         maxLife: 0.32 + Math.random() * 0.24,
@@ -2053,11 +2118,11 @@ export class HolyBoardGame {
     }
   }
 
-  /** Spawns 6–10 bright HDR additive metallic orange-gold-white micro-sparks on steel washer clacks! */
+  /** Spawns 6–10 bright HDR additive metallic orange-gold-white micro-sparks on steel washer clacks (pooled InstancedMesh)! */
   private spawnWasherSparks(cx: number, cy: number, cz: number, intensity: number): void {
     const power = THREE.MathUtils.clamp(intensity, 0.25, 1.0);
     const desired = Math.round(6 + power * 4); // 6–10 crisp HDR sparks!
-    const budget = Math.max(0, 36 - this.impactSparks.length);
+    const budget = Math.max(0, 48 - this.impactSparks.length);
     const count = Math.min(desired, budget);
 
     const hdrPalette: Array<[number, number, number]> = [
@@ -2068,36 +2133,23 @@ export class HolyBoardGame {
 
     for (let i = 0; i < count; i++) {
       const [r, g, b] = hdrPalette[i % hdrPalette.length];
-      const mat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(r, g, b),
-        transparent: true,
-        opacity: 1.0,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-      });
-      const mesh = new THREE.Mesh(this.sparkGeo, mat);
       const ang = (i / Math.max(1, count)) * Math.PI * 2 + (Math.random() - 0.5) * 0.55;
       const radialSpeed = (1.35 + Math.random() * 1.65) * (0.65 + power * 0.55);
       const upSpeed = (0.95 + Math.random() * 1.45) * (0.65 + power * 0.5);
       const baseLength = 0.72 + Math.random() * 0.75;
 
-      mesh.position.set(
-        cx + Math.cos(ang) * 0.014,
-        cy + 0.008 + Math.random() * 0.008,
-        cz + Math.sin(ang) * 0.014,
-      );
-      mesh.scale.set(1, 1, baseLength);
-      mesh.renderOrder = 6;
-      this.scene.add(mesh);
-
       this.impactSparks.push({
-        mesh,
+        pos: new THREE.Vector3(
+          cx + Math.cos(ang) * 0.014,
+          cy + 0.008 + Math.random() * 0.008,
+          cz + Math.sin(ang) * 0.014,
+        ),
         vel: new THREE.Vector3(
           Math.cos(ang) * radialSpeed,
           upSpeed,
           Math.sin(ang) * radialSpeed,
         ),
+        baseColor: new THREE.Color(r, g, b),
         age: 0,
         maxLife: 0.19 + Math.random() * 0.14,
         baseLength,
@@ -2177,31 +2229,44 @@ export class HolyBoardGame {
   }
 
   private updateImpactFx(dt: number): void {
+    // 1. Pooled Instanced Impact Grains (1 draw call total!)
+    let activeGrains = 0;
     for (let i = this.impactGrains.length - 1; i >= 0; i--) {
       const g = this.impactGrains[i];
       g.age += dt;
       if (g.age >= g.maxLife) {
-        this.scene.remove(g.mesh);
         this.impactGrains.splice(i, 1);
         continue;
       }
       g.vel.y -= 9.6 * dt;
       g.vel.x *= 0.96;
       g.vel.z *= 0.96;
-      g.mesh.position.addScaledVector(g.vel, dt);
-      if (g.mesh.position.y < g.floorY) {
-        g.mesh.position.y = g.floorY;
+      g.pos.addScaledVector(g.vel, dt);
+      if (g.pos.y < g.floorY) {
+        g.pos.y = g.floorY;
         g.vel.y *= -0.18;
         g.vel.x *= 0.55;
         g.vel.z *= 0.55;
       }
-      g.mesh.rotation.x += g.rotVel.x * dt;
-      g.mesh.rotation.y += g.rotVel.y * dt;
-      g.mesh.rotation.z += g.rotVel.z * dt;
+      g.rot.x += g.rotVel.x * dt;
+      g.rot.y += g.rotVel.y * dt;
+      g.rot.z += g.rotVel.z * dt;
 
       const t = g.age / g.maxLife;
       const shrink = t > 0.65 ? Math.max(0.01, (1 - t) / 0.35) : 1;
-      g.mesh.scale.setScalar(g.baseScale * shrink);
+      this.vfxDummy.position.copy(g.pos);
+      this.vfxDummy.rotation.copy(g.rot);
+      this.vfxDummy.scale.setScalar(g.baseScale * shrink);
+      this.vfxDummy.updateMatrix();
+      this.grainInst.setMatrixAt(activeGrains, this.vfxDummy.matrix);
+      this.grainInst.setColorAt(activeGrains, g.color);
+      activeGrains++;
+    }
+    this.grainInst.count = activeGrains;
+    this.grainInst.visible = activeGrains > 0;
+    if (activeGrains > 0) {
+      this.grainInst.instanceMatrix.needsUpdate = true;
+      if (this.grainInst.instanceColor) this.grainInst.instanceColor.needsUpdate = true;
     }
 
     for (let i = this.dustPuffs.length - 1; i >= 0; i--) {
@@ -2221,29 +2286,41 @@ export class HolyBoardGame {
       p.sprite.material.opacity = p.baseOpacity * Math.pow(1 - t, 1.5);
     }
 
+    // 2. Pooled Instanced HDR Sparks (1 additive draw call total!)
+    let activeSparks = 0;
     for (let i = this.impactSparks.length - 1; i >= 0; i--) {
       const sp = this.impactSparks[i];
       sp.age += dt;
       if (sp.age >= sp.maxLife) {
-        this.scene.remove(sp.mesh);
-        (sp.mesh.material as THREE.Material).dispose();
         this.impactSparks.splice(i, 1);
         continue;
       }
       sp.vel.y -= 9.8 * dt;
       sp.vel.multiplyScalar(Math.max(0, 1 - 2.6 * dt));
-      sp.mesh.position.addScaledVector(sp.vel, dt);
+      sp.pos.addScaledVector(sp.vel, dt);
       const speed = sp.vel.length();
+      this.vfxDummy.position.copy(sp.pos);
       if (speed > 0.05) {
-        this.tmpSparkLook.copy(sp.mesh.position).add(sp.vel);
-        sp.mesh.lookAt(this.tmpSparkLook);
+        this.tmpSparkLook.copy(sp.pos).add(sp.vel);
+        this.vfxDummy.lookAt(this.tmpSparkLook);
+      } else {
+        this.vfxDummy.rotation.set(0, 0, 0);
       }
       const t = sp.age / sp.maxLife;
       const fade = Math.pow(1 - t, 1.7);
-      const mat = sp.mesh.material as THREE.MeshBasicMaterial;
-      mat.opacity = fade;
       const stretch = sp.baseLength * Math.max(0.25, Math.min(1.6, speed * 0.55)) * (1 - t * 0.45);
-      sp.mesh.scale.set(1 - t * 0.35, 1 - t * 0.35, stretch);
+      this.vfxDummy.scale.set(1 - t * 0.35, 1 - t * 0.35, stretch);
+      this.vfxDummy.updateMatrix();
+      this.sparkInst.setMatrixAt(activeSparks, this.vfxDummy.matrix);
+      this.vfxTmpColor.copy(sp.baseColor).multiplyScalar(fade);
+      this.sparkInst.setColorAt(activeSparks, this.vfxTmpColor);
+      activeSparks++;
+    }
+    this.sparkInst.count = activeSparks;
+    this.sparkInst.visible = activeSparks > 0;
+    if (activeSparks > 0) {
+      this.sparkInst.instanceMatrix.needsUpdate = true;
+      if (this.sparkInst.instanceColor) this.sparkInst.instanceColor.needsUpdate = true;
     }
 
     for (let i = this.shockRings.length - 1; i >= 0; i--) {
@@ -2268,10 +2345,11 @@ export class HolyBoardGame {
   }
 
   private clearImpactFx(): void {
-    for (const g of this.impactGrains) {
-      this.scene.remove(g.mesh);
-    }
     this.impactGrains.length = 0;
+    if (this.grainInst) {
+      this.grainInst.count = 0;
+      this.grainInst.visible = false;
+    }
 
     for (const p of this.dustPuffs) {
       this.scene.remove(p.sprite);
@@ -2279,11 +2357,11 @@ export class HolyBoardGame {
     }
     this.dustPuffs.length = 0;
 
-    for (const sp of this.impactSparks) {
-      this.scene.remove(sp.mesh);
-      (sp.mesh.material as THREE.Material).dispose();
-    }
     this.impactSparks.length = 0;
+    if (this.sparkInst) {
+      this.sparkInst.count = 0;
+      this.sparkInst.visible = false;
+    }
 
     for (const ring of this.shockRings) {
       this.scene.remove(ring.mesh);
@@ -2306,20 +2384,16 @@ export class HolyBoardGame {
         : highlightTeam === 'red'
           ? [0xffd447, 0xffe880, 0xff5d47, 0xff8d6e, 0xffffff, 0xffaa2b]
           : [0x3ec6ff, 0xff5d47, 0xffd447, 0x52ffa8, 0xff6ee0, 0xffffff];
-    for (let i = 0; i < count; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: palette[i % palette.length],
-        side: THREE.DoubleSide,
-      });
-      const mesh = new THREE.Mesh(this.confettiGeo, mat);
-      mesh.position.set(
-        cx + (Math.random() - 0.5) * spread,
-        cy + (Math.random() - 0.5) * Math.min(0.25, spread),
-        cz + (Math.random() - 0.5) * spread,
-      );
-      this.scene.add(mesh);
+    const budget = Math.max(0, 160 - this.confetti.length);
+    const spawnCount = Math.min(count, budget);
+    for (let i = 0; i < spawnCount; i++) {
       this.confetti.push({
-        mesh,
+        pos: new THREE.Vector3(
+          cx + (Math.random() - 0.5) * spread,
+          cy + (Math.random() - 0.5) * Math.min(0.25, spread),
+          cz + (Math.random() - 0.5) * spread,
+        ),
+        rot: new THREE.Euler(Math.random() * 6, Math.random() * 6, Math.random() * 6),
         vel: new THREE.Vector3(
           (Math.random() - 0.5) * 3.8,
           2.2 + Math.random() * 3.4,
@@ -2330,35 +2404,77 @@ export class HolyBoardGame {
           (Math.random() - 0.5) * 14,
           (Math.random() - 0.5) * 14,
         ),
+        color: new THREE.Color(palette[i % palette.length]),
         life: 2.2 + Math.random() * 1.1,
       });
     }
   }
 
   private updateConfetti(dt: number): void {
+    let active = 0;
     for (let i = this.confetti.length - 1; i >= 0; i--) {
       const c = this.confetti[i];
       c.life -= dt;
       if (c.life <= 0) {
-        this.scene.remove(c.mesh);
-        (c.mesh.material as THREE.Material).dispose();
         this.confetti.splice(i, 1);
         continue;
       }
       c.vel.y -= 5.8 * dt;
       c.vel.multiplyScalar(0.99);
-      c.mesh.position.addScaledVector(c.vel, dt);
-      c.mesh.rotation.x += c.rotVel.x * dt;
-      c.mesh.rotation.y += c.rotVel.y * dt;
-      c.mesh.rotation.z += c.rotVel.z * dt;
+      c.pos.addScaledVector(c.vel, dt);
+      c.rot.x += c.rotVel.x * dt;
+      c.rot.y += c.rotVel.y * dt;
+      c.rot.z += c.rotVel.z * dt;
+
+      this.vfxDummy.position.copy(c.pos);
+      this.vfxDummy.rotation.copy(c.rot);
+      this.vfxDummy.scale.setScalar(1);
+      this.vfxDummy.updateMatrix();
+      this.confettiInst.setMatrixAt(active, this.vfxDummy.matrix);
+      this.confettiInst.setColorAt(active, c.color);
+      active++;
+    }
+    this.confettiInst.count = active;
+    this.confettiInst.visible = active > 0;
+    if (active > 0) {
+      this.confettiInst.instanceMatrix.needsUpdate = true;
+      if (this.confettiInst.instanceColor) this.confettiInst.instanceColor.needsUpdate = true;
     }
   }
 
   private loop(nowMs: number): void {
     requestAnimationFrame((t) => this.loop(t));
 
-    const rawDt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
+    const rawMs = Math.max(1, nowMs - this.lastFrameMs);
+    const rawDt = Math.min(rawMs / 1000, 0.05);
     this.lastFrameMs = nowMs;
+
+    // Rolling frame-time Dynamic Resolution Scaling (DRS) governor (locks smooth 60fps on mobile!)
+    if (rawMs < 120) {
+      this.drsFrameMsEma = this.drsFrameMsEma * 0.92 + rawMs * 0.08;
+      if (this.drsCooldownSec > 0) {
+        this.drsCooldownSec = Math.max(0, this.drsCooldownSec - rawDt);
+      } else if (this.drsTiers.length > 1) {
+        if (this.drsFrameMsEma > 21.5) {
+          this.drsOverBudgetSec += rawDt;
+          this.drsUnderBudgetSec = 0;
+          if (this.drsOverBudgetSec >= 1.25 && this.drsTierIdx < this.drsTiers.length - 1) {
+            this.drsTierIdx++;
+            this.applyDrsTier();
+          }
+        } else if (this.drsFrameMsEma < 14.5 && this.drsTierIdx > 0) {
+          this.drsUnderBudgetSec += rawDt;
+          this.drsOverBudgetSec = 0;
+          if (this.drsUnderBudgetSec >= 3.2) {
+            this.drsTierIdx--;
+            this.applyDrsTier();
+          }
+        } else {
+          this.drsOverBudgetSec = Math.max(0, this.drsOverBudgetSec - rawDt * 0.5);
+          this.drsUnderBudgetSec = Math.max(0, this.drsUnderBudgetSec - rawDt * 0.5);
+        }
+      }
+    }
 
     // Dramatic slow-motion:
     // 1) Throw #3 Do-Re-Mi Watch: tight close-up zoom + smooth 0.28x slow-mo on approach/rim-rattle
@@ -2576,7 +2692,38 @@ export class HolyBoardGame {
     }
 
     // 3. Render through MSAA + (contextual HDR DoF) + Bloom + AgX + CinematicGrade + Vignette (+ post-AgX SMAA)
+    if (this.perfOverlayEnabled) {
+      this.renderer.info.reset();
+    }
     this.composer.render(rawDt);
+
+    // 4. Optional ?perf=1 Live Performance HUD Overlay (updated 4x/sec, zero DOM churn for normal users)
+    if (this.perfOverlayEnabled) {
+      this.perfAccumSec += rawDt;
+      this.perfFrameCount++;
+      if (this.perfAccumSec >= 0.25) {
+        const fps = Math.round(this.perfFrameCount / this.perfAccumSec);
+        const info = this.renderer.info;
+        const curDpr = this.drsTiers[this.drsTierIdx] ?? 1;
+        this.hud.updatePerfStats(
+          `FPS ${String(fps).padStart(2)} | ${this.drsFrameMsEma.toFixed(1)}ms | DPR ${curDpr.toFixed(2)} (T${this.drsTierIdx + 1}/${this.drsTiers.length})\n` +
+            `Draws ${info.render.calls} | Tris ${(info.render.triangles / 1000).toFixed(1)}k\n` +
+            `Geo ${info.memory.geometries} | Tex ${info.memory.textures} | ${this.env.currentTheme}`,
+        );
+        this.perfAccumSec = 0;
+        this.perfFrameCount = 0;
+      }
+    }
+  }
+
+  private applyDrsTier(): void {
+    const nextDpr = this.drsTiers[this.drsTierIdx];
+    if (!nextDpr) return;
+    this.renderer.setPixelRatio(nextDpr);
+    this.composer.setSize(window.innerWidth, window.innerHeight);
+    this.drsOverBudgetSec = 0;
+    this.drsUnderBudgetSec = 0;
+    this.drsCooldownSec = 2.0;
   }
 
   private updatePhase(dt: number): void {

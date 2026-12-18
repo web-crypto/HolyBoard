@@ -37,8 +37,9 @@ from mathutils.geometry import barycentric_transform
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 GARAGE_OUT_DIR = os.path.join(PROJECT_ROOT, "public", "assets", "garage")
-GARAGE_TEX_DIR = os.path.join(GARAGE_OUT_DIR, "textures")
+GARAGE_TEX_DIR = os.path.join(PROJECT_ROOT, "assets_src", "garage_textures")
 SHARED_TEX_DIR = os.path.join(PROJECT_ROOT, "public", "assets", "textures")
+SHARED_SRC_TEX_DIR = os.path.join(PROJECT_ROOT, "assets_src", "textures")
 PYTHON314_EXE = r"C:\Python314\python.exe"
 
 os.makedirs(GARAGE_OUT_DIR, exist_ok=True)
@@ -229,6 +230,10 @@ def add_box_uv(obj, scale_u=1.0, scale_v=None, offset=(0.0, 0.0), grain_axis=Non
 def load_tex(rel_path, colorspace='sRGB', from_shared=False):
     base = SHARED_TEX_DIR if from_shared else GARAGE_TEX_DIR
     full_path = os.path.join(base, rel_path)
+    if from_shared and not os.path.exists(full_path):
+        alt_path = os.path.join(SHARED_SRC_TEX_DIR, rel_path)
+        if os.path.exists(alt_path):
+            full_path = alt_path
     key = (full_path, colorspace)
     if key in LOADED_IMAGES:
         return LOADED_IMAGES[key]

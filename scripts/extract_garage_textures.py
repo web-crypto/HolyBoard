@@ -2304,7 +2304,7 @@ def main() -> None:
     parser.add_argument(
         "--out-dir",
         type=str,
-        default="public/assets/garage/textures",
+        default="assets_src/garage_textures",
         help="Output texture directory.",
     )
     args = parser.parse_args()

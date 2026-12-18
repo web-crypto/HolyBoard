@@ -19,6 +19,11 @@ from mathutils import Vector, Euler, Matrix, noise
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 TEX_ROOT = os.path.join(PROJECT_ROOT, "public", "assets", "textures")
+SRC_TEX_ROOT = os.path.join(PROJECT_ROOT, "assets_src", "textures")
+
+def resolve_tex(folder_name, filename):
+    p = os.path.join(TEX_ROOT, folder_name, filename)
+    return p if os.path.exists(p) else os.path.join(SRC_TEX_ROOT, folder_name, filename)
 OUT_DIR = os.path.join(PROJECT_ROOT, "public", "assets", "models")
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -86,10 +91,9 @@ def make_pbr_mat(name, color=(0.8, 0.8, 0.8, 1.0), roughness=0.6, metallic=0.0,
         nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
 
     if tex_folder:
-        folder = os.path.join(TEX_ROOT, tex_folder)
-        diff_p = os.path.join(folder, "diff.jpg")
-        nor_p = os.path.join(folder, "nor.jpg")
-        rough_p = os.path.join(folder, "rough.jpg")
+        diff_p = resolve_tex(tex_folder, "diff.jpg")
+        nor_p = resolve_tex(tex_folder, "nor.jpg")
+        rough_p = resolve_tex(tex_folder, "rough.jpg")
 
         tex_coord = nt.nodes.new("ShaderNodeTexCoord")
         mapping = nt.nodes.new("ShaderNodeMapping")
@@ -715,9 +719,8 @@ def build_fpv_hands():
         bsdf.inputs["Roughness"].default_value = 0.84
         bsdf.inputs["Metallic"].default_value = 0.0
 
-        folder = os.path.join(TEX_ROOT, "carpet")
-        nor_p = os.path.join(folder, "nor.jpg")
-        rough_p = os.path.join(folder, "rough.jpg")
+        nor_p = resolve_tex("carpet", "nor.jpg")
+        rough_p = resolve_tex("carpet", "rough.jpg")
 
         tex_coord = nt.nodes.new("ShaderNodeTexCoord")
         mapping = nt.nodes.new("ShaderNodeMapping")

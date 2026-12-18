@@ -1861,3 +1861,43 @@ body,
   opacity: 0.55;
   cursor: default;
 }
+
+/* Lazy Outdoor Venue Loading Pill */
+.theme-loading-pill {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translate3d(-50%, 0, 0);
+  z-index: 65;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(11, 18, 34, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(10px);
+  color: #eef6ff;
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+/* Live ?perf=1 Performance Telemetry HUD */
+.perf-overlay {
+  position: fixed;
+  left: 8px;
+  top: max(6px, env(safe-area-inset-top));
+  z-index: 90;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(6, 11, 22, 0.82);
+  border: 1px solid rgba(90, 210, 255, 0.32);
+  color: #c8f1ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.38;
+  white-space: pre;
+  pointer-events: none;
+  user-select: none;
+  backdrop-filter: blur(6px);
+}
