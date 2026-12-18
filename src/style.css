@@ -509,6 +509,43 @@ body,
   color: rgba(255, 255, 255, 0.55);
 }
 
+@keyframes dotFillPop {
+  0% {
+    transform: scale3d(0.55, 1.32, 1);
+  }
+  45% {
+    transform: scale3d(1.24, 0.82, 1);
+  }
+  80% {
+    transform: scale3d(0.94, 1.06, 1);
+  }
+  100% {
+    transform: scale3d(1, 1, 1);
+  }
+}
+
+@keyframes dotCancelPop {
+  0% {
+    transform: scale3d(1.28, 0.76, 1) rotate(-10deg);
+  }
+  50% {
+    transform: scale3d(0.88, 1.14, 1) rotate(6deg);
+  }
+  100% {
+    transform: scale3d(1, 1, 1) rotate(0deg);
+  }
+}
+
+.w-dot.dot-pop {
+  animation: dotFillPop 120ms cubic-bezier(0.22, 1.35, 0.36, 1) both;
+  will-change: transform;
+}
+
+.w-dot.dot-cancel-pop {
+  animation: dotCancelPop 120ms cubic-bezier(0.22, 1.35, 0.36, 1) both;
+  will-change: transform;
+}
+
 .score-center {
   display: flex;
   flex-direction: column;
@@ -807,24 +844,27 @@ body,
 
 .power-fill {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 50%;
+  inset: 0;
   border-radius: 999px;
   background: linear-gradient(0deg, #3ec6ff 0%, #42f59b 42%, #ffd447 72%, #ff4f7b 100%);
+  transform-origin: center bottom;
+  transform: scaleY(0.5);
+  will-change: transform;
 }
 
 .power-knob {
   position: absolute;
   left: 50%;
-  bottom: 50%;
-  transform: translate(-50%, 50%);
+  bottom: 0;
+  margin-left: -13px;
+  margin-bottom: -5px;
+  transform: translate3d(0, 0, 0);
   width: 26px;
   height: 10px;
   border-radius: 999px;
   background: #ffffff;
   box-shadow: 0 0 12px rgba(255, 255, 255, 0.9);
+  will-change: transform;
 }
 
 .power-tick {
@@ -901,13 +941,16 @@ body,
 .aim-cursor {
   position: absolute;
   top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  left: 0;
+  margin-left: -9px;
+  margin-top: -11px;
+  transform: translate3d(0, 0, 0);
   width: 18px;
   height: 22px;
   border-radius: 6px;
   background: #ffffff;
   box-shadow: 0 0 14px var(--blue);
+  will-change: transform;
 }
 
 /* Step 3: Live Wobbling Washer Flatness Meter */
@@ -1073,6 +1116,26 @@ body,
   background: rgba(66, 245, 155, 0.22);
   border-color: rgba(66, 245, 155, 0.6);
   color: #aefcd5;
+}
+
+@keyframes pillLockPop {
+  0% {
+    transform: scale3d(1, 1, 1);
+  }
+  38% {
+    transform: scale3d(1.18, 0.84, 1);
+  }
+  76% {
+    transform: scale3d(0.95, 1.07, 1);
+  }
+  100% {
+    transform: scale3d(1, 1, 1);
+  }
+}
+
+.step-pill.lock-pop {
+  animation: pillLockPop 120ms cubic-bezier(0.22, 1.35, 0.36, 1) both;
+  will-change: transform;
 }
 
 .dock-prompt {

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { MAX_FLATNESS_TILT_DEG, TEAM_COLORS, WASHER_HEIGHT } from '../game/constants';
-import type { TeamId } from '../game/types';
+import type { TeamId, ThrowArc } from '../game/types';
 import type { HolyBoardAssets } from './AssetLoader';
 import { createWasherMesh } from './WasherMesh';
 
@@ -27,16 +27,21 @@ export class FirstPersonHands {
   private targetVisible = false;
   private visibilityBlend = 0;
 
-  // Throw animation state
+  // Throw animation state (~420ms total: wind-up -> release at k=0.48 -> ~220ms visible follow-through!)
   private throwing = false;
   private throwTime = 0;
   private throwReleased = false;
   private onReleaseCallback: (() => void) | null = null;
+  private onFollowThroughDoneCallback: (() => void) | null = null;
 
-  // Live meter coupling
+  // Live meter & shot-arc coupling
   private wobbleTiltNormalized = 0;
   private aimOffsetNormalized = 0;
   private powerPullNormalized = 0;
+  private targetArcPitch = 0;
+  private currentArcPitch = 0;
+  private targetArcDropY = 0;
+  private currentArcDropY = 0;
 
   // Responsive camera-space anchors updated from FOV & aspect
   private rightBaseX = 0.14;
@@ -102,6 +107,12 @@ export class FirstPersonHands {
   }
 
   public setTeamAndRemaining(team: TeamId, remainingTotal: number): void {
+    this.throwing = false;
+    this.throwTime = 0;
+    this.throwReleased = false;
+    this.onReleaseCallback = null;
+    this.onFollowThroughDoneCallback = null;
+
     const shirtHex = TEAM_COLORS[team].shirt;
     for (const m of this.sleeveMaterials) {
       m.color.setHex(shirtHex);
@@ -138,6 +149,29 @@ export class FirstPersonHands {
     this.targetVisible = visible;
     if (visible) {
       this.root.visible = true;
+    } else {
+      this.throwing = false;
+      this.throwReleased = false;
+      this.onReleaseCallback = null;
+      this.onFollowThroughDoneCallback = null;
+    }
+  }
+
+  public isThrowing(): boolean {
+    return this.throwing;
+  }
+
+  /** Subtly pitches the throwing wrist & held steel washer to preview Low Skid / Classic / High Lob! */
+  public setSelectedArc(arc: ThrowArc): void {
+    if (arc === 'low') {
+      this.targetArcPitch = -0.15;
+      this.targetArcDropY = -0.015;
+    } else if (arc === 'high') {
+      this.targetArcPitch = 0.23;
+      this.targetArcDropY = 0.016;
+    } else {
+      this.targetArcPitch = 0;
+      this.targetArcDropY = 0;
     }
   }
 
@@ -147,11 +181,12 @@ export class FirstPersonHands {
     this.wobbleTiltNormalized = flatnessNorm;
   }
 
-  public playThrowAnimation(onRelease: () => void): void {
+  public playThrowAnimation(onRelease: () => void, onFollowThroughDone?: () => void): void {
     this.throwing = true;
     this.throwTime = 0;
     this.throwReleased = false;
     this.onReleaseCallback = onRelease;
+    this.onFollowThroughDoneCallback = onFollowThroughDone ?? null;
   }
 
   public update(dt: number): void {
@@ -164,33 +199,51 @@ export class FirstPersonHands {
       return;
     }
 
+    const arcLerp = 1 - Math.exp(-12 * dt);
+    this.currentArcPitch += (this.targetArcPitch - this.currentArcPitch) * arcLerp;
+    this.currentArcDropY += (this.targetArcDropY - this.currentArcDropY) * arcLerp;
+
     const slideDown = (1 - this.visibilityBlend) * 0.35;
     const breathY = Math.sin(this.elapsed * 2.2) * 0.0042;
     const breathX = Math.cos(this.elapsed * 1.35) * 0.0022;
 
     let rx = this.rightBaseX + this.aimOffsetNormalized * 0.024 + breathX;
-    let ry = this.rightBaseY - slideDown + breathY - this.powerPullNormalized * 0.022;
+    let ry =
+      this.rightBaseY - slideDown + breathY - this.powerPullNormalized * 0.022 + this.currentArcDropY;
     let rz = -0.49 + this.powerPullNormalized * 0.052;
-    let rRotX = 0.06 - this.powerPullNormalized * 0.14;
+    let rRotX = 0.06 - this.powerPullNormalized * 0.14 + this.currentArcPitch * 0.55;
     let rRotY = -this.aimOffsetNormalized * 0.15;
     let rRotZ = 0;
 
     if (this.throwing) {
+      const totalDur = 0.42; // Release at k = 0.48 (~202ms), leaving ~218ms (~220ms) visible follow-through!
       this.throwTime += dt;
-      if (this.throwTime < 0.09) {
-        const k = this.throwTime / 0.09;
-        rz += k * 0.085;
-        ry -= k * 0.032;
-        rRotX -= k * 0.16;
-      } else if (this.throwTime < 0.24) {
-        const k = (this.throwTime - 0.09) / 0.15;
-        const ease = 1 - (1 - k) * (1 - k);
-        rz += 0.085 - ease * 0.23;
-        ry += -0.032 + ease * 0.105;
-        rRotX += -0.16 + ease * 0.42;
-        rRotY += ease * 0.2;
+      const k = Math.min(1, this.throwTime / totalDur);
 
-        if (!this.throwReleased && k >= 0.48) {
+      if (k < 0.26) {
+        // Phase 1: Crisp ease-in-back anticipation wind-up
+        const t = k / 0.26;
+        const c1 = 1.45;
+        const c3 = c1 + 1;
+        const easeBack = Math.max(-0.12, c3 * t * t * t - c1 * t * t);
+        rz += easeBack * 0.092;
+        ry -= easeBack * 0.036;
+        rx += easeBack * 0.012;
+        rRotX -= easeBack * 0.2;
+        rRotZ += easeBack * 0.09;
+      } else if (k < 0.48) {
+        // Phase 2: Whip-forward acceleration straight into release at k = 0.48
+        const t = (k - 0.26) / 0.22;
+        const whip = t * t * (2.2 - 1.2 * t);
+        rz += 0.092 - whip * 0.205;
+        ry += -0.036 + whip * 0.095;
+        rx += 0.012 - whip * 0.026;
+        rRotX += -0.2 + whip * 0.36;
+        rRotY += whip * 0.15;
+        rRotZ += 0.09 - whip * 0.16;
+      } else {
+        // Release washer cleanly at k >= 0.48 while keeping throwing hand visible!
+        if (!this.throwReleased) {
           this.throwReleased = true;
           if (this.activeWasherMesh) {
             this.activeWasherMesh.visible = false;
@@ -199,23 +252,43 @@ export class FirstPersonHands {
           this.onReleaseCallback = null;
           cb?.();
         }
-      } else if (this.throwTime < 0.48) {
-        const k = (this.throwTime - 0.24) / 0.24;
-        rz += -0.145 * (1 - k);
-        ry += 0.073 * (1 - k);
-        rRotX += 0.26 * (1 - k);
-      } else {
-        this.throwing = false;
+
+        // Phase 3: Ease-out-cubic wrist-snap follow-through (k = 0.48..1.0, ~220ms visible post-release!)
+        const ft = Math.min(1, (k - 0.48) / 0.52);
+        const easeOut = 1 - Math.pow(1 - ft, 3);
+        const relax = ft > 0.72 ? (ft - 0.72) / 0.28 : 0;
+        const relaxEase = relax * relax;
+
+        const peakZ = -0.113 - easeOut * 0.068;
+        const peakY = 0.059 + easeOut * (0.044 + this.currentArcPitch * 0.09);
+        const peakX = -0.014 - easeOut * 0.028;
+        const peakRotX = 0.16 + easeOut * (0.24 + this.currentArcPitch * 0.35);
+        const peakRotY = 0.15 + easeOut * 0.14;
+        const peakRotZ = -0.07 - easeOut * 0.16;
+
+        rz += peakZ * (1 - relaxEase * 0.22);
+        ry += peakY * (1 - relaxEase * 0.32);
+        rx += peakX * (1 - relaxEase * 0.2);
+        rRotX += peakRotX * (1 - relaxEase * 0.25);
+        rRotY += peakRotY * (1 - relaxEase * 0.2);
+        rRotZ += peakRotZ * (1 - relaxEase * 0.2);
+
+        if (k >= 1) {
+          this.throwing = false;
+          const doneCb = this.onFollowThroughDoneCallback;
+          this.onFollowThroughDoneCallback = null;
+          doneCb?.();
+        }
       }
     }
 
     this.rightHandGroup.position.set(rx, ry, rz);
     this.rightHandGroup.rotation.set(rRotX, rRotY, rRotZ);
 
-    // Live 3D flatness wobble synced 1:1 with the HUD level meter!
+    // Live 3D flatness wobble + subtle arc preview pitch synced 1:1 with the HUD meters!
     const tiltRad = (this.wobbleTiltNormalized * MAX_FLATNESS_TILT_DEG * Math.PI) / 180;
     this.rightWasherPivot.rotation.set(
-      tiltRad * 0.3,
+      tiltRad * 0.3 + this.currentArcPitch * 0.65,
       Math.sin(this.elapsed * 2.8) * 0.04,
       -tiltRad,
     );

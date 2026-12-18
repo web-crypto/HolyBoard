@@ -36,12 +36,344 @@ let sharedRope: ReturnType<typeof createRopeTextures> | null = null;
 let sharedHoleGlowSpillTex: THREE.CanvasTexture | null = null;
 let sharedBindingTex: { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } | null = null;
 let sharedScrewHeadTex: THREE.CanvasTexture | null = null;
+let sharedWornBirchRimTex: THREE.CanvasTexture | null = null;
+const sharedBoardCarpetWearMaps: Partial<Record<'south' | 'north', THREE.CanvasTexture>> = {};
 
 function getSharedBoardTextures() {
   if (!sharedCarpet) sharedCarpet = createBlueCarpetTextures();
   if (!sharedPlywood) sharedPlywood = createPlywoodTextures(1.2, 2.5);
   if (!sharedRope) sharedRope = createRopeTextures();
   return { carpet: sharedCarpet, plywood: sharedPlywood, rope: sharedRope };
+}
+
+/**
+ * Board-space royal-blue marine carpet albedo texture with authentic hero play wear:
+ * - Subtle darkened/compressed carpet wear halos around Holes 1, 3, and 5
+ * - Faint brushed polypropylene washer-skid scuff trails along the landing corridor
+ * - Soft perimeter pile compression beside the stitched carpet binding
+ */
+function getBoardCarpetWearMap(side: 'south' | 'north'): THREE.CanvasTexture {
+  const existing = sharedBoardCarpetWearMaps[side];
+  if (existing) return existing;
+
+  const { carpet } = getSharedBoardTextures();
+  const w = 512;
+  const h = 1024;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+
+  // 1. Tile the procedural royal-blue marine carpet at its exact 1.8 x 4.6 fiber scale
+  const srcImg = carpet.map.image as HTMLCanvasElement;
+  const tileW = w / 1.8;
+  const tileH = h / 4.6;
+  for (let ty = 0; ty < h + tileH; ty += tileH) {
+    for (let tx = 0; tx < w + tileW; tx += tileW) {
+      ctx.drawImage(srcImg, tx, ty, tileW, tileH);
+    }
+  }
+
+  // Deterministic PRNG for authentic asymmetric wear flecks & skid trails
+  let seed = side === 'north' ? 314159 : 271828;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  const halfL = BOARD_LENGTH / 2;
+  const holeLocalZs =
+    side === 'north'
+      ? [HOLE_SPACING, 0, -HOLE_SPACING] // [1pt (nearest front), 3pt, 5pt]
+      : [-HOLE_SPACING, 0, HOLE_SPACING];
+  const rx = (HOLE_RADIUS / BOARD_WIDTH) * w;
+  const ry = (HOLE_RADIUS / BOARD_LENGTH) * h;
+
+  // 2. Subtle compressed landing corridor wear along front -> Hole 1 -> Hole 3
+  const frontZ = side === 'north' ? halfL * 0.62 : -halfL * 0.62;
+  const midWearZ = side === 'north' ? HOLE_SPACING * 0.45 : -HOLE_SPACING * 0.45;
+  for (const [wz, strength, radScale] of [
+    [frontZ, 0.14, 1.85],
+    [midWearZ, 0.12, 2.05],
+  ] as const) {
+    const v = (wz + halfL) / BOARD_LENGTH;
+    const cy = (1 - v) * h;
+    ctx.save();
+    ctx.translate(w * 0.5, cy);
+    ctx.scale(rx * radScale, ry * radScale * 1.35);
+    const g = ctx.createRadialGradient(0, 0, 0.1, 0, 0, 1.0);
+    g.addColorStop(0, `rgba(9, 18, 42, ${strength})`);
+    g.addColorStop(0.6, `rgba(12, 24, 52, ${strength * 0.45})`);
+    g.addColorStop(1, 'rgba(12, 24, 52, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 3. Darkened/compressed carpet wear halos around Holes 1 / 3 / 5
+  const haloStrengths = [0.34, 0.30, 0.25];
+  holeLocalZs.forEach((hz, idx) => {
+    const v = (hz + halfL) / BOARD_LENGTH;
+    const cy = (1 - v) * h;
+    const strength = haloStrengths[idx];
+
+    ctx.save();
+    ctx.translate(w * 0.5, cy);
+    ctx.scale(rx, ry);
+
+    // Compressed dark indigo ring hugging the hole rim and fading smoothly across 1.0x..2.05x radius
+    const halo = ctx.createRadialGradient(0, 0, 0.92, 0, 0, 2.08);
+    halo.addColorStop(0.0, `rgba(6, 13, 30, ${strength * 1.15})`);
+    halo.addColorStop(0.26, `rgba(9, 19, 44, ${strength * 0.82})`);
+    halo.addColorStop(0.58, `rgba(14, 29, 62, ${strength * 0.34})`);
+    halo.addColorStop(1.0, 'rgba(14, 29, 62, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(0, 0, 2.08, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Faint pale brushed-nap washer rim-out scuff arcs around the lip
+    for (let s = 0; s < 14; s++) {
+      const a0 = rand() * Math.PI * 2;
+      const aSpan = 0.28 + rand() * 0.58;
+      const rr = 1.08 + rand() * 0.52;
+      ctx.strokeStyle =
+        rand() > 0.42
+          ? `rgba(140, 172, 218, ${0.065 + rand() * 0.055})`
+          : `rgba(7, 15, 34, ${0.12 + rand() * 0.09})`;
+      ctx.lineWidth = 0.035 + rand() * 0.045;
+      ctx.beginPath();
+      ctx.arc(0, 0, rr, a0, a0 + aSpan);
+      ctx.stroke();
+    }
+    ctx.restore();
+  });
+
+  // 4. Subtle straight washer-skid streaks along the deck lane
+  ctx.save();
+  for (let i = 0; i < 26; i++) {
+    const sx = w * (0.24 + rand() * 0.52);
+    const sy = h * (0.12 + rand() * 0.76);
+    const len = 18 + rand() * 44;
+    const dx = (rand() - 0.5) * 14;
+    ctx.strokeStyle =
+      rand() > 0.5
+        ? `rgba(150, 182, 226, ${0.045 + rand() * 0.045})`
+        : `rgba(8, 17, 38, ${0.08 + rand() * 0.06})`;
+    ctx.lineWidth = 1.5 + rand() * 2.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx + dx, sy + len);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // 5. Soft perimeter darkening where the stitched carpet edge binding presses down the fibers
+  const edgeW = 26;
+  const leftGrad = ctx.createLinearGradient(0, 0, edgeW, 0);
+  leftGrad.addColorStop(0, 'rgba(6, 13, 30, 0.34)');
+  leftGrad.addColorStop(1, 'rgba(6, 13, 30, 0)');
+  ctx.fillStyle = leftGrad;
+  ctx.fillRect(0, 0, edgeW, h);
+
+  const rightGrad = ctx.createLinearGradient(w, 0, w - edgeW, 0);
+  rightGrad.addColorStop(0, 'rgba(6, 13, 30, 0.34)');
+  rightGrad.addColorStop(1, 'rgba(6, 13, 30, 0)');
+  ctx.fillStyle = rightGrad;
+  ctx.fillRect(w - edgeW, 0, edgeW, h);
+
+  const topGrad = ctx.createLinearGradient(0, 0, 0, edgeW);
+  topGrad.addColorStop(0, 'rgba(6, 13, 30, 0.32)');
+  topGrad.addColorStop(1, 'rgba(6, 13, 30, 0)');
+  ctx.fillStyle = topGrad;
+  ctx.fillRect(0, 0, w, edgeW);
+
+  const botGrad = ctx.createLinearGradient(0, h, 0, h - edgeW);
+  botGrad.addColorStop(0, 'rgba(6, 13, 30, 0.32)');
+  botGrad.addColorStop(1, 'rgba(6, 13, 30, 0)');
+  ctx.fillStyle = botGrad;
+  ctx.fillRect(0, h - edgeW, w, edgeW);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.MirroredRepeatWrapping;
+  tex.wrapT = THREE.MirroredRepeatWrapping;
+  tex.anisotropy = 8;
+  sharedBoardCarpetWearMaps[side] = tex;
+  return tex;
+}
+
+/**
+ * Exposed birch plywood cut-rim texture with authentic multi-ply veneer layers
+ * and subtle steel-washer impact scuffs & burnished play wear near the upper lip!
+ */
+function getWornBirchRimTexture(): THREE.CanvasTexture {
+  if (sharedWornBirchRimTex) return sharedWornBirchRimTex;
+
+  const w = 512;
+  const h = 128;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d')!;
+
+  let seed = 77319;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  // Multi-ply birch veneer laminations running circumferentially around the hole wall
+  const plyColors = ['#e9cda1', '#d6b27f', '#ebd2a8', '#caa26d', '#e5c596', '#cfa773', '#e2c291'];
+  const plyH = h / plyColors.length;
+  plyColors.forEach((col, i) => {
+    ctx.fillStyle = col;
+    ctx.fillRect(0, i * plyH, w, plyH + 1);
+    // Fine glue line between plies
+    ctx.fillStyle = 'rgba(92, 62, 34, 0.32)';
+    ctx.fillRect(0, i * plyH, w, 1.5);
+  });
+
+  // Fine wood fiber grain variation along each veneer ply
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const len = 14 + rand() * 52;
+    ctx.fillStyle =
+      rand() > 0.45
+        ? `rgba(110, 74, 38, ${0.06 + rand() * 0.08})`
+        : `rgba(255, 242, 214, ${0.06 + rand() * 0.08})`;
+    ctx.fillRect(x, y, len, 1 + rand() * 1.5);
+  }
+
+  // Subtle burnished steel-washer rim impact scuffs & micro-dings near the upper cut edge
+  for (let i = 0; i < 58; i++) {
+    const sx = rand() * w;
+    const sy = 4 + rand() * (h * 0.42);
+    const rw = 5 + rand() * 16;
+    const rh = 2.5 + rand() * 7;
+    const g = ctx.createRadialGradient(sx, sy, 0.5, sx, sy, Math.max(rw, rh));
+    const dark = rand() > 0.3;
+    g.addColorStop(
+      0,
+      dark ? `rgba(74, 52, 30, ${0.22 + rand() * 0.22})` : `rgba(148, 138, 128, ${0.14 + rand() * 0.14})`,
+    );
+    g.addColorStop(1, 'rgba(74, 52, 30, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(sx - rw, sy - rh, rw * 2, rh * 2);
+  }
+
+  // Gentle depth darkening toward bottom of hole wall
+  const botGrad = ctx.createLinearGradient(0, h * 0.55, 0, h);
+  botGrad.addColorStop(0, 'rgba(42, 28, 16, 0)');
+  botGrad.addColorStop(1, 'rgba(42, 28, 16, 0.28)');
+  ctx.fillStyle = botGrad;
+  ctx.fillRect(0, h * 0.55, w, h * 0.45);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = 8;
+  sharedWornBirchRimTex = tex;
+  return tex;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Builds a softly chamfered/beveled plywood box rail geometry with exact outer dimensions (w x h x d),
+ * seamless world-scale box-projected UVs, and vertex-colored lower-edge ground grime + top seam shading.
+ */
+function createBeveledRailGeometry(
+  w: number,
+  h: number,
+  d: number,
+  bevel = 0.0026,
+): THREE.BufferGeometry {
+  const b = Math.min(bevel, w * 0.22, h * 0.22, d * 0.22);
+  const hw = w / 2 - b;
+  const hh = h / 2 - b;
+
+  // Include vertical intermediate stops at lower grime band (~2.6 cm) & top binding shadow (~1.2 cm)
+  // so vertex colors transition cleanly with zero coarse-triangle banding!
+  const yLow = Math.min(hh - 0.002, -h / 2 + 0.026);
+  const yHigh = Math.max(yLow + 0.002, h / 2 - 0.012);
+
+  const shape = new THREE.Shape();
+  shape.moveTo(-hw, -hh);
+  shape.lineTo(hw, -hh);
+  shape.lineTo(hw, yLow);
+  shape.lineTo(hw, yHigh);
+  shape.lineTo(hw, hh);
+  shape.lineTo(-hw, hh);
+  shape.lineTo(-hw, yHigh);
+  shape.lineTo(-hw, yLow);
+  shape.closePath();
+
+  const innerDepth = Math.max(0.002, d - b * 2);
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: innerDepth,
+    bevelEnabled: true,
+    bevelThickness: b,
+    bevelSize: b,
+    bevelSegments: 2,
+    curveSegments: 4,
+  });
+  geo.translate(0, 0, -innerDepth / 2);
+  geo.computeVertexNormals();
+
+  // Compute crisp world-meter box-projected UVs & subtle ground-contact grime / patina vertex colors
+  const pos = geo.getAttribute('position');
+  const norm = geo.getAttribute('normal');
+  const uv = geo.getAttribute('uv');
+  const colors = new Float32Array(pos.count * 3);
+  const uvScale = 0.45;
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const nx = Math.abs(norm.getX(i));
+    const ny = Math.abs(norm.getY(i));
+    const nz = Math.abs(norm.getZ(i));
+
+    if (nx >= ny && nx >= nz) {
+      uv.setXY(i, (z + d / 2) / uvScale, (y + h / 2) / uvScale);
+    } else if (nz >= ny) {
+      uv.setXY(i, (x + w / 2) / uvScale, (y + h / 2) / uvScale);
+    } else {
+      uv.setXY(i, (x + w / 2) / uvScale, (z + d / 2) / uvScale);
+    }
+
+    const localY = y + h / 2; // 0 at ground contact .. h at top under deck
+    const grimeT = smoothstep(0.0, 0.028, localY);
+    const topLip = 1.0 - 0.10 * smoothstep(h - 0.013, h, localY);
+
+    // Slight warm corner wear near outer ends
+    const edgeDistX = Math.max(0, w / 2 - Math.abs(x));
+    const edgeDistZ = Math.max(0, d / 2 - Math.abs(z));
+    const cornerWear = 1.0 - 0.06 * (1.0 - smoothstep(0.0, 0.014, edgeDistX + edgeDistZ));
+
+    // Earthy lower-edge grime darkening near ground contact (grass/sand/carpet dust!)
+    const r = (0.66 + 0.34 * grimeT) * topLip * cornerWear;
+    const g = (0.61 + 0.39 * grimeT) * topLip * cornerWear;
+    const bl = (0.54 + 0.46 * grimeT) * topLip * cornerWear;
+
+    colors[i * 3] = r;
+    colors[i * 3 + 1] = g;
+    colors[i * 3 + 2] = bl;
+  }
+
+  uv.needsUpdate = true;
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return geo;
 }
 
 /** Soft ring-peaked radial glow spill decal texture for electric Night Glow holes! */
@@ -253,21 +585,34 @@ export function createHolyBoardMesh(
   deckVisualGeo.rotateX(-Math.PI / 2);
   deckVisualGeo.translate(0, BOARD_HEIGHT - DECK_THICKNESS, 0);
 
-  // Normalize UVs on ExtrudeGeometry so carpet texture scales naturally
+  // Normalize planar XZ UVs on ExtrudeGeometry (wrapping arc-length smoothly across the 3mm bevel lip!)
+  deckVisualGeo.computeVertexNormals();
   const uvAttr = deckVisualGeo.getAttribute('uv');
   const vPosAttr = deckVisualGeo.getAttribute('position');
+  const vNormAttr = deckVisualGeo.getAttribute('normal');
+  const deckTopY = BOARD_HEIGHT + 0.0035;
   for (let i = 0; i < uvAttr.count; i++) {
     const vx = vPosAttr.getX(i);
+    const vy = vPosAttr.getY(i);
     const vz = vPosAttr.getZ(i);
-    uvAttr.setXY(i, (vx + halfW) / BOARD_WIDTH, (vz + halfL) / BOARD_LENGTH);
+    const nx = vNormAttr.getX(i);
+    const nz = vNormAttr.getZ(i);
+    const drop = Math.max(0, deckTopY - vy);
+    uvAttr.setXY(
+      i,
+      (vx + nx * drop + halfW) / BOARD_WIDTH,
+      (vz + nz * drop + halfL) / BOARD_LENGTH,
+    );
   }
   uvAttr.needsUpdate = true;
 
   const carpetMat = new THREE.MeshStandardMaterial({
-    map: carpet.map,
+    map: getBoardCarpetWearMap(side),
     normalMap: assets?.textures.carpet.normalMap ?? carpet.normalMap,
     normalScale: new THREE.Vector2(1.25, 1.25),
     roughnessMap: assets?.textures.carpet.roughnessMap ?? carpet.roughnessMap,
+    aoMap: assets?.textures.carpet.aoMap,
+    aoMapIntensity: 0.75,
     roughness: 0.94,
     metalness: 0.02,
   });
@@ -277,8 +622,22 @@ export function createHolyBoardMesh(
     normalMap: assets?.textures.plywood.normalMap ?? plywood.normalMap,
     normalScale: new THREE.Vector2(0.85, 0.85),
     roughnessMap: assets?.textures.plywood.roughnessMap ?? plywood.roughnessMap,
+    aoMap: assets?.textures.plywood.aoMap,
+    aoMapIntensity: 0.72,
     roughness: 0.78,
     metalness: 0.02,
+  });
+
+  const railWoodMat = new THREE.MeshStandardMaterial({
+    map: assets?.textures.plywood.map ?? plywood.map,
+    normalMap: assets?.textures.plywood.normalMap ?? plywood.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: assets?.textures.plywood.roughnessMap ?? plywood.roughnessMap,
+    aoMap: assets?.textures.plywood.aoMap,
+    aoMapIntensity: 0.72,
+    roughness: 0.78,
+    metalness: 0.02,
+    vertexColors: true,
   });
 
   // Ground contact shadow decal right under the wooden box perimeter so board sits heavy on grass/sand!
@@ -304,12 +663,16 @@ export function createHolyBoardMesh(
   deckMesh.receiveShadow = true;
   group.add(deckMesh);
 
-  // --- 2. Exposed raw plywood inner rims + subtle recessed LED rings inside each hole ---
+  // --- 2. Exposed worn birch plywood inner rims + subtle recessed LED rings inside each hole ---
   const rawPlyRimMat = new THREE.MeshStandardMaterial({
-    color: 0xe6c89a,
-    map: assets?.textures.plywood.map ?? plywood.map,
+    color: 0xf4e6ce,
+    map: getWornBirchRimTexture(),
     normalMap: assets?.textures.plywood.normalMap ?? plywood.normalMap,
-    roughness: 0.78,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: assets?.textures.plywood.roughnessMap ?? plywood.roughnessMap,
+    aoMap: assets?.textures.plywood.aoMap,
+    aoMapIntensity: 0.72,
+    roughness: 0.76,
     metalness: 0.02,
     side: THREE.DoubleSide,
   });
@@ -347,12 +710,14 @@ export function createHolyBoardMesh(
     group.add(woodLip);
 
     // Recessed electric neon LED ring just beneath the birch hole lip (glows richly in Night Glow + flashes on score!)
+    // Kept permanently toneMapped: false so flashHole/setNightGlow animate ONLY emissiveIntensity with ZERO shader recompiles!
     const ledMat = new THREE.MeshStandardMaterial({
       color: HOLE_COLORS[idx],
       emissive: new THREE.Color(HOLE_COLORS[idx]),
       emissiveIntensity: 0.14,
       roughness: 0.2,
       metalness: 0.08,
+      toneMapped: false,
     });
     ledMaterials.push(ledMat);
 
@@ -424,34 +789,35 @@ export function createHolyBoardMesh(
   boardNeonLight.position.set(0, BOARD_HEIGHT + 0.22, 0);
   group.add(boardNeonLight);
 
-  // --- 3. Hollow Pine/Plywood Box Side Walls (4 separate rails around perimeter) ---
+  // --- 3. Hollow Pine/Plywood Box Side Walls (4 softly beveled rails keeping exact outer BOARD_WIDTH x BOARD_LENGTH!) ---
   const wallH = BOARD_HEIGHT - DECK_THICKNESS;
-  const sideWallGeo = new THREE.BoxGeometry(WALL_THICKNESS, wallH, BOARD_LENGTH);
-  const endWallGeo = new THREE.BoxGeometry(
-    BOARD_WIDTH - WALL_THICKNESS * 2,
+  const sideWallGeo = createBeveledRailGeometry(WALL_THICKNESS, wallH, BOARD_LENGTH, 0.0026);
+  const endWallGeo = createBeveledRailGeometry(
+    BOARD_WIDTH - WALL_THICKNESS * 2 + 0.0016,
     wallH,
     WALL_THICKNESS,
+    0.0026,
   );
 
-  const leftWall = new THREE.Mesh(sideWallGeo, woodMat);
+  const leftWall = new THREE.Mesh(sideWallGeo, railWoodMat);
   leftWall.position.set(-halfW + WALL_THICKNESS / 2, wallH / 2, 0);
   leftWall.castShadow = true;
   leftWall.receiveShadow = true;
   group.add(leftWall);
 
-  const rightWall = new THREE.Mesh(sideWallGeo, woodMat);
+  const rightWall = new THREE.Mesh(sideWallGeo, railWoodMat);
   rightWall.position.set(halfW - WALL_THICKNESS / 2, wallH / 2, 0);
   rightWall.castShadow = true;
   rightWall.receiveShadow = true;
   group.add(rightWall);
 
-  const frontWall = new THREE.Mesh(endWallGeo, woodMat);
+  const frontWall = new THREE.Mesh(endWallGeo, railWoodMat);
   frontWall.position.set(0, wallH / 2, halfL - WALL_THICKNESS / 2);
   frontWall.castShadow = true;
   frontWall.receiveShadow = true;
   group.add(frontWall);
 
-  const backWall = new THREE.Mesh(endWallGeo, woodMat);
+  const backWall = new THREE.Mesh(endWallGeo, railWoodMat);
   backWall.position.set(0, wallH / 2, -halfL + WALL_THICKNESS / 2);
   backWall.castShadow = true;
   backWall.receiveShadow = true;
@@ -667,13 +1033,12 @@ export function createHolyBoardMesh(
   group.add(frontTrim);
 
   let nightMode = false;
+  const flashTimers: Array<number | null> = [null, null, null];
 
   const setNightGlow = (enabled: boolean) => {
     nightMode = enabled;
     ledMaterials.forEach((m) => {
-      m.toneMapped = !enabled;
       m.emissiveIntensity = enabled ? 4.9 : 0.14;
-      m.needsUpdate = true;
     });
     innerGlowLiners.forEach((m) => {
       m.opacity = enabled ? 0.72 : 0;
@@ -691,24 +1056,26 @@ export function createHolyBoardMesh(
     const spill = glowSpillPlanes[holeIndex];
     if (!mat) return;
     const origColor = HOLE_COLORS[holeIndex];
+    if (flashTimers[holeIndex] !== null) {
+      window.clearTimeout(flashTimers[holeIndex]!);
+      flashTimers[holeIndex] = null;
+    }
     if (colorHex !== undefined) {
       mat.emissive.setHex(colorHex);
       liner?.color.setHex(colorHex);
       spill?.mat.color.setHex(colorHex);
     }
-    mat.toneMapped = false;
+    // Animate ONLY emissiveIntensity (toneMapped stays permanently false -> zero WebGL2 shader recompile stutter!)
     mat.emissiveIntensity = 6.5;
-    mat.needsUpdate = true;
     if (liner) liner.opacity = 0.95;
     if (spill) {
       spill.mesh.visible = true;
       spill.mat.opacity = 0.95;
     }
-    window.setTimeout(() => {
+    flashTimers[holeIndex] = window.setTimeout(() => {
+      flashTimers[holeIndex] = null;
       mat.emissive.setHex(origColor);
-      mat.toneMapped = !nightMode;
       mat.emissiveIntensity = nightMode ? 4.9 : 0.14;
-      mat.needsUpdate = true;
       if (liner) {
         liner.color.setHex(origColor);
         liner.opacity = nightMode ? 0.72 : 0;

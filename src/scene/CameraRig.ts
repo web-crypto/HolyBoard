@@ -49,18 +49,27 @@ export class CameraRig {
   private zoomDuration = 0.85;
   private onZoomComplete: (() => void) | null = null;
 
-  // Flight follow target & dramatic Do-Re-Mi close-up hole target
+  // Flight follow target, velocity look-ahead & dramatic Do-Re-Mi close-up hole target
   private trackedWasherPos = new THREE.Vector3();
+  private trackedWasherVel = new THREE.Vector3();
+  private smoothedLeadOffset = new THREE.Vector3();
   private hasTrackedWasher = false;
   private doReMiHolePos = new THREE.Vector3();
   private isPortrait = false;
   private baseFov = 46;
   private indoorBounds: CameraBounds | null = null;
 
-  // Tactile landing micro-pulse state
+  // Subtle ±1.8° FPV aim yaw follow tied to currentAim
+  private fpvAimLookNorm = 0;
+  private smoothedFpvAimNorm = 0;
+
+  // Tactile landing micro-pulse & transient camera roll micro-kick state
   private pulseStrength = 0;
   private pulseElapsed = 0;
   private pulseSign = 1;
+  private rollKickStrength = 0;
+  private rollKickElapsed = 0;
+  private rollKickSign = 1;
 
   // Reusable scratch vectors (zero per-frame GC during flight)
   private tmpClosePos = new THREE.Vector3();
@@ -68,6 +77,7 @@ export class CameraRig {
   private tmpClampedWasher = new THREE.Vector3();
   private tmpFinalPos = new THREE.Vector3();
   private tmpFinalLook = new THREE.Vector3();
+  private tmpLookDir = new THREE.Vector3();
 
   constructor(camera: THREE.PerspectiveCamera) {
     this.camera = camera;
@@ -167,9 +177,12 @@ export class CameraRig {
     this.hasTrackedWasher = false;
     this.onZoomComplete = null;
     this.pulseStrength = 0;
+    this.rollKickStrength = 0;
+    this.fpvAimLookNorm = 0;
+    this.smoothedFpvAimNorm = 0;
   }
 
-  /** Subtle tactile camera micro-pulse when a washer strikes carpet, wood, sand/ground, or drops in a hole. */
+  /** Subtle tactile camera micro-pulse + transient roll kick on impacts, scores & fist-bump contact. */
   public triggerImpactPulse(
     intensity: number,
     kind: 'carpet' | 'wood' | 'ground' | 'hole' | 'washer' = 'carpet',
@@ -185,19 +198,51 @@ export class CameraRig {
     const base =
       kind === 'hole'
         ? 0.017
-        : kind === 'wood'
+        : kind === 'washer'
           ? 0.014
-          : kind === 'carpet'
-            ? 0.012
-            : kind === 'ground'
-              ? 0.01
-              : 0.008;
+          : kind === 'wood'
+            ? 0.014
+            : kind === 'carpet'
+              ? 0.012
+              : 0.01;
     const next = base * clamped;
     if (next >= this.pulseStrength * 0.55) {
       this.pulseStrength = Math.min(0.022, next);
       this.pulseElapsed = 0;
       this.pulseSign = -this.pulseSign;
     }
+
+    // Transient camera roll micro-kick on hard washer clacks, hole dunks, fist-bumps & hard wood hits
+    let rollBase = 0;
+    if (kind === 'hole') {
+      rollBase = 0.016 * clamped;
+    } else if (kind === 'washer' && intensity >= 0.3) {
+      rollBase = 0.015 * clamped;
+    } else if (kind === 'wood' && intensity >= 0.62) {
+      rollBase = 0.008 * clamped;
+    }
+    if (rollBase > 0 && rollBase >= this.rollKickStrength * 0.5) {
+      this.rollKickStrength = Math.min(0.022, rollBase);
+      this.rollKickElapsed = 0;
+      this.rollKickSign = -this.rollKickSign;
+    }
+  }
+
+  /** Tiny tactile punch + micro-roll on FPV washer release so the wrist flick feels weighty. */
+  public triggerReleasePunch(powerNormalized = 0.5): void {
+    const p = THREE.MathUtils.clamp(powerNormalized, 0.15, 1.0);
+    this.pulseStrength = Math.max(this.pulseStrength, 0.006 + p * 0.0045);
+    this.pulseElapsed = 0;
+    this.pulseSign = this.activeSide === 'south' ? 1 : -1;
+
+    this.rollKickStrength = Math.max(this.rollKickStrength, 0.0045 + p * 0.003);
+    this.rollKickElapsed = 0;
+    this.rollKickSign = -1;
+  }
+
+  /** Drives subtle ±1.8° horizontal gaze follow in FPV aiming tied to the aim meter. */
+  public setFpvAimLookOffset(aimNormalized: number): void {
+    this.fpvAimLookNorm = THREE.MathUtils.clamp(aimNormalized, -1, 1);
   }
 
   public startStepOnBoard(side: BoardSide, team: TeamId = 'blue'): void {
@@ -223,6 +268,22 @@ export class CameraRig {
     this.mode = 'fpv_aim';
     this.modeTime = 0;
     this.hasTrackedWasher = false;
+    this.onZoomComplete = null;
+    this.fpvAimLookNorm = 0;
+    this.smoothedFpvAimNorm = 0;
+  }
+
+  /** Instantly snaps camera straight into FPV aiming (used for offline animation-cancel fast-forward). */
+  public snapToFpvAim(side: BoardSide): void {
+    this.setFpvAim(side);
+    const fpv = this.getFpvPose(side);
+    this.currentPos.copy(fpv.pos);
+    this.clampToIndoorBounds(this.currentPos);
+    this.currentLook.copy(fpv.look);
+    this.desiredPos.copy(this.currentPos);
+    this.desiredLook.copy(this.currentLook);
+    this.camera.position.copy(this.currentPos);
+    this.camera.lookAt(this.currentLook);
   }
 
   public setFlightFollow(throwFromSide: BoardSide, initialPos: THREE.Vector3): void {
@@ -230,11 +291,21 @@ export class CameraRig {
     this.mode = 'flight_follow';
     this.modeTime = 0;
     this.trackedWasherPos.copy(initialPos);
+    this.trackedWasherVel.set(0, 0, 0);
+    this.smoothedLeadOffset.set(0, 0, 0);
     this.hasTrackedWasher = true;
   }
 
-  public updateTrackedWasher(pos: THREE.Vector3): void {
+  public updateTrackedWasher(
+    pos: THREE.Vector3,
+    vel?: { x: number; y: number; z: number } | null,
+  ): void {
     this.trackedWasherPos.copy(pos);
+    if (vel) {
+      this.trackedWasherVel.set(vel.x, vel.y, vel.z);
+    } else {
+      this.trackedWasherVel.set(0, 0, 0);
+    }
     this.hasTrackedWasher = true;
   }
 
@@ -245,6 +316,8 @@ export class CameraRig {
   public setDoReMiCloseup(targetHoleWorldPos: THREE.Vector3, washerPos: THREE.Vector3): void {
     this.doReMiHolePos.copy(targetHoleWorldPos);
     this.trackedWasherPos.copy(washerPos);
+    this.trackedWasherVel.set(0, 0, 0);
+    this.smoothedLeadOffset.set(0, 0, 0);
     this.hasTrackedWasher = true;
     this.mode = 'doremi_closeup';
     this.modeTime = 0;
@@ -361,11 +434,20 @@ export class CameraRig {
       return;
     } else if (this.mode === 'fpv_aim') {
       const fpv = this.getFpvPose(this.activeSide);
-      // Subtle human breathing micro-motion
+      // Subtle human breathing micro-motion + ±1.8° yaw gaze follow tied to currentAim
       const swayX = Math.sin(this.elapsed * 1.3) * 0.008;
       const swayY = Math.cos(this.elapsed * 2.1) * 0.007;
       this.desiredPos.set(fpv.pos.x + swayX, fpv.pos.y + swayY, fpv.pos.z);
-      this.desiredLook.copy(fpv.look);
+
+      this.smoothedFpvAimNorm +=
+        (this.fpvAimLookNorm - this.smoothedFpvAimNorm) * (1 - Math.exp(-11.0 * dt));
+      const yawRad = -this.smoothedFpvAimNorm * THREE.MathUtils.degToRad(1.8);
+      this.tmpLookDir.subVectors(fpv.look, fpv.pos);
+      const cosY = Math.cos(yawRad);
+      const sinY = Math.sin(yawRad);
+      const rotX = this.tmpLookDir.x * cosY + this.tmpLookDir.z * sinY;
+      const rotZ = -this.tmpLookDir.x * sinY + this.tmpLookDir.z * cosY;
+      this.desiredLook.set(fpv.pos.x + rotX, fpv.pos.y + this.tmpLookDir.y, fpv.pos.z + rotZ);
       this.lerpCamera(dt, 8.5);
     } else if (this.mode === 'flight_follow') {
       // Glide smoothly downrange behind the washer and settle into a crisp landing showcase view of the target board!
@@ -380,14 +462,22 @@ export class CameraRig {
       this.desiredPos.lerpVectors(fpv.pos, this.tmpClosePos, ease);
 
       if (this.hasTrackedWasher) {
-        // Blend look target smoothly between the flying washer and the target board center
+        // Smooth velocity look-ahead (pos + vel * 0.14, clamped inside board corridor) so fast low-skid throws stay framed!
+        const leadAlpha = 1 - Math.exp(-10.0 * dt);
+        this.smoothedLeadOffset.x +=
+          (this.trackedWasherVel.x * 0.14 - this.smoothedLeadOffset.x) * leadAlpha;
+        this.smoothedLeadOffset.y +=
+          (this.trackedWasherVel.y * 0.1 - this.smoothedLeadOffset.y) * leadAlpha;
+        this.smoothedLeadOffset.z +=
+          (this.trackedWasherVel.z * 0.14 - this.smoothedLeadOffset.z) * leadAlpha;
+
         this.tmpBoardFocus.set(0, BOARD_HEIGHT + 0.05, targetBoardZ);
         this.tmpClampedWasher.set(
-          THREE.MathUtils.clamp(this.trackedWasherPos.x, -1.6, 1.6),
-          THREE.MathUtils.clamp(this.trackedWasherPos.y, 0.05, 1.8),
-          THREE.MathUtils.clamp(this.trackedWasherPos.z, -3.6, 3.6),
+          THREE.MathUtils.clamp(this.trackedWasherPos.x + this.smoothedLeadOffset.x, -1.45, 1.45),
+          THREE.MathUtils.clamp(this.trackedWasherPos.y + this.smoothedLeadOffset.y, 0.06, 1.85),
+          THREE.MathUtils.clamp(this.trackedWasherPos.z + this.smoothedLeadOffset.z, -3.4, 3.4),
         );
-        this.desiredLook.lerpVectors(this.tmpClampedWasher, this.tmpBoardFocus, 0.42 + ease * 0.35);
+        this.desiredLook.lerpVectors(this.tmpClampedWasher, this.tmpBoardFocus, 0.4 + ease * 0.35);
       } else {
         this.desiredLook.set(0, BOARD_HEIGHT + 0.05, targetBoardZ);
       }
@@ -528,5 +618,17 @@ export class CameraRig {
     this.clampToIndoorBounds(this.tmpFinalPos);
     this.camera.position.copy(this.tmpFinalPos);
     this.camera.lookAt(this.tmpFinalLook);
+
+    if (this.rollKickStrength > 0.00015) {
+      this.rollKickElapsed += dt;
+      const rollDecay = Math.exp(-this.rollKickElapsed * 15.5);
+      const rollAmp = this.rollKickStrength * rollDecay;
+      if (rollAmp < 0.00015) {
+        this.rollKickStrength = 0;
+      } else {
+        const rollRad = rollAmp * this.rollKickSign * Math.sin(this.rollKickElapsed * 36.0 + 0.25);
+        this.camera.rotateZ(rollRad);
+      }
+    }
   }
 }

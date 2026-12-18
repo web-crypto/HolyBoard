@@ -28,6 +28,8 @@ import bpy
 import bmesh
 import numpy as np
 from mathutils import Vector, Euler, Matrix
+from mathutils.bvhtree import BVHTree
+from mathutils.geometry import barycentric_transform
 
 # ---------------------------------------------------------------------------
 # Paths & CLI arguments
@@ -67,10 +69,12 @@ def parse_cli():
         "ao_samples": 32,
         "hdr_samples": 96,
         "pong_hdr_samples": 64,
+        "sh_samples": 32,
         "preview_samples": 64,
         "lm_res": 2048,
         "ao_res": 1024,
         "skip_bake": False,
+        "skip_ao": False,
         "only_previews": False,
     }
     if "--" in sys.argv:
@@ -94,6 +98,9 @@ def parse_cli():
             elif a == "--skip-bake":
                 opts["skip_bake"] = True
                 i += 1
+            elif a == "--skip-ao":
+                opts["skip_ao"] = True
+                i += 1
             elif a == "--only-previews":
                 opts["only_previews"] = True
                 i += 1
@@ -101,6 +108,7 @@ def parse_cli():
                 opts["samples"] = 48
                 opts["ao_samples"] = 32
                 opts["hdr_samples"] = 32
+                opts["sh_samples"] = 16
                 opts["preview_samples"] = 40
                 opts["lm_res"] = 1024
                 opts["ao_res"] = 512
@@ -114,6 +122,7 @@ def parse_cli():
 # Coordinate & Tracking Helpers
 # ---------------------------------------------------------------------------
 STATIC_BAKE_OBJS = []     # Receive UVMap_Light (uv1) & Cycles GI/AO bake
+FLOOR_DECAL_OBJS = []     # Floor decals receiving exact projected UVMap_Light from RoomFloor_Carpet (zero GI/AO occlusion!)
 EXCLUDED_OBJS = []        # Emissive / clear glass (NO uv1 -> skipped by Three.js lightMap hook)
 TEMP_CYCLES_OBJS = []     # Outer light-blocker & temp lights (deleted before GLB export)
 MISSING_TEXTURES = []
@@ -125,9 +134,11 @@ def t2b(tx, ty, tz):
     return Vector((tx, -tz, ty))
 
 
-def register_obj(obj, baked=True, temp=False):
+def register_obj(obj, baked=True, temp=False, floor_decal=False):
     if temp:
         TEMP_CYCLES_OBJS.append(obj)
+    elif floor_decal:
+        FLOOR_DECAL_OBJS.append(obj)
     elif baked:
         STATIC_BAKE_OBJS.append(obj)
     else:
@@ -138,6 +149,7 @@ def register_obj(obj, baked=True, temp=False):
 def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     STATIC_BAKE_OBJS.clear()
+    FLOOR_DECAL_OBJS.clear()
     EXCLUDED_OBJS.clear()
     TEMP_CYCLES_OBJS.clear()
     MISSING_TEXTURES.clear()
@@ -149,6 +161,18 @@ def set_smooth(obj, smooth=True):
         return
     for poly in obj.data.polygons:
         poly.use_smooth = smooth
+
+
+def apply_weighted_normal(obj, weight=50, mode='FACE_AREA', keep_sharp=True):
+    """Applies Blender WEIGHTED_NORMAL modifier so beveled flat faces get crisp planar speculars with zero pillow shading."""
+    if obj.type != 'MESH' or len(obj.data.polygons) == 0:
+        return
+    wn = obj.modifiers.new("WeightedNormal", 'WEIGHTED_NORMAL')
+    wn.mode = mode
+    wn.weight = weight
+    wn.keep_sharp = keep_sharp
+    with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+        bpy.ops.object.modifier_apply(modifier=wn.name)
 
 
 def ensure_uv_layer(me, name="UVMap"):
@@ -368,10 +392,11 @@ def create_box_t(
     uv_offset=(0.0, 0.0),
     grain_axis=None,
     smooth=True,
+    weighted_normal=True,
     baked=True,
     temp=False,
 ):
-    """Creates a beveled box from Three.js (sx, sy, sz), (tx, ty, tz), (rx, ry, rz)."""
+    """Creates a beveled box from Three.js (sx, sy, sz), (tx, ty, tz), (rx, ry, rz) with WEIGHTED_NORMAL planar shading."""
     sx, sy, sz = size_t
     mesh = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, mesh)
@@ -400,6 +425,8 @@ def create_box_t(
     obj.rotation_euler = Euler((rx, -rz, ry), 'XYZ')
     add_box_uv(obj, uv_scale, offset=uv_offset, grain_axis=grain_axis)
     set_smooth(obj, smooth)
+    if bevel > 0.0 and smooth and weighted_normal and not temp:
+        apply_weighted_normal(obj, weight=50, mode='FACE_AREA', keep_sharp=True)
     if mat:
         obj.data.materials.append(mat)
     return register_obj(obj, baked=baked, temp=temp)
@@ -459,6 +486,7 @@ def create_uv_quad_t(
     subdiv=0,
     baked=True,
     smooth=False,
+    floor_decal=False,
 ):
     """Creates a single-sided UV-mapped quad from 4 Three.js points (BL, BR, TR, TL)."""
     mesh = bpy.data.meshes.new(name)
@@ -485,6 +513,69 @@ def create_uv_quad_t(
     bm.free()
     ensure_uv_layer(mesh, "UVMap")
     set_smooth(obj, smooth)
+    if mat:
+        obj.data.materials.append(mat)
+    return register_obj(obj, baked=baked, floor_decal=floor_decal)
+
+
+def create_sphere_t(name, radius, loc_t, segs=16, rings=10, mat=None, smooth=True, baked=True):
+    """Creates a smooth UV sphere centered at loc_t (Three.js coordinates)."""
+    mesh = bpy.data.meshes.new(name)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=radius)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj.location = t2b(*loc_t)
+    add_box_uv(obj, 1.0)
+    set_smooth(obj, smooth)
+    if mat:
+        obj.data.materials.append(mat)
+    return register_obj(obj, baked=baked)
+
+
+def create_cable_tube_t(name, pts_t, radius=0.0055, segs=8, mat=None, baked=True):
+    """Sweeps a smooth cylindrical cable/cord along a polyline of Three.js world points."""
+    pts_b = [t2b(*p) for p in pts_t]
+    mesh = bpy.data.meshes.new(name)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+
+    bm = bmesh.new()
+    rings = []
+    n_pts = len(pts_b)
+    for i, pt in enumerate(pts_b):
+        if i == 0:
+            tang = (pts_b[1] - pts_b[0]).normalized()
+        elif i == n_pts - 1:
+            tang = (pts_b[-1] - pts_b[-2]).normalized()
+        else:
+            tang = (pts_b[i + 1] - pts_b[i - 1]).normalized()
+        up_ref = Vector((0.0, 0.0, 1.0)) if abs(tang.z) < 0.92 else Vector((1.0, 0.0, 0.0))
+        b1 = tang.cross(up_ref).normalized()
+        b2 = tang.cross(b1).normalized()
+        ring = []
+        for k in range(segs):
+            a = (2.0 * math.pi * k) / segs
+            ring.append(bm.verts.new(pt + (b1 * math.cos(a) + b2 * math.sin(a)) * radius))
+        rings.append(ring)
+
+    for i in range(n_pts - 1):
+        for k in range(segs):
+            kn = (k + 1) % segs
+            bm.faces.new((rings[i][k], rings[i][kn], rings[i + 1][kn], rings[i + 1][k]))
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+
+    add_box_uv(obj, 4.0)
+    set_smooth(obj, True)
     if mat:
         obj.data.materials.append(mat)
     return register_obj(obj, baked=baked)
@@ -597,6 +688,8 @@ def create_wall_art(
         bm.free()
         add_box_uv(obj, 1.5)
         set_smooth(obj, True)
+        if bevel > 0.0:
+            apply_weighted_normal(obj, weight=50, mode='FACE_AREA', keep_sharp=True)
         if mat:
             obj.data.materials.append(mat)
         return register_obj(obj, baked=baked)
@@ -1077,7 +1170,159 @@ def build_materials():
     mats["BroomStraw"] = make_mat("BroomStraw", (0.58, 0.45, 0.24, 1.0), roughness=0.88)
     mats["AmberBottleSign"] = make_mat("AmberBottleSign", (0.42, 0.20, 0.06, 1.0), roughness=0.20, metallic=0.18, coat=0.7)
 
+    # === 5. V3 STORYTELLING MICRO-CLUTTER & GROUNDING DECAL MATERIALS ===
+    mats["PingPongBall"] = make_mat(
+        "PingPongBall",
+        color=(0.95, 0.93, 0.88, 1.0),
+        roughness=0.36,
+        coat=0.15,
+    )
+    mats["SoloCupWhite"] = make_mat(
+        "SoloCupWhite",
+        color=(0.92, 0.91, 0.88, 1.0),
+        roughness=0.30,
+        coat=0.22,
+    )
+    mats["PowerCordRubber"] = make_mat(
+        "PowerCordRubber",
+        color=(0.032, 0.034, 0.038, 1.0),
+        roughness=0.44,
+        metallic=0.04,
+    )
+    mats["WallPlateWhite"] = make_mat(
+        "WallPlateWhite",
+        color=(0.91, 0.90, 0.86, 1.0),
+        roughness=0.32,
+        coat=0.18,
+    )
+    mats["PainterTapeBlue"] = build_painter_tape_material()
+    mats["CarpetWearDecal"] = build_carpet_wear_material()
+
     return mats
+
+
+def _make_packed_image_mat(name, img, roughness=0.90, use_alpha=False, double_sided=False):
+    """Creates a clean glTF-ready Principled BSDF material from an in-memory packed Blender image."""
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    mat.use_backface_culling = not double_sided
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = 0.0
+
+    uv_node = nt.nodes.new("ShaderNodeUVMap")
+    uv_node.uv_map = "UVMap"
+    t_diff = nt.nodes.new("ShaderNodeTexImage")
+    t_diff.image = img
+    t_diff.extension = 'CLIP'
+    nt.links.new(uv_node.outputs["UV"], t_diff.inputs["Vector"])
+    nt.links.new(t_diff.outputs["Color"], bsdf.inputs["Base Color"])
+    if use_alpha:
+        nt.links.new(t_diff.outputs["Alpha"], bsdf.inputs["Alpha"])
+        if hasattr(mat, "blend_method"):
+            mat.blend_method = 'BLEND'
+    return mat
+
+
+def build_painter_tape_material():
+    """Generates a packed 128x64 matte crepe-paper ScotchBlue painter's tape texture."""
+    w, h = 128, 64
+    rng = np.random.default_rng(4207)
+    y_g, x_g = np.mgrid[0:h, 0:w].astype(np.float32)
+    u = x_g / float(w - 1)
+    v = y_g / float(h - 1)
+    # Fine crepe-paper cross-ripples + gentle worn scuffing along strip center
+    crepe = 0.045 * np.sin(u * 95.0 + 0.5 * np.sin(v * 14.0)) + rng.normal(0.0, 0.022, (h, w)).astype(np.float32)
+    edge_darken = 1.0 - 0.14 * np.power(np.abs(v - 0.5) * 2.0, 3.0)
+    scuff = 1.0 - 0.09 * np.exp(-((u - 0.5) / 0.34) ** 2) * (0.5 + 0.5 * np.sin(u * 23.0 + v * 17.0))
+    mod = np.clip(edge_darken * scuff + crepe, 0.72, 1.12)
+
+    # Rich matte ScotchBlue (sRGB values, packed as sRGB image)
+    rgba = np.ones((h, w, 4), dtype=np.float32)
+    rgba[:, :, 0] = np.clip(0.14 * mod, 0.0, 1.0)
+    rgba[:, :, 1] = np.clip(0.36 * mod, 0.0, 1.0)
+    rgba[:, :, 2] = np.clip(0.68 * mod, 0.0, 1.0)
+    img = bpy.data.images.new("PainterTapeBlue_Tex", w, h, alpha=False)
+    img.colorspace_settings.name = 'sRGB'
+    img.pixels.foreach_set(rgba.ravel())
+    img.pack()
+    return _make_packed_image_mat("PainterTapeBlue", img, roughness=0.80, use_alpha=False)
+
+
+def build_carpet_wear_material():
+    """Generates a packed 512x512 soft-edged darkened carpet traffic-wear decal texture."""
+    res = 512
+    rng = np.random.default_rng(1337)
+    iy, ix = np.mgrid[0:res, 0:res].astype(np.float32)
+    u = (ix + 0.5) / float(res)
+    v = (iy + 0.5) / float(res)
+
+    # Decal quad maps X in [-1.65, +2.85], Z in [-3.55, +3.65] (v=0 -> South +3.65, v=1 -> North -3.55)
+    wx = -1.65 + u * 4.50
+    wz = +3.65 - v * 7.20
+
+    def capsule_lobe(x0, z0, x1, z1, sx, sz_pad, strength):
+        dx, dz = x1 - x0, z1 - z0
+        l2 = dx * dx + dz * dz + 1e-6
+        t = np.clip(((wx - x0) * dx + (wz - z0) * dz) / l2, 0.0, 1.0)
+        px = x0 + t * dx
+        pz = z0 + t * dz
+        d2 = ((wx - px) / sx) ** 2 + ((wz - pz) / sz_pad) ** 2
+        return strength * np.exp(-0.5 * d2)
+
+    def gauss_lobe(cx, cz, sx, sz, strength):
+        return strength * np.exp(-0.5 * (((wx - cx) / sx) ** 2 + ((wz - cz) / sz) ** 2))
+
+    # 1. Center HolyBoard play lane + South/North thrower standing zones
+    l_lane = capsule_lobe(0.0, -2.95, 0.0, +2.95, 0.44, 0.46, 0.25)
+    l_south = gauss_lobe(0.0, +2.78, 0.56, 0.56, 0.24)
+    l_north = gauss_lobe(0.0, -2.78, 0.56, 0.56, 0.24)
+    # 2. Entry steps -> court lane traffic path
+    l_entry = capsule_lobe(-1.02, -3.28, -0.05, -2.05, 0.42, 0.42, 0.22)
+    # 3. Beer Pong table west-side play corridor + south turn-around
+    l_pong = capsule_lobe(1.18, -2.05, 1.24, +0.25, 0.42, 0.44, 0.27)
+    l_pong_link = capsule_lobe(0.18, -0.85, 1.22, -0.95, 0.48, 0.48, 0.18)
+    # 4. Mini-fridge aisle standing pool (in front of cyan fridge x~2.68, z~-0.95)
+    l_fridge = gauss_lobe(2.58, -0.95, 0.34, 0.56, 0.26)
+    l_fridge_turn = capsule_lobe(1.45, +0.42, 2.52, -0.25, 0.38, 0.38, 0.19)
+
+    alpha = 1.0 - (
+        (1.0 - l_lane) * (1.0 - l_south) * (1.0 - l_north)
+        * (1.0 - l_entry) * (1.0 - l_pong) * (1.0 - l_pong_link)
+        * (1.0 - l_fridge) * (1.0 - l_fridge_turn)
+    )
+
+    # Organic low/mid-frequency footstep mottle + fine carpet pile grain
+    mottle = (
+        0.84
+        + 0.08 * np.sin(wx * 4.3 + wz * 2.7) * np.cos(wx * 2.1 - wz * 3.9)
+        + 0.06 * np.sin(wx * 9.7 - wz * 7.3)
+        + rng.normal(0.0, 0.035, (res, res)).astype(np.float32)
+    )
+    alpha = np.clip(alpha * mottle, 0.0, 0.36)
+
+    # Smooth zero-alpha border fade so decal edges are 100% invisible
+    def smooth01(x):
+        c = np.clip(x, 0.0, 1.0)
+        return c * c * (3.0 - 2.0 * c)
+
+    border = smooth01(u / 0.09) * smooth01((1.0 - u) / 0.09) * smooth01(v / 0.09) * smooth01((1.0 - v) / 0.09)
+    alpha = alpha * border
+
+    # Darkened compressed warm-taupe carpet pile RGB (sRGB)
+    grain = np.clip(1.0 + rng.normal(0.0, 0.06, (res, res)).astype(np.float32), 0.84, 1.16)
+    rgba = np.zeros((res, res, 4), dtype=np.float32)
+    rgba[:, :, 0] = np.clip(0.31 * grain, 0.0, 1.0)
+    rgba[:, :, 1] = np.clip(0.24 * grain, 0.0, 1.0)
+    rgba[:, :, 2] = np.clip(0.18 * grain, 0.0, 1.0)
+    rgba[:, :, 3] = alpha
+
+    img = bpy.data.images.new("CarpetWearDecal_Tex", res, res, alpha=True)
+    img.colorspace_settings.name = 'sRGB'
+    img.pixels.foreach_set(rgba.ravel())
+    img.pack()
+    return _make_packed_image_mat("CarpetWearDecal", img, roughness=0.94, use_alpha=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1306,9 +1551,8 @@ def create_coors_bottle_3d(mats):
     bm.to_mesh(mesh)
     bm.free()
     ensure_uv_layer(mesh, "UVMap")
-    # Keep flat front & back MDF faces razor-flat (no balloon pillow shading), smooth only the beveled rim!
-    for poly in mesh.polygons:
-        poly.use_smooth = abs(poly.normal.y) < 0.85
+    set_smooth(obj, True)
+    apply_weighted_normal(obj, weight=50, mode='FACE_AREA', keep_sharp=True)
 
     obj.location = t2b(cx, cy, cz)
     # In-plane North wall tilt +31 deg CCW -> Blender rotY = -0.54 rad
@@ -1348,6 +1592,15 @@ def build_north_wall(mats):
     create_wall_art("Door_PurplePlaque", 'north', (dx, 1.72, nz + 0.038), 0.54, 0.72, mats["DoorPurplePlaque"], style='cutout', depth=0.008)
     create_wall_art("Door_CreamNotice", 'north', (dx, 1.15, nz + 0.038), 0.28, 0.16, mats["DoorCreamSign"], frame_mat=mats["WoodFrame"], style='frame', depth=0.012, uv_rect=(0.05, 0.78, 0.95, 0.97))
     create_wall_art("Door_RedSign", 'north', (dx, 0.88, nz + 0.038), 0.42, 0.28, mats["DoorRedSign"], frame_mat=mats["TinEdgeMetal"], style='tin', depth=0.006)
+
+    # --- 1b. White Wall Light-Switch Plate beside North Entry Door (Photo 1 detail!) ---
+    # Cleanly positioned at x = -1.68, y = 1.24 (standard 48" switch height, clear of door casing & signs!)
+    sw_x, sw_y = -1.68, 1.24
+    create_box_t("North_LightSwitchPlate", (0.078, 0.120, 0.008), (sw_x, sw_y, nz + 0.004), bevel=0.0022, mat=mats["WallPlateWhite"])
+    create_box_t("North_LightSwitchSlot", (0.011, 0.024, 0.005), (sw_x, sw_y, nz + 0.007), bevel=0.001, mat=mats["MatteBlack"])
+    create_box_t("North_LightSwitchToggle", (0.009, 0.020, 0.018), (sw_x, sw_y + 0.003, nz + 0.014), rot_t=(-0.38, 0.0, 0.0), bevel=0.0018, mat=mats["WallPlateWhite"])
+    for sy_off in (-0.032, +0.032):
+        create_cyl_t(f"North_LightSwitchScrew_{sy_off:+.3f}", 0.0028, 0.0028, 0.004, (sw_x, sw_y + sy_off, nz + 0.0085), rot_t=(math.pi / 2, 0, 0), segs=8, mat=mats["WallPlateWhite"])
 
     # --- 2. 2 Cantilevered Concrete Entry Steps + Red Solo Cup ---
     # Upper step: x in [-1.67, -0.55], y=0.17..0.34, z=-4.17..-3.91
@@ -1434,6 +1687,8 @@ def build_north_wall(mats):
                 lp[uv_layer].uv = (max(0.0, min(1.0, u)), max(0.0, min(1.0, v)))
     bm.to_mesh(cb_box.data)
     bm.free()
+    set_smooth(cb_box, True)
+    apply_weighted_normal(cb_box, weight=50, mode='FACE_AREA', keep_sharp=True)
 
     # --- 11. Upper / Right Tin Gallery Matrix (pixel-verified UV slices from north_tins_upper & right!) ---
     upper_tins = [
@@ -1557,6 +1812,44 @@ def build_east_wall(mats):
     # Subtle low storage tote tucked cleanly under far north-east end (keeps cyan floor glow wide open!)
     create_box_t("PongTable_UnderBox", (0.34, 0.26, 0.38), (pt_x + 0.18, 0.13, pt_z - 0.82), rot_t=(0, -0.08, 0), bevel=0.006, mat=mats["DarkWoodStand"])
 
+    # --- 1b. Storytelling Clutter on K R A Z Beer Pong Table (5 Red Solo Cups + 2 Ping-Pong Balls, X > 1.55m!) ---
+    def add_table_solo_cup(cname, cx_c, cz_c, yaw=0.0):
+        """Builds a hollow-looking tapered Red Solo Cup with rolled white lip & white inner liner."""
+        cup_y0 = pt_h + 0.0012  # Resting flush on gloss tabletop (0.7612m)
+        cup_h = 0.116
+        # Tapered red outer wall + solid bottom
+        create_cyl_t(f"{cname}_Outer", 0.029, 0.044, cup_h, (cx_c, cup_y0 + cup_h * 0.5, cz_c), rot_t=(0, yaw, 0), segs=22, mat=mats["RedSoloPlastic"], cap_ends=False)
+        create_cyl_t(f"{cname}_Base", 0.029, 0.029, 0.004, (cx_c, cup_y0 + 0.002, cz_c), segs=18, mat=mats["RedSoloPlastic"])
+        # Subtle signature Solo-cup horizontal grip rings
+        create_cyl_t(f"{cname}_Rib1", 0.0355, 0.0365, 0.007, (cx_c, cup_y0 + 0.044, cz_c), segs=22, mat=mats["RedSoloPlastic"], cap_ends=False)
+        create_cyl_t(f"{cname}_Rib2", 0.0402, 0.0412, 0.007, (cx_c, cup_y0 + 0.082, cz_c), segs=22, mat=mats["RedSoloPlastic"], cap_ends=False)
+        # Rolled white drinking lip + recessed white inner wall (inverted normals facing inward!)
+        create_cyl_t(f"{cname}_Rim", 0.0455, 0.0455, 0.007, (cx_c, cup_y0 + cup_h - 0.001, cz_c), segs=22, mat=mats["SoloCupWhite"], cap_ends=False)
+        inner = create_cyl_t(f"{cname}_Inner", 0.0275, 0.0422, cup_h - 0.004, (cx_c, cup_y0 + cup_h * 0.5 + 0.001, cz_c), segs=22, mat=mats["SoloCupWhite"], cap_ends=False)
+        bm_in = bmesh.new()
+        bm_in.from_mesh(inner.data)
+        bmesh.ops.reverse_faces(bm_in, faces=bm_in.faces)
+        bm_in.to_mesh(inner.data)
+        bm_in.free()
+        set_smooth(inner, True)
+        create_cyl_t(f"{cname}_InnerBot", 0.0275, 0.0275, 0.003, (cx_c, cup_y0 + 0.005, cz_c), segs=18, mat=mats["SoloCupWhite"])
+
+    # North end 3-cup triangle + casual rinse cup + South end lone cup (leaves center R/A cyan reflection open!)
+    pong_cups = [
+        ("PongCup_N1", 2.04, -2.02, 0.2),
+        ("PongCup_N2", 2.15, -2.11, 1.1),
+        ("PongCup_N3", 1.94, -2.12, 2.4),
+        ("PongCup_Rinse", 2.34, -1.70, 0.7),
+        ("PongCup_S1", 1.92, -0.06, 1.8),
+    ]
+    for cname, cx_c, cz_c, cyaw in pong_cups:
+        add_table_solo_cup(cname, cx_c, cz_c, yaw=cyaw)
+
+    # 2 smooth matte-white 40mm ping-pong balls resting on the Beer Pong tabletop (X > 1.8m!)
+    pp_r = 0.020
+    create_sphere_t("PongBall_0", pp_r, (1.84, pt_h + 0.001 + pp_r, -1.86), segs=18, rings=12, mat=mats["PingPongBall"])
+    create_sphere_t("PongBall_1", pp_r, (2.26, pt_h + 0.001 + pp_r, -0.22), segs=18, rings=12, mat=mats["PingPongBall"])
+
     # --- 2. HERO Reclaimed Horizontal Weathered Pallet-Wood Accent Wall (11 real 3D planks!) ---
     # z in [-2.25, +1.25], y in [0.36, 1.72], ragged uneven ends just like Photo 2!
     plank_specs = [
@@ -1660,6 +1953,22 @@ def build_east_wall(mats):
         mat=mats["FridgeGlass"],
         baked=False,
     )
+
+    # --- 3b. East Baseboard Wall Outlet + Neat Black Mini-Fridge Power Cord ---
+    out_ez = -1.46
+    create_box_t("East_OutletPlate", (0.008, 0.118, 0.074), (ex - 0.004, 0.34, out_ez), bevel=0.002, mat=mats["WallPlateWhite"])
+    for oy_off in (-0.025, +0.025):
+        create_box_t(f"East_OutletSocket_{oy_off:+.3f}", (0.006, 0.028, 0.032), (ex - 0.008, 0.34 + oy_off, out_ez), bevel=0.001, mat=mats["MatteBlack"])
+    create_box_t("Fridge_PowerPlug", (0.028, 0.026, 0.022), (ex - 0.022, 0.315, out_ez), bevel=0.003, mat=mats["PowerCordRubber"])
+    fridge_cord_pts = [
+        (3.43, 0.09, -1.16),
+        (3.45, 0.13, -1.23),
+        (3.47, 0.23, -1.30),
+        (3.48, 0.27, -1.37),
+        (3.49, 0.28, -1.42),
+        (3.52, 0.315, out_ez),
+    ]
+    create_cable_tube_t("Fridge_PowerCord", fridge_cord_pts, radius=0.0055, segs=8, mat=mats["PowerCordRubber"])
 
     # --- 4. Beer Pong Posters Mounted Proud on Reclaimed Wood Planks (x = +3.525) ---
     plank_face_x = ex - 0.024
@@ -1899,6 +2208,22 @@ def build_west_wall(mats):
     # --- 4. HERO Retro Upright Arcade Cabinet (-2.34, 0, -0.22, rotY = +pi/2 - 0.16) ---
     build_arcade_cabinet(mats, cx=-2.34, cz=-0.22, rot_y=math.pi / 2 - 0.16)
 
+    # --- 4b. West Baseboard Wall Outlet + Neat Black Golden Tee Arcade Power Cord ---
+    out_wz = +0.34
+    create_box_t("West_OutletPlate", (0.008, 0.118, 0.074), (wx + 0.004, 0.34, out_wz), bevel=0.002, mat=mats["WallPlateWhite"])
+    for oy_off in (-0.025, +0.025):
+        create_box_t(f"West_OutletSocket_{oy_off:+.3f}", (0.006, 0.028, 0.032), (wx + 0.008, 0.34 + oy_off, out_wz), bevel=0.001, mat=mats["MatteBlack"])
+    create_box_t("Arcade_PowerPlug", (0.028, 0.026, 0.022), (wx + 0.022, 0.315, out_wz), bevel=0.003, mat=mats["PowerCordRubber"])
+    arcade_cord_pts = [
+        (-2.66, 0.09, +0.05),
+        (-2.72, 0.04, +0.13),
+        (-2.76, 0.04, +0.21),
+        (-2.77, 0.11, +0.28),
+        (-2.79, 0.24, +0.32),
+        (-2.82, 0.315, out_wz),
+    ]
+    create_cable_tube_t("Arcade_PowerCord", arcade_cord_pts, radius=0.0055, segs=8, mat=mats["PowerCordRubber"])
+
     # Small authentic floor details between arcade & couch (Photo 3: sneakers + water jug!)
     create_cyl_t("W_WaterJugBody", 0.085, 0.075, 0.24, (-2.24, 0.12, -0.82), segs=16, mat=mats["WhiteBox"])
     create_cyl_t("W_WaterJugCap", 0.025, 0.025, 0.04, (-2.24, 0.255, -0.82), segs=12, mat=mats["CanBlue"])
@@ -1957,7 +2282,7 @@ def build_west_wall(mats):
 def build_striped_couch(mats, cx, cz):
     """Builds a plush Subsurf-sculpted brown-striped 3-seater couch + 3 plump throw pillows."""
     def make_subsurf_cushion(name, size_t, loc_t, rot_t, mat, subsurf_lvl=2, uv_scale=0.95):
-        obj = create_box_t(name, size_t, loc_t, rot_t=rot_t, bevel=0.045, segs=3, mat=mat, uv_scale=uv_scale)
+        obj = create_box_t(name, size_t, loc_t, rot_t=rot_t, bevel=0.045, segs=3, mat=mat, uv_scale=uv_scale, weighted_normal=False)
         mod = obj.modifiers.new("Subsurf", 'SUBSURF')
         mod.levels = subsurf_lvl
         mod.render_levels = subsurf_lvl
@@ -1992,7 +2317,7 @@ def build_striped_couch(mats, cx, cz):
 
     # 3 plump sculpted dark-brown throw pillows pinched at edges and nestled into backrest crease!
     def make_sculpted_pillow(name, size_t, loc_t, rot_t):
-        obj = create_box_t(name, size_t, loc_t, rot_t=rot_t, bevel=0.025, segs=2, mat=mats["CouchPillow"], uv_scale=1.2)
+        obj = create_box_t(name, size_t, loc_t, rot_t=rot_t, bevel=0.025, segs=2, mat=mats["CouchPillow"], uv_scale=1.2, weighted_normal=False)
         mod = obj.modifiers.new("Subsurf", 'SUBSURF')
         mod.levels = 2
         mod.render_levels = 2
@@ -2101,6 +2426,7 @@ def build_arcade_cabinet(mats, cx, cz, rot_y):
         bm.free()
         add_box_uv(obj, 1.0)
         set_smooth(obj, True)
+        apply_weighted_normal(obj, weight=50, mode='FACE_AREA', keep_sharp=True)
         obj.data.materials.append(mats["ArcadeCreamSide"])
         obj.location = t2b(cx, 0.0, cz)
         obj.rotation_euler = Euler((0.0, 0.0, rot_y), 'XYZ')
@@ -2327,11 +2653,68 @@ def build_string_lights(mats):
     return bulb_positions
 
 
+def build_floor_decals(mats):
+    """
+    Adds grounding floor decals with ZERO gameplay collision and ZERO z-fighting with HolyBoards:
+      1. Soft-edged darkened carpet traffic wear path at y = 0.0015m down the lane,
+         entry steps, Beer Pong play corridor, and mini-fridge aisle.
+      2. Matte blue painter's-tape throw-line & back-edge registration strips at y = 0.0020m
+         cleanly beside/behind South & North HolyBoards (boards occupy X in [-0.22,+0.22], Z in [+/-1.90..+/-3.14]).
+    Registered in FLOOR_DECAL_OBJS so they never occlude RoomFloor_Carpet during GI/AO bakes
+    and receive exact barycentric UVMap_Light coordinates transferred from RoomFloor_Carpet!
+    """
+    # 1. Soft-edged darkened carpet wear path decal (y = 0.0015m, subdivided to align cleanly with carpet lightmap)
+    wear_y = 0.0015
+    create_uv_quad_t(
+        "CarpetWearDecal_Floor",
+        p_bl=(-1.65, wear_y, +3.65),
+        p_br=(+2.85, wear_y, +3.65),
+        p_tr=(+2.85, wear_y, -3.55),
+        p_tl=(-1.65, wear_y, -3.55),
+        mat=mats["CarpetWearDecal"],
+        subdiv=10,
+        baked=False,
+        floor_decal=True,
+    )
+
+    # 2. Painter's-tape throw-line markers flush at y = 0.0020m (1.5-inch = 0.036m matte blue tape!)
+    tape_y = 0.0020
+    tape_w = 0.036
+
+    def add_tape_strip(tname, x0, z0, x1, z1, width=tape_w):
+        dx, dz = x1 - x0, z1 - z0
+        ln = max(math.hypot(dx, dz), 1e-4)
+        # Perpendicular half-width vector in XZ plane; ensure CCW (+Y up) winding!
+        nx, nz = -dz / ln * (width * 0.5), dx / ln * (width * 0.5)
+        # Check cross((x1-x0, 0, z1-z0), (nx, 0, nz)) = (0, (z1-z0)*nx - (x1-x0)*nz, 0) = (0, -ln*w/2, 0) -> flip perp!
+        px, pz = -nx, -nz
+        p_bl = (x0 - px, tape_y, z0 - pz)
+        p_br = (x1 - px, tape_y, z1 - pz)
+        p_tr = (x1 + px, tape_y, z1 + pz)
+        p_tl = (x0 + px, tape_y, z0 + pz)
+        return create_uv_quad_t(tname, p_bl, p_br, p_tr, p_tl, mat=mats["PainterTapeBlue"], baked=False, floor_decal=True)
+
+    # North board (center Z = -2.52, footprint X in [-0.22,+0.22], Z in [-3.14,-1.90], rubber mat ends at X=-0.64)
+    add_tape_strip("PainterTape_N_ThrowL", -0.56, -1.904, -0.255, -1.898)
+    add_tape_strip("PainterTape_N_ThrowR", +0.255, -1.898, +0.57, -1.906)
+    add_tape_strip("PainterTape_N_SideL",  -0.36, -2.522, -0.255, -2.519)
+    add_tape_strip("PainterTape_N_SideR",  +0.255, -2.519, +0.36, -2.523)
+    add_tape_strip("PainterTape_N_Back",   -0.25, -3.192, +0.25, -3.188)
+
+    # South board (center Z = +2.52, footprint X in [-0.22,+0.22], Z in [+1.90,+3.14])
+    add_tape_strip("PainterTape_S_ThrowL", -0.57, +1.905, -0.255, +1.898)
+    add_tape_strip("PainterTape_S_ThrowR", +0.255, +1.898, +0.56, +1.904)
+    add_tape_strip("PainterTape_S_SideL",  -0.36, +2.519, -0.255, +2.522)
+    add_tape_strip("PainterTape_S_SideR",  +0.255, +2.522, +0.36, +2.518)
+    add_tape_strip("PainterTape_S_Back",   -0.25, +3.188, +0.25, +3.193)
+    print(f"  [FloorDecals] Built carpet wear path + 10 painter's-tape throw-line markers ({len(FLOOR_DECAL_OBJS)} objs)")
+
+
 # ---------------------------------------------------------------------------
 # 6. Cycles OPTIX Lighting Rig (Physically Calibrated to Photos 1, 2, 3!)
 # ---------------------------------------------------------------------------
 def setup_cycles_lighting(bulb_positions):
-    """Places warm string-light point lights, icy-cyan fridge area light, and arcade spill."""
+    """Places directional SPOT cup-shade string pools with court value hierarchy, cyan fridge area light, and arcade spill."""
     scene = bpy.context.scene
     # Pitch-black exterior world (enclosed indoor garage!)
     world = bpy.data.worlds.new("GarageEnclosedWorld")
@@ -2341,12 +2724,28 @@ def setup_cycles_lighting(bulb_positions):
     bg.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
     bg.inputs["Strength"].default_value = 0.0
 
-    def add_light(name, ltype, loc_t, rot_t=(0, 0, 0), energy=20.0, color=(1.0, 0.72, 0.42), size=0.12, size_y=None, spread=None):
+    def add_light(
+        name,
+        ltype,
+        loc_t,
+        rot_t=(0, 0, 0),
+        energy=20.0,
+        color=(1.0, 0.72, 0.42),
+        size=0.12,
+        size_y=None,
+        spread=None,
+        spot_size=None,
+        spot_blend=None,
+    ):
         ld = bpy.data.lights.new(name, type=ltype)
         ld.energy = energy
         ld.color = color
         if ltype == 'POINT':
             ld.shadow_soft_size = size
+        elif ltype == 'SPOT':
+            ld.shadow_soft_size = size
+            ld.spot_size = spot_size if spot_size is not None else math.radians(118.0)
+            ld.spot_blend = spot_blend if spot_blend is not None else 0.65
         elif ltype == 'AREA':
             ld.shape = 'RECTANGLE' if size_y is not None else 'SQUARE'
             ld.size = size
@@ -2361,43 +2760,80 @@ def setup_cycles_lighting(bulb_positions):
         lo.rotation_euler = Euler((rx, -rz, ry), 'XYZ')
         return register_obj(lo, baked=False, temp=True)
 
-    # 1. Warm 2650K Tungsten Point Lights sampled evenly along the ~48 string-light runs
-    # Moody high-contrast man-cave atmosphere (Photos 1-3): rich golden-amber pools from overhead
-    # string lights with cozy darker shadowed corners & lower carpet!
+    # 1. Warm 2650K Tungsten Directional SPOT Cup-Shade Pools sampled evenly along the 48 string-light runs!
+    # Realistic 118-deg Solo-cup shade cones with 0.65 soft blend eliminate ceiling polka-dot glare,
+    # keep perimeter corners ~18% moodier, and let the center HolyBoard court pop with warm golden pools!
     step = max(1, len(bulb_positions) // 16)
-    warm_col = (1.0, 0.58, 0.25)
+    warm_col = (1.0, 0.52, 0.18)  # Rich 2650K incandescent tungsten amber matching Photos 1-3
     for idx in range(0, len(bulb_positions), step):
         bx, by, bz = bulb_positions[idx]
+        # Value hierarchy: perimeter corners ~20% moodier, side walls balanced, central criss-cross warm & inviting
+        is_corner = (abs(bz) > 2.75) and (bx < -1.75 or bx > 2.10)
+        is_side = (bx < -1.75 or bx > 2.10)
+        if is_corner:
+            pool_energy = 19.0
+        elif is_side:
+            pool_energy = 25.0
+        else:
+            pool_energy = 30.5
         add_light(
             f"StringPool_{idx:02d}",
-            'POINT',
-            (bx, by - 0.11, bz),
-            energy=11.5,
+            'SPOT',
+            (bx, by - 0.06, bz),
+            rot_t=(0.0, 0.0, 0.0),  # Points straight down (-Y in Three.js / -Z in Blender)
+            energy=pool_energy,
             color=warm_col,
-            size=0.16,
+            size=0.14,
+            spot_size=math.radians(118.0),
+            spot_blend=0.65,
         )
 
-    # 2. Minimal warm overhead bounce fill (eliminates flat grey washout so shadows stay cozy & rich!)
-    add_light("WarmFill_North", 'AREA', (0.20, 2.52, -1.70), rot_t=(0.0, 0.0, 0.0), energy=4.2, color=(1.0, 0.62, 0.28), size=2.4, size_y=2.8, spread=math.radians(140))
-    add_light("WarmFill_South", 'AREA', (0.20, 2.52, +1.70), rot_t=(0.0, 0.0, 0.0), energy=3.6, color=(1.0, 0.62, 0.28), size=2.4, size_y=2.8, spread=math.radians(140))
+    # 1b. Gentle Play-Zone Focus Pools over North & South HolyBoards (court value hierarchy!)
+    add_light(
+        "StringPool_CourtNorth",
+        'SPOT',
+        (0.0, 2.58, -2.42),
+        rot_t=(0.0, 0.0, 0.0),
+        energy=31.0,
+        color=(1.0, 0.55, 0.20),
+        size=0.22,
+        spot_size=math.radians(108.0),
+        spot_blend=0.72,
+    )
+    add_light(
+        "StringPool_CourtSouth",
+        'SPOT',
+        (0.0, 2.58, +2.42),
+        rot_t=(0.0, 0.0, 0.0),
+        energy=31.0,
+        color=(1.0, 0.55, 0.20),
+        size=0.22,
+        spot_size=math.radians(108.0),
+        spot_blend=0.72,
+    )
+
+    # 2. Soft warm overhead bounce fill (broad low-intensity ambient floor lift so deep shadows stay rich & noiseless)
+    add_light("WarmFill_North", 'AREA', (0.20, 2.52, -1.70), rot_t=(0.0, 0.0, 0.0), energy=7.5, color=(1.0, 0.54, 0.20), size=2.4, size_y=2.8, spread=math.radians(145))
+    add_light("WarmFill_South", 'AREA', (0.20, 2.52, +1.70), rot_t=(0.0, 0.0, 0.0), energy=6.8, color=(1.0, 0.54, 0.20), size=2.4, size_y=2.8, spread=math.radians(145))
 
     # 3. HERO Icy-Cyan Mini-Fridge Area Light radiating West (-X) across Beer Pong Table & Floor!
+    # Focused 108-deg spread keeps cyan spill vivid on Beer Pong & East floor without cooling the West wall murals!
     ld_f = bpy.data.lights.new("HeroFridge_CyanArea", type='AREA')
-    ld_f.energy = 56.0
+    ld_f.energy = 36.0
     ld_f.color = (0.14, 0.90, 1.0)
     ld_f.shape = 'RECTANGLE'
     ld_f.size = 0.46
-    ld_f.size_y = 0.88
+    ld_f.size_y = 0.86
     if hasattr(ld_f, "spread"):
-        ld_f.spread = math.radians(125)
+        ld_f.spread = math.radians(108)
     lo_f = bpy.data.objects.new("HeroFridge_CyanArea", ld_f)
     bpy.context.collection.objects.link(lo_f)
-    lo_f.location = t2b(2.90, 0.56, -0.95)
+    lo_f.location = t2b(2.86, 0.56, -0.95)
     lo_f.rotation_euler = Euler((0.0, +math.pi / 2, 0.0), 'XYZ')
     register_obj(lo_f, baked=False, temp=True)
 
-    # Extra soft cyan omni bounce right outside upper/lower fridge window
-    add_light("HeroFridge_CyanSpill", 'POINT', (2.78, 0.56, -0.95), energy=14.0, color=(0.16, 0.94, 1.0), size=0.20)
+    # Extra soft cyan omni bounce right outside fridge glass (larger soft radius avoids frame hotspot!)
+    add_light("HeroFridge_CyanSpill", 'POINT', (2.72, 0.56, -0.95), energy=7.5, color=(0.16, 0.94, 1.0), size=0.28)
 
     # 4. Retro Arcade CRT Soft Blue-Warm Spill (West Wall)
     add_light("Arcade_CrtSpill", 'POINT', (-1.82, 1.18, -0.18), energy=5.5, color=(0.48, 0.76, 1.0), size=0.16)
@@ -2506,7 +2942,94 @@ def build_shared_uv2(static_objs):
 
     STATIC_BAKE_OBJS[:] = [unified]
     print(f"  [UV2] Packed shared UVMap_Light on unified mesh in {time.time() - t0:.2f}s")
+    project_floor_decals_uv2(unified)
     return [unified]
+
+
+def project_floor_decals_uv2(unified):
+    """
+    Transfers exact barycentric UVMap_Light coordinates from RoomFloor_Carpet polygons inside
+    GarageStaticUnified onto every FLOOR_DECAL_OBJS mesh (carpet wear path + painter's tape).
+    Result: zero ray occlusion on the carpet during Cycles GI/AO bake + pixel-exact lightmap alignment!
+    """
+    if not FLOOR_DECAL_OBJS:
+        return
+    t0 = time.time()
+    me = unified.data
+    uv_light = me.uv_layers.get("UVMap_Light")
+    if uv_light is None:
+        return
+
+    carpet_mat_indices = {
+        idx for idx, slot in enumerate(unified.material_slots)
+        if slot.material and slot.material.name == "CarpetFloor"
+    }
+    mw = unified.matrix_world
+    tri_verts = []
+    tri_indices = []
+    tri_uvs = []
+    tri_coords = []
+
+    for poly in me.polygons:
+        if poly.material_index not in carpet_mat_indices:
+            continue
+        if poly.normal.z < 0.95:
+            continue
+        l_idxs = list(poly.loop_indices)
+        if len(l_idxs) < 3:
+            continue
+        v_ws = [mw @ me.vertices[me.loops[li].vertex_index].co for li in l_idxs]
+        u_ws = [uv_light.data[li].uv.copy() for li in l_idxs]
+        # Fan-triangulate polygon (quads -> 2 tris)
+        for k in range(1, len(l_idxs) - 1):
+            base_i = len(tri_verts)
+            a, b, c = v_ws[0], v_ws[k], v_ws[k + 1]
+            tri_verts.extend([a, b, c])
+            tri_indices.append((base_i, base_i + 1, base_i + 2))
+            tri_coords.append((a, b, c))
+            tri_uvs.append((u_ws[0], u_ws[k], u_ws[k + 1]))
+
+    if not tri_indices:
+        print("  [UV2 Decals] WARNING: No CarpetFloor polygons found for UV2 projection!")
+        return
+
+    bvh = BVHTree.FromPolygons(tri_verts, tri_indices)
+    max_dist = 0.0
+    total_loops = 0
+
+    for d_obj in FLOOR_DECAL_OBJS:
+        if d_obj.name not in bpy.data.objects or d_obj.type != 'MESH':
+            continue
+        d_me = d_obj.data
+        ensure_uv_layer(d_me, "UVMap")
+        d_uv_light = d_me.uv_layers.get("UVMap_Light") or d_me.uv_layers.new(name="UVMap_Light")
+        d_mw = d_obj.matrix_world
+        for lp in d_me.loops:
+            wpos = d_mw @ d_me.vertices[lp.vertex_index].co
+            query = Vector((wpos.x, wpos.y, 0.0))
+            _loc, _nor, tri_idx, dist = bvh.find_nearest(query)
+            if tri_idx is None:
+                continue
+            if dist > max_dist:
+                max_dist = dist
+            a, b, c = tri_coords[tri_idx]
+            uva, uvb, uvc = tri_uvs[tri_idx]
+            v0x, v0y = b.x - a.x, b.y - a.y
+            v1x, v1y = c.x - a.x, c.y - a.y
+            v2x, v2y = wpos.x - a.x, wpos.y - a.y
+            denom = v0x * v1y - v1x * v0y
+            if abs(denom) > 1e-12:
+                bv = (v2x * v1y - v1x * v2y) / denom
+                bw = (v0x * v2y - v2x * v0y) / denom
+                bu = 1.0 - bv - bw
+            else:
+                bu, bv, bw = 1.0, 0.0, 0.0
+            d_uv_light.data[lp.index].uv = uva * bu + uvb * bv + uvc * bw
+            total_loops += 1
+        d_me.uv_layers.active = d_me.uv_layers["UVMap"]
+        d_me.uv_layers["UVMap"].active_render = True
+
+    print(f"  [UV2 Decals] Projected exact CarpetFloor UVMap_Light onto {len(FLOOR_DECAL_OBJS)} floor decals ({total_loops} loops, maxDist={max_dist:.5f}m) in {time.time() - t0:.2f}s")
 
 
 def save_webp_via_py314(npy_path, webp_path, quality=92):
@@ -2541,10 +3064,11 @@ def despeckle_fireflies_3x3(rgb):
     return out
 
 
-def denoise_image_oidn_compositor(img, res):
+def denoise_image_oidn_compositor(img, nor_img, res):
     """
-    Runs Blender 4.5's explicit OpenImageDenoise Compositor node (prefilter='ACCURATE')
-    on a raw linear float32 baked lightmap image, returning a silky-smooth (res, res, 3) float32 array.
+    Runs Blender 4.5's Normal-Guided OpenImageDenoise Compositor node (use_hdr=True, prefilter='ACCURATE')
+    linking both the raw linear float32 baked lightmap AND signed object-space normals into OIDN
+    for razor-sharp denoised shadow edges and zero speckles.
     """
     t0 = time.time()
     tmp_exr = os.path.join(GARAGE_OUT_DIR, "_tmp_oidn_lm.exr")
@@ -2572,12 +3096,15 @@ def denoise_image_oidn_compositor(img, res):
     nt.nodes.clear()
     n_img = nt.nodes.new("CompositorNodeImage")
     n_img.image = img
+    n_nor = nt.nodes.new("CompositorNodeImage")
+    n_nor.image = nor_img
     n_den = nt.nodes.new("CompositorNodeDenoise")
     n_den.use_hdr = True
     if hasattr(n_den, "prefilter"):
         n_den.prefilter = 'ACCURATE'
     n_out = nt.nodes.new("CompositorNodeComposite")
     nt.links.new(n_img.outputs["Image"], n_den.inputs["Image"])
+    nt.links.new(n_nor.outputs["Image"], n_den.inputs["Normal"])
     nt.links.new(n_den.outputs["Image"], n_out.inputs["Image"])
 
     bpy.ops.render.render(write_still=True, scene=d_scene.name)
@@ -2593,7 +3120,7 @@ def denoise_image_oidn_compositor(img, res):
     bpy.data.scenes.remove(d_scene)
     if os.path.exists(tmp_exr):
         os.remove(tmp_exr)
-    print(f"  [OIDN] Compositor denoised {res}x{res} float32 lightmap in {time.time() - t0:.2f}s")
+    print(f"  [OIDN] Normal-guided Compositor denoised {res}x{res} float32 lightmap in {time.time() - t0:.2f}s")
     return rgb_den
 
 
@@ -2622,9 +3149,16 @@ def bake_gi_and_ao(scene, valid_objs, opts):
     scene.cycles.sample_clamp_direct = 2.6
     scene.cycles.sample_clamp_indirect = 1.6
 
+    # Temporarily hide floor decals during GI/NORMAL/AO bakes so they never darken RoomFloor_Carpet underneath!
+    hidden_decals = []
+    for d_obj in FLOOR_DECAL_OBJS:
+        if d_obj.name in bpy.data.objects and not d_obj.hide_render:
+            d_obj.hide_render = True
+            hidden_decals.append(d_obj)
+
     # Hide tiny 2cm LightBulb_* & Fridge_LedBar meshes from diffuse bake rays ONLY
-    # and temporarily moderate FridgeGlow inner-wall emission (13->1.8) during diffuse bake so
-    # cans/wire shelves sitting 1cm from the liner don't create 50x irradiance spikes (restored before HDR probes!).
+    # and temporarily moderate FridgeGlow inner-wall emission (13->0.95) during diffuse bake so
+    # cans/wire shelves sitting 1cm from the liner don't create irradiance spikes (restored before HDR probes!).
     hidden_diffuse_objs = []
     for o in EXCLUDED_OBJS:
         if o.name in bpy.data.objects and (o.name.startswith("LightBulb_") or o.name == "Fridge_LedBar"):
@@ -2638,7 +3172,7 @@ def bake_gi_and_ao(scene, valid_objs, opts):
         fg_bsdf = fg_mat.node_tree.nodes.get("Principled BSDF")
         if fg_bsdf:
             fg_orig_em = fg_bsdf.inputs["Emission Strength"].default_value
-            fg_bsdf.inputs["Emission Strength"].default_value = 1.6
+            fg_bsdf.inputs["Emission Strength"].default_value = 0.95
 
     # Textbook pure-irradiance rule: irradiance E(x) is independent of surface metallicity;
     # temporarily zeroing Metallic during DIFFUSE (Color=False) prevents 1/(1-metallic) amplification
@@ -2689,20 +3223,51 @@ def bake_gi_and_ao(scene, valid_objs, opts):
     if fg_mat and fg_orig_em is not None:
         fg_mat.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value = fg_orig_em
 
-    # Read raw linear float32 pixels -> 3x3 firefly despeckle -> Compositor OIDN denoise!
+    # Read raw linear float32 pixels -> 3x3 firefly despeckle -> 1-spp NORMAL pass -> Normal-Guided OIDN!
     px = np.empty(lm_res * lm_res * 4, dtype=np.float32)
     img.pixels.foreach_get(px)
     rgb_raw = np.maximum(px.reshape(lm_res, lm_res, 4)[:, :, :3], 0.0)
     valid_mask = (rgb_raw.max(axis=2) > 1e-4)
 
     rgb_desp = despeckle_fireflies_3x3(rgb_raw)
-    # Write despeckled linear pixels back into img before Compositor OIDN pass
+    # Write despeckled linear pixels back into img before Normal-Guided Compositor OIDN pass
     rgba_desp = np.ones((lm_res, lm_res, 4), dtype=np.float32)
     rgba_desp[:, :, :3] = rgb_desp
     img.pixels.foreach_set(rgba_desp.ravel())
     img.update()
 
-    rgb = denoise_image_oidn_compositor(img, lm_res)
+    # --- PASS 1b: Fast 1-spp Object/World-Space NORMAL Bake for Normal-Guided OIDN ---
+    t_nor = time.time()
+    nor_img = bpy.data.images.new("GarageNormal", lm_res, lm_res, alpha=False, float_buffer=True)
+    nor_img.colorspace_settings.name = 'Non-Color'
+    for mat in mats:
+        mat.node_tree.nodes["_BAKE_TARGET"].image = nor_img
+
+    scene.cycles.samples = 1
+    scene.cycles.use_adaptive_sampling = False
+    scene.render.bake.normal_space = 'OBJECT'
+    scene.render.bake.margin = 16
+    scene.render.bake.margin_type = 'EXTEND'
+    scene.render.bake.use_clear = True
+    print(f"  [Bake Normal] Baking 1-spp {lm_res}x{lm_res} object-space normal guide for OIDN...")
+    bpy.ops.object.bake(type='NORMAL')
+    print(f"  [Bake Normal] Completed in {time.time() - t_nor:.2f}s")
+
+    npx = np.empty(lm_res * lm_res * 4, dtype=np.float32)
+    nor_img.pixels.foreach_get(npx)
+    n_raw = npx.reshape(lm_res, lm_res, 4)[:, :, :3]
+    # Blender NORMAL bake maps [-1, 1] -> [0, 1]; convert back to signed unit world-space normals for OIDN!
+    n_signed = n_raw * 2.0 - 1.0
+    n_len = np.linalg.norm(n_signed, axis=2, keepdims=True)
+    n_unit = np.where((valid_mask[:, :, None]) & (n_len > 1e-4), n_signed / np.maximum(n_len, 1e-6), 0.0)
+    n_rgba = np.ones((lm_res, lm_res, 4), dtype=np.float32)
+    n_rgba[:, :, :3] = n_unit
+    nor_img.pixels.foreach_set(n_rgba.ravel())
+    nor_img.update()
+
+    rgb = denoise_image_oidn_compositor(img, nor_img, lm_res)
+    bpy.data.images.remove(nor_img)
+    scene.cycles.use_adaptive_sampling = True
     # Zero out untouched gutter regions cleanly while preserving all 16px extended margins!
     rgb = np.where(valid_mask[:, :, None], rgb, 0.0)
 
@@ -2732,42 +3297,46 @@ def bake_gi_and_ao(scene, valid_objs, opts):
     save_webp_via_py314(lm_npy, lm_webp, quality=92)
 
     # --- PASS 2: Exact 0.45m Room-Crevice Ambient Occlusion Bake ---
-    t1 = time.time()
-    ao_img = bpy.data.images.new("GarageAO", ao_res, ao_res, alpha=False, float_buffer=False)
-    ao_img.colorspace_settings.name = 'Non-Color'
+    ao_img = None
     saved_links = []
+    if not opts.get("skip_ao", False):
+        t1 = time.time()
+        ao_img = bpy.data.images.new("GarageAO", ao_res, ao_res, alpha=False, float_buffer=False)
+        ao_img.colorspace_settings.name = 'Non-Color'
 
-    for mat in mats:
-        nt = mat.node_tree
-        nt.nodes["_BAKE_TARGET"].image = ao_img
-        out_node = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
-        if out_node and out_node.inputs["Surface"].is_linked:
-            orig_from = out_node.inputs["Surface"].links[0].from_socket
-            saved_links.append((nt, out_node, orig_from))
-            ao_node = nt.nodes.new("ShaderNodeAmbientOcclusion")
-            ao_node.name = "_TMP_AO"
-            ao_node.samples = 4
-            ao_node.inputs["Distance"].default_value = AO_DISTANCE
-            em_node = nt.nodes.new("ShaderNodeEmission")
-            em_node.name = "_TMP_AO_EMIT"
-            nt.links.new(ao_node.outputs["AO"], em_node.inputs["Color"])
-            nt.links.new(em_node.outputs["Emission"], out_node.inputs["Surface"])
+        for mat in mats:
+            nt = mat.node_tree
+            nt.nodes["_BAKE_TARGET"].image = ao_img
+            out_node = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+            if out_node and out_node.inputs["Surface"].is_linked:
+                orig_from = out_node.inputs["Surface"].links[0].from_socket
+                saved_links.append((nt, out_node, orig_from))
+                ao_node = nt.nodes.new("ShaderNodeAmbientOcclusion")
+                ao_node.name = "_TMP_AO"
+                ao_node.samples = 4
+                ao_node.inputs["Distance"].default_value = AO_DISTANCE
+                em_node = nt.nodes.new("ShaderNodeEmission")
+                em_node.name = "_TMP_AO_EMIT"
+                nt.links.new(ao_node.outputs["AO"], em_node.inputs["Color"])
+                nt.links.new(em_node.outputs["Emission"], out_node.inputs["Surface"])
 
-    scene.cycles.samples = opts["ao_samples"]
-    scene.render.bake.margin = 5
-    scene.render.bake.use_clear = True
-    print(f"  [Bake AO] Baking {ao_res}x{ao_res} @ {opts['ao_samples']} spp (distance={AO_DISTANCE}m)...")
-    bpy.ops.object.bake(type='EMIT')
-    print(f"  [Bake AO] Completed in {time.time() - t1:.2f}s")
+        scene.cycles.samples = opts["ao_samples"]
+        scene.render.bake.margin = 5
+        scene.render.bake.use_clear = True
+        print(f"  [Bake AO] Baking {ao_res}x{ao_res} @ {opts['ao_samples']} spp (distance={AO_DISTANCE}m)...")
+        bpy.ops.object.bake(type='EMIT')
+        print(f"  [Bake AO] Completed in {time.time() - t1:.2f}s")
 
-    apx = np.empty(ao_res * ao_res * 4, dtype=np.float32)
-    ao_img.pixels.foreach_get(apx)
-    ao_u8 = np.flipud(np.clip(np.round(apx.reshape(ao_res, ao_res, 4)[:, :, 0] * 255.0), 0, 255).astype(np.uint8))
+        apx = np.empty(ao_res * ao_res * 4, dtype=np.float32)
+        ao_img.pixels.foreach_get(apx)
+        ao_u8 = np.flipud(np.clip(np.round(apx.reshape(ao_res, ao_res, 4)[:, :, 0] * 255.0), 0, 255).astype(np.uint8))
 
-    ao_npy = os.path.join(GARAGE_OUT_DIR, "_tmp_ao.npy")
-    ao_webp = os.path.join(GARAGE_OUT_DIR, "garage_ao.webp")
-    np.save(ao_npy, ao_u8)
-    save_webp_via_py314(ao_npy, ao_webp, quality=92)
+        ao_npy = os.path.join(GARAGE_OUT_DIR, "_tmp_ao.npy")
+        ao_webp = os.path.join(GARAGE_OUT_DIR, "garage_ao.webp")
+        np.save(ao_npy, ao_u8)
+        save_webp_via_py314(ao_npy, ao_webp, quality=92)
+    else:
+        print("  [Bake AO] Skipped (--skip-ao; preserving freshly baked garage_ao.webp)")
 
     # Restore original material outputs & remove temporary bake/AO nodes!
     for nt, out_node, orig_from in saved_links:
@@ -2781,13 +3350,16 @@ def bake_gi_and_ao(scene, valid_objs, opts):
         if "_BAKE_TARGET" in nt.nodes:
             nt.nodes.remove(nt.nodes["_BAKE_TARGET"])
 
-    # Restore UVMap as active UV on all static meshes before GLB export
+    # Restore UVMap as active UV on all static meshes and re-enable floor decals before HDR probes & GLB export
     for o in valid_objs:
         o.data.uv_layers.active = o.data.uv_layers["UVMap"]
         o.data.uv_layers["UVMap"].active_render = True
+    for d_obj in hidden_decals:
+        d_obj.hide_render = False
 
     bpy.data.images.remove(img)
-    bpy.data.images.remove(ao_img)
+    if ao_img is not None:
+        bpy.data.images.remove(ao_img)
     return stats
 
 
@@ -2835,6 +3407,189 @@ def render_env_hdr(scene, samples=96):
 def render_pong_env_hdr(scene, samples=64):
     """Local 512x256 HDR probe 8cm above the K R A Z Beer Pong tabletop for mirror-gloss cyan fridge glare!"""
     render_equirect_probe(scene, "garage_pong_env.hdr", (2.07, 0.84, -1.05), 512, 256, samples=samples)
+
+
+def _sh_eval_irradiance(coeffs, nx, ny, nz):
+    """Exact Three.js SphericalHarmonics3.getIrradianceAt(normal) for verification."""
+    c = coeffs
+    r = (
+        c[0] * 0.886227
+        + c[1] * (2.0 * 0.511664 * ny)
+        + c[2] * (2.0 * 0.511664 * nz)
+        + c[3] * (2.0 * 0.511664 * nx)
+        + c[4] * (2.0 * 0.429043 * nx * ny)
+        + c[5] * (2.0 * 0.429043 * ny * nz)
+        + c[6] * (0.743125 * nz * nz - 0.247708)
+        + c[7] * (2.0 * 0.429043 * nx * nz)
+        + c[8] * (0.429043 * (nx * nx - ny * ny))
+    )
+    return np.maximum(r, 0.0)
+
+
+def _clear_probe_location(scene, loc_t):
+    """
+    Verifies a Three.js probe point isn't embedded inside solid furniture (e.g. couch arm roll).
+    If any cardinal ray hits a backface from inside a closed mesh, nudges the render origin slightly
+    toward the open room center / upward while leaving the grid metadata bounds untouched.
+    """
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    cardinals = [
+        Vector((1, 0, 0)), Vector((-1, 0, 0)),
+        Vector((0, 1, 0)), Vector((0, -1, 0)),
+        Vector((0, 0, 1)), Vector((0, 0, -1)),
+    ]
+
+    def is_inside_mesh(pt_t):
+        origin = t2b(*pt_t)
+        for d in cardinals:
+            hit, _loc, nor, _idx, _obj, _mat = scene.ray_cast(depsgraph, origin, d, distance=0.35)
+            if hit and nor.dot(d) > 0.05:
+                return True
+        return False
+
+    if not is_inside_mesh(loc_t):
+        return loc_t, False
+
+    tx, ty, tz = loc_t
+    # Try nudging gently upward and/or inward toward room center (0.35, 1.35, 0.0)
+    center = Vector((0.35, 1.35, 0.0))
+    orig_v = Vector((tx, ty, tz))
+    inward = (center - orig_v)
+    inward_xz = Vector((inward.x, 0.0, inward.z))
+    if inward_xz.length > 1e-4:
+        inward_xz.normalize()
+    for step in (0.10, 0.18, 0.26, 0.36):
+        candidates = [
+            (tx, ty + step, tz),
+            (tx + inward_xz.x * step, ty + 0.08, tz + inward_xz.z * step),
+            (tx + inward_xz.x * step, ty + step, tz + inward_xz.z * step),
+        ]
+        for cand in candidates:
+            if not is_inside_mesh(cand):
+                return cand, True
+    return (tx + inward_xz.x * 0.40, ty + 0.30, tz + inward_xz.z * 0.40), True
+
+
+def bake_sh_probe_grid(scene, samples=32):
+    """
+    Renders a 3x2x4 (24-probe) grid of 32x16 equirectangular Cycles HDR probes inside the lit garage
+    and projects each into L2 Spherical Harmonics (9 [r, g, b] arrays) matching Three.js
+    SphericalHarmonics3 / LightProbeGenerator convention in Three.js Y-up right-handed coordinates.
+    Flat index order: idx = ix + 3 * (iy + 2 * iz).
+    """
+    t0 = time.time()
+    dims = [3, 2, 4]
+    grid_min = [-2.0, 0.65, -3.2]
+    grid_max = [2.7, 1.85, 3.2]
+    xs = np.linspace(grid_min[0], grid_max[0], dims[0])
+    ys = np.linspace(grid_min[1], grid_max[1], dims[1])
+    zs = np.linspace(grid_min[2], grid_max[2], dims[2])
+
+    w, h = 32, 16
+    configure_cycles_optix(scene, samples=samples)
+    scene.cycles.use_denoising = False
+    scene.cycles.use_adaptive_sampling = False
+    scene.cycles.sample_clamp_direct = 16.0
+    scene.cycles.sample_clamp_indirect = 8.0
+
+    # Precompute exact Three.js Y-up unit directions & SH basis on (h, w) equirectangular grid
+    # Camera rot=(pi/2, 0, -pi/2): u=0.5->+X(East), u=0.75->+Z(South), u=0.25->-Z(North), v=1->+Y(Up)
+    iy_g, ix_g = np.mgrid[0:h, 0:w].astype(np.float64)
+    u = (ix_g + 0.5) / float(w)
+    v = (iy_g + 0.5) / float(h)
+    theta = (1.0 - v) * math.pi
+    phi = (u - 0.5) * 2.0 * math.pi
+    dx = np.sin(theta) * np.cos(phi)
+    dy = np.cos(theta)
+    dz = np.sin(theta) * np.sin(phi)
+
+    weight = np.sin(theta)
+    norm = (4.0 * math.pi) / float(weight.sum())
+    # Exact Three.js SphericalHarmonics3.getBasisAt(normal) basis functions
+    basis = np.stack([
+        np.full_like(dx, 0.282095),
+        0.488603 * dy,
+        0.488603 * dz,
+        0.488603 * dx,
+        1.092548 * dx * dy,
+        1.092548 * dy * dz,
+        0.315392 * (3.0 * dz * dz - 1.0),
+        1.092548 * dx * dz,
+        0.546274 * (dx * dx - dy * dy),
+    ], axis=0)  # (9, h, w)
+    weighted_basis = basis * (weight[None, :, :] * norm)
+
+    cam_data = bpy.data.cameras.new("SHProbeCam")
+    cam_data.type = 'PANO'
+    cam_data.panorama_type = 'EQUIRECTANGULAR'
+    cam_obj = bpy.data.objects.new("SHProbeCam", cam_data)
+    bpy.context.collection.objects.link(cam_obj)
+    cam_obj.rotation_euler = Euler((math.pi / 2.0, 0.0, -math.pi / 2.0), 'XYZ')
+    scene.camera = cam_obj
+
+    scene.render.resolution_x = w
+    scene.render.resolution_y = h
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = 'HDR'
+    scene.render.image_settings.color_mode = 'RGB'
+    tmp_hdr = os.path.join(GARAGE_OUT_DIR, "_tmp_sh_probe.hdr")
+    scene.render.filepath = tmp_hdr
+
+    total_probes = dims[0] * dims[1] * dims[2]
+    probes = [None] * total_probes
+    coeffs_arr = [None] * total_probes
+    nudged_count = 0
+
+    print(f"  [SH Grid] Rendering {total_probes} probes ({dims[0]}x{dims[1]}x{dims[2]} @ {w}x{h}, {samples} spp)...")
+    for iz in range(dims[2]):
+        for iy in range(dims[1]):
+            for ix in range(dims[0]):
+                idx = ix + dims[0] * (iy + dims[1] * iz)
+                loc_t = (float(xs[ix]), float(ys[iy]), float(zs[iz]))
+                safe_loc_t, was_nudged = _clear_probe_location(scene, loc_t)
+                if was_nudged:
+                    nudged_count += 1
+                    print(f"    [SH Grid] Probe #{idx:02d} {tuple(round(c, 2) for c in loc_t)} nudged clear -> {tuple(round(c, 2) for c in safe_loc_t)}")
+                cam_obj.location = t2b(*safe_loc_t)
+                bpy.ops.render.render(write_still=True)
+
+                im = bpy.data.images.load(tmp_hdr, check_existing=False)
+                px = np.empty(w * h * 4, dtype=np.float32)
+                im.pixels.foreach_get(px)
+                bpy.data.images.remove(im)
+
+                rgb = np.maximum(px.reshape(h, w, 4)[:, :, :3].astype(np.float64), 0.0)
+                coeffs = np.einsum('jhw,hwc->jc', weighted_basis, rgb)  # (9, 3)
+                coeffs_arr[idx] = coeffs
+                probes[idx] = [[round(float(coeffs[j, c]), 5) for c in range(3)] for j in range(9)]
+
+    if os.path.exists(tmp_hdr):
+        os.remove(tmp_hdr)
+    bpy.data.objects.remove(cam_obj, do_unlink=True)
+    bpy.data.cameras.remove(cam_data)
+    scene.cycles.use_denoising = True
+    scene.cycles.use_adaptive_sampling = True
+
+    # Self-verification of directional SH alignment & physical non-zero coverage
+    fridge_idx = 2 + 3 * (0 + 2 * 1)   # (2.7, 0.65, -1.067) directly facing East cyan fridge (+X)
+    center_idx = 1 + 3 * (0 + 2 * 1)   # (0.35, 0.65, -1.067) center court
+    center_s_idx = 1 + 3 * (0 + 2 * 2) # (0.35, 0.65, +1.067) center-south court
+    f_px = _sh_eval_irradiance(coeffs_arr[fridge_idx], 1.0, 0.0, 0.0) / math.pi
+    f_nx = _sh_eval_irradiance(coeffs_arr[fridge_idx], -1.0, 0.0, 0.0) / math.pi
+    c_py = _sh_eval_irradiance(coeffs_arr[center_idx], 0.0, 1.0, 0.0) / math.pi
+    cs_py = _sh_eval_irradiance(coeffs_arr[center_s_idx], 0.0, 1.0, 0.0) / math.pi
+    min_c0 = min(float(coeffs_arr[i][0].mean()) for i in range(total_probes))
+    print(f"  [SH Grid] Completed {total_probes} probes (nudged={nudged_count}) in {time.time() - t0:.2f}s | min_c0={min_c0:.4f}")
+    print(f"    Verify East Fridge #{fridge_idx} (2.7, 0.65, -1.07): +X RGB=({f_px[0]:.3f}, {f_px[1]:.3f}, {f_px[2]:.3f}) | -X RGB=({f_nx[0]:.3f}, {f_nx[1]:.3f}, {f_nx[2]:.3f})")
+    print(f"    Verify Center-N    #{center_idx} (0.35, 0.65, -1.07): +Y RGB=({c_py[0]:.3f}, {c_py[1]:.3f}, {c_py[2]:.3f})")
+    print(f"    Verify Center-S    #{center_s_idx} (0.35, 0.65, +1.07): +Y RGB=({cs_py[0]:.3f}, {cs_py[1]:.3f}, {cs_py[2]:.3f})")
+
+    return {
+        "dims": dims,
+        "min": grid_min,
+        "max": grid_max,
+        "probes": probes,
+    }
 
 
 def render_verification_previews(scene, out_dir, samples=64):
@@ -2968,6 +3723,33 @@ def merge_meshes_by_material():
                 uvs["UVMap"].active_render = True
             baked_out.append(part)
 
+    # 1b. Merge FLOOR_DECAL_OBJS per material -> Baked_<MaterialName> (retaining BOTH UVMap + projected UVMap_Light!)
+    decal_groups = {}
+    for d_obj in FLOOR_DECAL_OBJS:
+        if d_obj.name not in bpy.data.objects or d_obj.type != 'MESH' or len(d_obj.data.polygons) == 0:
+            continue
+        d_obj.hide_render = False
+        key = d_obj.material_slots[0].material.name if d_obj.material_slots and d_obj.material_slots[0].material else "_decal"
+        decal_groups.setdefault(key, []).append(d_obj)
+    for key, members in decal_groups.items():
+        bpy.ops.object.select_all(action='DESELECT')
+        for m in members:
+            ensure_uv_layer(m.data, "UVMap")
+            m.select_set(True)
+        bpy.context.view_layer.objects.active = members[0]
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        if len(members) > 1:
+            bpy.ops.object.join()
+        obj = bpy.context.view_layer.objects.active
+        obj.name = f"Baked_{key}"
+        obj.data.name = obj.name
+        uvs = obj.data.uv_layers
+        if "UVMap" in uvs:
+            uvs.active = uvs["UVMap"]
+            uvs["UVMap"].active_render = True
+        baked_out.append(obj)
+    FLOOR_DECAL_OBJS[:] = []
+
     # 2. Join excluded emissive / glass meshes per material -> Live_<MaterialName> (NO UVMap_Light!)
     groups = {}
     for o in EXCLUDED_OBJS:
@@ -2995,9 +3777,9 @@ def merge_meshes_by_material():
     print(f"  [Merge] Separated into {len(baked_out)} baked + {len(live_out)} live per-material meshes")
 
 
-def write_bake_meta(opts, stats):
+def write_bake_meta(opts, stats, sh_grid=None):
     meta = {
-        "version": 2,
+        "version": 3,
         "lightMapFile": "garage_lightmap.webp",
         "aoMapFile": "garage_ao.webp",
         "envHdrFile": "garage_env.hdr",
@@ -3032,6 +3814,8 @@ def write_bake_meta(opts, stats):
         },
         "irradianceStats": stats,
     }
+    if sh_grid is not None:
+        meta["shGrid"] = sh_grid
     meta_path = os.path.join(GARAGE_OUT_DIR, "garage_bake_meta.json")
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -3044,16 +3828,17 @@ def write_bake_meta(opts, stats):
 def main():
     opts = parse_cli()
     t_total = time.time()
-    print("=== Building Photorealistic Man Cave Garage (Blender 4.5 LTS + RTX OPTIX) ===")
+    print("=== Building Photorealistic Man Cave Garage v3 (Blender 4.5 LTS + RTX OPTIX) ===")
     clear_scene()
     mats = build_materials()
 
-    # Build complete 3D garage architecture & all wall/floor props
+    # Build complete 3D garage architecture, wall/floor props, micro-clutter & grounding decals
     build_room_shell(mats)
     build_north_wall(mats)
     build_east_wall(mats)
     build_west_wall(mats)
     bulb_positions = build_south_wall_and_ceiling(mats)
+    build_floor_decals(mats)
 
     if MISSING_TEXTURES:
         print(f"  [WARN] Missing {len(MISSING_TEXTURES)} textures in {GARAGE_TEX_DIR}:")
@@ -3071,20 +3856,22 @@ def main():
             print(f"=== Preview-only pass finished in {time.time() - t_total:.1f}s ===")
             return
 
-    # Build shared UV2 atlas across all static room/prop meshes
+    # Build shared UV2 atlas across all static room/prop meshes + project UV2 onto floor decals
     valid_static = build_shared_uv2(STATIC_BAKE_OBJS)
 
-    # Bake GI Irradiance + Crevice AO + 360-deg HDR probes (room + local Beer Pong tabletop!)
+    # Bake GI Irradiance + Normal-Guided OIDN + Crevice AO + 360-deg HDR probes + 3x2x4 SH probe grid!
     stats = {}
+    sh_grid = None
     if not opts["skip_bake"]:
         stats = bake_gi_and_ao(scene, valid_static, opts)
         render_env_hdr(scene, samples=opts["hdr_samples"])
         render_pong_env_hdr(scene, samples=opts["pong_hdr_samples"])
+        sh_grid = bake_sh_probe_grid(scene, samples=opts["sh_samples"])
 
     # Clean up temporary Cycles objects & export clean GLB + bake metadata
     cleanup_temp_and_export_glb(mats)
-    write_bake_meta(opts, stats)
-    print(f"=== Garage Build & Cycles Bake Complete in {time.time() - t_total:.1f}s ===")
+    write_bake_meta(opts, stats, sh_grid=sh_grid)
+    print(f"=== Garage v3 Build & Cycles Bake Complete in {time.time() - t_total:.1f}s ===")
 
 
 if __name__ == "__main__":

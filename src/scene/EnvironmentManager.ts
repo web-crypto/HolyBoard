@@ -59,13 +59,64 @@ export interface EnvironmentUpdateCallbacks {
   onSettingChanged?: (meta: SettingMetadata) => void;
 }
 
-const OUTDOOR_POST_PRESET: PostProcessingPreset = {
+const GOLDEN_POST_PRESET: PostProcessingPreset = {
+  toneMappingExposure: 1.02,
+  bloomThreshold: 1.02,
+  bloomSmoothing: 0.28,
+  bloomIntensity: 0.48,
+  vignetteOffset: 0.36,
+  vignetteDarkness: 0.28,
+  colorTemp: 0.14,
+  colorTint: 0.02,
+  contrast: 1.08,
+  saturation: 1.09,
+  filmGrain: 0.016,
+  sharpen: 0.3,
+};
+
+const SUNNY_POST_PRESET: PostProcessingPreset = {
   toneMappingExposure: 1.0,
-  bloomThreshold: 1.08,
-  bloomSmoothing: 0.25,
-  bloomIntensity: 0.44,
-  vignetteOffset: 0.38,
-  vignetteDarkness: 0.26,
+  bloomThreshold: 1.18,
+  bloomSmoothing: 0.24,
+  bloomIntensity: 0.34,
+  vignetteOffset: 0.4,
+  vignetteDarkness: 0.2,
+  colorTemp: -0.05,
+  colorTint: -0.01,
+  contrast: 1.06,
+  saturation: 1.07,
+  filmGrain: 0.008,
+  sharpen: 0.36,
+};
+
+const NIGHT_POST_PRESET: PostProcessingPreset = {
+  toneMappingExposure: 1.04,
+  bloomThreshold: 0.88,
+  bloomSmoothing: 0.3,
+  bloomIntensity: 0.64,
+  vignetteOffset: 0.32,
+  vignetteDarkness: 0.36,
+  colorTemp: -0.11,
+  colorTint: 0.03,
+  contrast: 1.12,
+  saturation: 1.1,
+  filmGrain: 0.024,
+  sharpen: 0.28,
+};
+
+const COTTAGE_POST_PRESET: PostProcessingPreset = {
+  toneMappingExposure: 1.02,
+  bloomThreshold: 0.96,
+  bloomSmoothing: 0.28,
+  bloomIntensity: 0.56,
+  vignetteOffset: 0.34,
+  vignetteDarkness: 0.32,
+  colorTemp: 0.09,
+  colorTint: 0.04,
+  contrast: 1.1,
+  saturation: 1.08,
+  filmGrain: 0.02,
+  sharpen: 0.3,
 };
 
 const OUTDOOR_SETTING_METADATA: Record<Exclude<ThemeId, 'garage'>, SettingMetadata> = {
@@ -80,7 +131,7 @@ const OUTDOOR_SETTING_METADATA: Record<Exclude<ThemeId, 'garage'>, SettingMetada
     cameraBounds: null,
     roomWalls: null,
     impactDustStyle: 'grass',
-    postProcessing: OUTDOOR_POST_PRESET,
+    postProcessing: GOLDEN_POST_PRESET,
   },
   sunny: {
     id: 'sunny',
@@ -93,7 +144,7 @@ const OUTDOOR_SETTING_METADATA: Record<Exclude<ThemeId, 'garage'>, SettingMetada
     cameraBounds: null,
     roomWalls: null,
     impactDustStyle: 'grass',
-    postProcessing: OUTDOOR_POST_PRESET,
+    postProcessing: SUNNY_POST_PRESET,
   },
   night: {
     id: 'night',
@@ -106,7 +157,7 @@ const OUTDOOR_SETTING_METADATA: Record<Exclude<ThemeId, 'garage'>, SettingMetada
     cameraBounds: null,
     roomWalls: null,
     impactDustStyle: 'grass_night',
-    postProcessing: OUTDOOR_POST_PRESET,
+    postProcessing: NIGHT_POST_PRESET,
   },
   cottage: {
     id: 'cottage',
@@ -119,7 +170,7 @@ const OUTDOOR_SETTING_METADATA: Record<Exclude<ThemeId, 'garage'>, SettingMetada
     cameraBounds: null,
     roomWalls: null,
     impactDustStyle: 'sand',
-    postProcessing: OUTDOOR_POST_PRESET,
+    postProcessing: COTTAGE_POST_PRESET,
   },
 };
 
@@ -324,6 +375,11 @@ export class EnvironmentManager {
     const mod = this.registeredModules.get(this.currentTheme);
     if (mod) return mod.getGroundHeight(x, z);
     return this.currentTheme === 'cottage' ? getCottageTerrainHeight(x, z) : 0;
+  }
+
+  /** Forwards dynamic actor focus position to the active venue's SH irradiance probe grid. */
+  public updateDynamicProbe(pos: THREE.Vector3): void {
+    this.activeModule?.updateDynamicProbe?.(pos);
   }
 
   private addContactShadow(
@@ -873,7 +929,7 @@ export class EnvironmentManager {
       fog: false,
     });
     this.sunnySkyDome = new THREE.Mesh(new THREE.SphereGeometry(74, 32, 20), sunnySkyMat);
-    this.sunnySkyDome.renderOrder = -1;
+    // Keep default renderOrder (0) so opaque ground, fence & trees render first and reject sky pixels via Early-Z!
     this.backyardGroup.add(this.sunnySkyDome);
 
     // 7. Soft Round Glowing Night Fireflies & Sunlit Pollen Dust (using soft radial glowOrb sprite!)

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import { RectAreaLightUniformsLib } from 'three/examples/jsm/lights/RectAreaLightUniformsLib.js';
 import type { ThemeId } from '../../game/types';
-import type { HolyBoardAssets } from '../AssetLoader';
+import type { GarageShGrid, HolyBoardAssets } from '../AssetLoader';
 import type {
   CameraBounds,
   EnvironmentActivationContext,
@@ -8,6 +9,13 @@ import type {
   RoomWallBounds,
   SettingMetadata,
 } from './types';
+
+let ltcUniformsInitialized = false;
+function ensureRectAreaLightUniforms(): void {
+  if (ltcUniformsInitialized) return;
+  RectAreaLightUniformsLib.init();
+  ltcUniformsInitialized = true;
+}
 
 /** Exact zero-collision interior room shell bounds (verified in Stage 1 blueprint). */
 export const GARAGE_ROOM_BOUNDS: RoomWallBounds = {
@@ -85,12 +93,66 @@ export const GARAGE_METADATA: SettingMetadata = {
     bloomIntensity: 0.62,
     vignetteOffset: 0.3,
     vignetteDarkness: 0.42,
+    colorTemp: 0.08,
+    colorTint: 0.0,
+    contrast: 1.05,
+    saturation: 1.06,
+    filmGrain: 0.026,
+    sharpen: 0.22,
   },
 };
 
 interface AnimatedEmissive {
   mat: THREE.MeshStandardMaterial;
   baseIntensity: number;
+}
+
+interface GarageBpcemOptions {
+  probePos: [number, number, number];
+  boxMin: [number, number, number];
+  boxMax: [number, number, number];
+}
+
+interface GarageBakedGIOptions {
+  lightMap: THREE.Texture;
+  lightMapIntensity: number;
+  aoMap: THREE.Texture | null;
+  aoMapIntensity: number;
+}
+
+interface GarageShaderOptions {
+  bakedGI?: GarageBakedGIOptions;
+  bpcem?: GarageBpcemOptions;
+  specularAA?: boolean;
+}
+
+const GARAGE_BPCEM_MIN: [number, number, number] = [
+  GARAGE_ROOM_BOUNDS.minX,
+  0.0,
+  GARAGE_ROOM_BOUNDS.minZ,
+];
+const GARAGE_BPCEM_MAX: [number, number, number] = [
+  GARAGE_ROOM_BOUNDS.maxX,
+  GARAGE_ROOM_BOUNDS.ceilingY,
+  GARAGE_ROOM_BOUNDS.maxZ,
+];
+// Tight East plane matching the raised beverage fridge glass face (x ≈ 2.924m) so PongTableGloss
+// BPCEM reflections anchor directly in front of the fridge with zero azimuth stretch or rightward drift!
+const PONG_BPCEM_MAX: [number, number, number] = [
+  2.95,
+  GARAGE_ROOM_BOUNDS.ceilingY,
+  GARAGE_ROOM_BOUNDS.maxZ,
+];
+const ROOM_PROBE_CENTER: [number, number, number] = [0.0, 1.35, 0.0];
+const PONG_PROBE_CENTER: [number, number, number] = [2.07, 0.84, -1.05];
+
+function isValidShGrid(grid: GarageShGrid | undefined | null): grid is GarageShGrid {
+  if (!grid) return false;
+  if (!Array.isArray(grid.dims) || grid.dims.length !== 3) return false;
+  if (!Array.isArray(grid.min) || grid.min.length !== 3) return false;
+  if (!Array.isArray(grid.max) || grid.max.length !== 3) return false;
+  const total = grid.dims[0] * grid.dims[1] * grid.dims[2];
+  return total > 0 && Array.isArray(grid.probes) && grid.probes.length >= total && grid.probes[0]?.length === 9;
 }
 
 /**
@@ -127,48 +189,160 @@ function upgradeToPhysicalMaterial(
 }
 
 /**
- * Wires Blender Cycles pure-irradiance UV2 lightMap + AO map in Three.js 0.172.
- * Strips ONLY `iblIrradiance` on baked static surfaces so Cycles GI owns diffuse shadows cleanly
- * while PMREM keeps 100% crisp specular & clearcoat reflections!
- * (Dynamic players, HolyBoards & steel washers are NOT patched and receive full PMREM diffuse + dynamic shadows.)
+ * Unified composable Man Cave v3 shader enhancer for Three.js 0.172:
+ * - Baked Cycles GI (`bakedGI`): wires UV2 lightMap + AO, strips BOTH PMREM `iblIrradiance` AND
+ *   dynamic `LightProbe` SH irradiance on baked static surfaces so Cycles GI never gets double-lit,
+ *   while keeping dynamic shadows, specular/clearcoat, and LTC RectAreaLight reflections crisp!
+ * - Lagarde Box-Projected Cubemap (`bpcem`): parallax-corrects world-space reflection vectors against
+ *   `GARAGE_ROOM_BOUNDS` so glossy epoxy tabletop, glass, and metal reflections stay razor-anchored in 3D space!
+ * - Kaplanyan-Hill Normal-Map Specular AA (`specularAA`): clamps screen-space normal variance to
+ *   eliminate sub-pixel shimmer on mirror-gloss clearcoat edges!
  */
-function applyGarageBakedGI(
+function applyGarageShaderEnhancements(
   mat: THREE.MeshStandardMaterial,
-  lightMap: THREE.Texture,
-  lightMapIntensity: number,
-  aoMap: THREE.Texture | null,
-  aoMapIntensity: number,
+  opts: GarageShaderOptions,
 ): void {
-  mat.lightMap = lightMap;
-  mat.lightMapIntensity = lightMapIntensity;
-  if (aoMap) {
-    mat.aoMap = aoMap;
-    mat.aoMapIntensity = aoMapIntensity;
+  const { bakedGI, bpcem, specularAA } = opts;
+  if (!bakedGI && !bpcem && !specularAA) return;
+
+  if (bakedGI) {
+    mat.lightMap = bakedGI.lightMap;
+    mat.lightMapIntensity = bakedGI.lightMapIntensity;
+    if (bakedGI.aoMap) {
+      mat.aoMap = bakedGI.aoMap;
+      mat.aoMapIntensity = bakedGI.aoMapIntensity;
+    }
   }
-  const key = aoMap ? 'garage-baked-gi-ao-v3' : 'garage-baked-gi-v3';
+
+  const key = [
+    'garage-v4',
+    bakedGI ? (bakedGI.aoMap ? 'gi-ao' : 'gi') : 'nogi',
+    bpcem ? 'bpcem' : 'nobpcem',
+    specularAA ? 'aa' : 'noaa',
+  ].join('-');
   mat.customProgramCacheKey = () => key;
+
   mat.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <lights_fragment_maps>',
-        THREE.ShaderChunk.lights_fragment_maps.replace(
-          'iblIrradiance += getIBLIrradiance( geometryNormal );',
-          '/* baked Cycles lightMap owns diffuse GI */',
-        ),
-      )
-      .replace(
-        '#include <lights_fragment_end>',
-        // Keep dynamic player/board shadows & live specular/clearcoat intact while attenuating directDiffuse
-        // on baked static surfaces so dynamic lights never wash out Cycles GI contrast!
-        '#include <lights_fragment_end>\nreflectedLight.directDiffuse *= 0.26;',
-      )
-      .replace(
-        '#include <aomap_fragment>',
-        THREE.ShaderChunk.aomap_fragment.replace(
-          'reflectedLight.indirectDiffuse *= ambientOcclusion;',
-          '/* Cycles GI already contains diffuse AO; aoMap drives specular & clearcoat occlusion */',
-        ),
+    if (bpcem) {
+      shader.uniforms.uBpcemBoxMin = {
+        value: new THREE.Vector3(bpcem.boxMin[0], bpcem.boxMin[1], bpcem.boxMin[2]),
+      };
+      shader.uniforms.uBpcemBoxMax = {
+        value: new THREE.Vector3(bpcem.boxMax[0], bpcem.boxMax[1], bpcem.boxMax[2]),
+      };
+      shader.uniforms.uBpcemProbePos = {
+        value: new THREE.Vector3(bpcem.probePos[0], bpcem.probePos[1], bpcem.probePos[2]),
+      };
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          '#include <common>\nvarying vec3 vBpcemWorldPos;',
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          /* glsl */ `
+          #include <worldpos_vertex>
+          vec4 bpcemWorldPos = vec4( transformed, 1.0 );
+          #ifdef USE_BATCHING
+            bpcemWorldPos = batchingMatrix * bpcemWorldPos;
+          #endif
+          #ifdef USE_INSTANCING
+            bpcemWorldPos = instanceMatrix * bpcemWorldPos;
+          #endif
+          vBpcemWorldPos = ( modelMatrix * bpcemWorldPos ).xyz;
+          `,
+        );
+
+      const bpcemPreamble = /* glsl */ `
+      varying vec3 vBpcemWorldPos;
+      uniform vec3 uBpcemBoxMin;
+      uniform vec3 uBpcemBoxMax;
+      uniform vec3 uBpcemProbePos;
+
+      vec3 parallaxCorrectBpcem( const in vec3 worldDir, const in vec3 worldPos ) {
+        vec3 p = clamp( worldPos, uBpcemBoxMin + vec3( 0.02 ), uBpcemBoxMax - vec3( 0.02 ) );
+        vec3 nDir = normalize( worldDir );
+        vec3 safeDir = vec3(
+          abs( nDir.x ) < 1e-5 ? ( nDir.x < 0.0 ? -1e-5 : 1e-5 ) : nDir.x,
+          abs( nDir.y ) < 1e-5 ? ( nDir.y < 0.0 ? -1e-5 : 1e-5 ) : nDir.y,
+          abs( nDir.z ) < 1e-5 ? ( nDir.z < 0.0 ? -1e-5 : 1e-5 ) : nDir.z
+        );
+        vec3 tMax = ( uBpcemBoxMax - p ) / safeDir;
+        vec3 tMin = ( uBpcemBoxMin - p ) / safeDir;
+        vec3 tFar = max( tMax, tMin );
+        float dist = max( min( min( tFar.x, tFar.y ), tFar.z ), 0.0 );
+        vec3 hitPos = p + nDir * dist;
+        vec3 corr = hitPos - uBpcemProbePos;
+        float len = length( corr );
+        return len > 1e-5 ? corr / len : nDir;
+      }
+      `;
+
+      const patchedEnvChunk = THREE.ShaderChunk.envmap_physical_pars_fragment.replace(
+        'reflectVec = inverseTransformDirection( reflectVec, viewMatrix );',
+        'reflectVec = inverseTransformDirection( reflectVec, viewMatrix );\nreflectVec = parallaxCorrectBpcem( reflectVec, vBpcemWorldPos );',
       );
+
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <envmap_physical_pars_fragment>',
+        `${bpcemPreamble}\n${patchedEnvChunk}`,
+      );
+    }
+
+    if (specularAA) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_physical_fragment>',
+        /* glsl */ `
+        #include <lights_physical_fragment>
+        {
+          vec3 aaDndu = dFdx( normal );
+          vec3 aaDndv = dFdy( normal );
+          float aaVar = 0.25 * ( dot( aaDndu, aaDndu ) + dot( aaDndv, aaDndv ) );
+          float aaKernel = min( 2.0 * aaVar, 0.16 );
+          material.roughness = sqrt( clamp( material.roughness * material.roughness + aaKernel, 0.0028, 1.0 ) );
+          #ifdef USE_CLEARCOAT
+            vec3 aaCcDu = dFdx( clearcoatNormal );
+            vec3 aaCcDv = dFdy( clearcoatNormal );
+            float aaCcVar = 0.25 * ( dot( aaCcDu, aaCcDu ) + dot( aaCcDv, aaCcDv ) );
+            float aaCcKernel = min( 2.0 * aaCcVar, 0.12 );
+            material.clearcoatRoughness = sqrt( clamp( material.clearcoatRoughness * material.clearcoatRoughness + aaCcKernel, 0.0028, 1.0 ) );
+          #endif
+        }
+        `,
+      );
+    }
+
+    if (bakedGI) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <lights_fragment_begin>',
+          THREE.ShaderChunk.lights_fragment_begin.replace(
+            'irradiance += getLightProbeIrradiance( lightProbe, geometryNormal );',
+            '/* baked Cycles lightMap owns diffuse GI; skip dynamic LightProbe SH on static room meshes */',
+          ),
+        )
+        .replace(
+          '#include <lights_fragment_maps>',
+          THREE.ShaderChunk.lights_fragment_maps.replace(
+            'iblIrradiance += getIBLIrradiance( geometryNormal );',
+            '/* baked Cycles lightMap owns diffuse GI */',
+          ),
+        )
+        .replace(
+          '#include <lights_fragment_end>',
+          // Keep dynamic player/board shadows & live specular/clearcoat/LTC intact while attenuating directDiffuse
+          // on baked static surfaces so dynamic lights never wash out Cycles GI contrast!
+          '#include <lights_fragment_end>\nreflectedLight.directDiffuse *= 0.26;',
+        )
+        .replace(
+          '#include <aomap_fragment>',
+          THREE.ShaderChunk.aomap_fragment.replace(
+            'reflectedLight.indirectDiffuse *= ambientOcclusion;',
+            '/* Cycles GI already contains diffuse AO; aoMap drives specular & clearcoat occlusion */',
+          ),
+        );
+    }
   };
   mat.needsUpdate = true;
 }
@@ -191,11 +365,23 @@ export class GarageEnvironment implements EnvironmentSettingModule {
 
   // Dedicated dynamic indoor accent lights (non-shadow for 60fps mobile)
   private fridgePointLight: THREE.PointLight;
-  private fridgeSpecularLight: THREE.PointLight;
+  private fridgeRectLight: THREE.RectAreaLight;
   private arcadePointLight: THREE.PointLight;
-  private baseFridgeLightIntensity = 2.4;
-  private baseFridgeSpecIntensity = 5.4;
+  private baseFridgeLightIntensity = 1.45;
+  private baseFridgeRectIntensity = 2.2;
   private baseArcadeLightIntensity = 0.85;
+
+  // Dynamic 3x2x4 SH irradiance probe grid for players, FPV hands, HolyBoards & spinning steel washers
+  private shGrid: GarageShGrid | null = null;
+  private lightProbe: THREE.LightProbe | null = null;
+  private readonly defaultProbeFocus = new THREE.Vector3(0, 1.15, 0);
+
+  // GPU-animated floating dust motes & subtle view-angle-faded volumetric light cones
+  private dustUniforms = {
+    uTime: { value: 0 },
+    uPixelRatio: { value: 1 },
+  };
+  private fridgeConePulseUniform: { value: number } | null = null;
 
   // Animated emissive material handles for living CRT flicker & subtle fridge/bulb life
   private bulbEmissives: AnimatedEmissive[] = [];
@@ -206,6 +392,9 @@ export class GarageEnvironment implements EnvironmentSettingModule {
   constructor(assets: HolyBoardAssets) {
     this.assets = assets;
     this.root.name = 'GarageManCaveRoot';
+
+    // Initialize LTC lookup textures once before mounting our RectAreaLight beverage fridge!
+    ensureRectAreaLightUniforms();
 
     // Sync exposure preset with garage_bake_meta.json if provided by the Blender baker
     const meta = assets.garage.meta;
@@ -221,26 +410,37 @@ export class GarageEnvironment implements EnvironmentSettingModule {
     };
 
     // Dedicated living indoor accent lights:
-    // 1) Lower floor cyan spill near fridge door
-    this.fridgePointLight = new THREE.PointLight(0x46f0ff, 0, 4.6, 2.0);
-    this.fridgePointLight.position.set(2.72, 0.56, -0.95);
+    // 1) Subtle lower floor cyan spill near fridge door base
+    this.fridgePointLight = new THREE.PointLight(0x46f0ff, 0, 4.4, 2.0);
+    this.fridgePointLight.position.set(2.72, 0.48, -0.95);
     this.root.add(this.fridgePointLight);
 
-    // 2) Upper-fridge specular kicker aligned right with the glowing upper glass & LED bar (y ≈ 0.99m)
-    //    above the Beer Pong tabletop (y = 0.76m) so glossy K R A Z clearcoat catches Photo 2's cyan sheen!
-    this.fridgeSpecularLight = new THREE.PointLight(0x64f6ff, 0, 5.2, 1.8);
-    this.fridgeSpecularLight.position.set(2.86, 0.98, -0.95);
-    this.root.add(this.fridgeSpecularLight);
+    // 2) Real LTC RectAreaLight positioned flush at the glowing beverage fridge glass door (x = 2.92m),
+    //    shining -X across the epoxy K R A Z Beer Pong tabletop & steel washers with translucent cyan sheen!
+    this.fridgeRectLight = new THREE.RectAreaLight(0x32e6ff, 0, 0.44, 0.78);
+    this.fridgeRectLight.position.set(2.92, 0.64, -0.95);
+    this.fridgeRectLight.lookAt(0.0, 0.64, -0.95);
+    this.root.add(this.fridgeRectLight);
 
     this.arcadePointLight = new THREE.PointLight(0x58a8ff, 0, 2.6, 2.0);
     this.arcadePointLight.position.set(-1.92, 1.24, -0.22);
     this.root.add(this.arcadePointLight);
+
+    // Optional 3x2x4 Cycles SH irradiance probe grid for dynamic actors (graceful no-op if not yet baked)
+    if (isValidShGrid(meta?.shGrid)) {
+      this.shGrid = meta.shGrid;
+      this.lightProbe = new THREE.LightProbe(new THREE.SphericalHarmonics3(), 0);
+      this.root.add(this.lightProbe);
+    }
 
     if (assets.garage.room) {
       this.mountBakedGarageRoom(assets.garage.room);
     } else {
       this.buildFallbackGarageRoom();
     }
+
+    this.buildAtmosphericDustMotes();
+    this.buildVolumetricLightCones();
 
     this.root.visible = false;
   }
@@ -424,22 +624,31 @@ export class GarageEnvironment implements EnvironmentSettingModule {
         return mat;
       }
 
-      // 2. Hero Physical Glass & High-Gloss Clearcoat Contrast Upgrades!
+      // 2. Hero Physical Glass & High-Gloss Clearcoat Contrast Upgrades + BPCEM & Specular AA!
+      let bpcemOpts: GarageBpcemOptions | undefined;
+      let enableSpecularAA = false;
+
       if (lower.includes('pongtablegloss')) {
         const phys = (mat as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial
           ? (mat as THREE.MeshPhysicalMaterial)
           : upgradeToPhysicalMaterial(mat, {});
-        // Mirror-gloss epoxy bar coat catching Photo 2's blazing icy-cyan fridge reflection!
-        phys.roughness = phys.roughnessMap ? 0.22 : 0.05;
+        // Glossy epoxy bar coat catching translucent icy-cyan fridge sheen while keeping K R A Z crisp & legible!
+        phys.roughness = phys.roughnessMap ? 0.28 : 0.08;
         phys.metalness = 0.0;
         phys.clearcoat = 1.0;
-        phys.clearcoatRoughness = 0.025;
+        phys.clearcoatRoughness = 0.055;
         phys.reflectivity = 1.0;
         phys.ior = 1.58;
-        phys.envMapIntensity = 2.5;
+        phys.envMapIntensity = 1.25;
         if (pongEnvMap) {
           phys.envMap = pongEnvMap;
         }
+        bpcemOpts = {
+          probePos: pongEnvMap ? PONG_PROBE_CENTER : ROOM_PROBE_CENTER,
+          boxMin: GARAGE_BPCEM_MIN,
+          boxMax: pongEnvMap ? PONG_BPCEM_MAX : GARAGE_BPCEM_MAX,
+        };
+        enableSpecularAA = true;
         mat = phys;
       } else if (lower.includes('fridgeglass')) {
         const phys = upgradeToPhysicalMaterial(mat, {
@@ -454,6 +663,13 @@ export class GarageEnvironment implements EnvironmentSettingModule {
           depthWrite: false,
           envMapIntensity: 1.45,
         });
+        applyGarageShaderEnhancements(phys, {
+          bpcem: {
+            probePos: ROOM_PROBE_CENTER,
+            boxMin: GARAGE_BPCEM_MIN,
+            boxMax: GARAGE_BPCEM_MAX,
+          },
+        });
         mesh.castShadow = false;
         mesh.receiveShadow = false;
         processedCache.set(cacheKey, phys);
@@ -467,6 +683,13 @@ export class GarageEnvironment implements EnvironmentSettingModule {
           reflectivity: 1.0,
           envMapIntensity: 1.3,
         });
+        applyGarageShaderEnhancements(phys, {
+          bpcem: {
+            probePos: ROOM_PROBE_CENTER,
+            boxMin: GARAGE_BPCEM_MIN,
+            boxMax: GARAGE_BPCEM_MAX,
+          },
+        });
         mesh.castShadow = false;
         mesh.receiveShadow = false;
         processedCache.set(cacheKey, phys);
@@ -479,6 +702,11 @@ export class GarageEnvironment implements EnvironmentSettingModule {
           clearcoatRoughness: 0.05,
           envMapIntensity: 1.25,
         });
+        bpcemOpts = {
+          probePos: ROOM_PROBE_CENTER,
+          boxMin: GARAGE_BPCEM_MIN,
+          boxMax: GARAGE_BPCEM_MAX,
+        };
         mat = phys;
       } else if (
         lower.includes('couch') &&
@@ -505,17 +733,33 @@ export class GarageEnvironment implements EnvironmentSettingModule {
         lower.includes('steel') ||
         lower.includes('chrome') ||
         lower.includes('brass') ||
-        lower.startsWith('can')
+        lower.startsWith('can') ||
+        mat.metalness >= 0.45
       ) {
         mat.envMapIntensity = Math.max(mat.envMapIntensity, 1.25);
+        bpcemOpts = {
+          probePos: ROOM_PROBE_CENTER,
+          boxMin: GARAGE_BPCEM_MIN,
+          boxMax: GARAGE_BPCEM_MAX,
+        };
       } else if (lower.includes('tin') || lower.includes('sign')) {
         mat.envMapIntensity = Math.max(mat.envMapIntensity, 0.95);
+        bpcemOpts = {
+          probePos: ROOM_PROBE_CENTER,
+          boxMin: GARAGE_BPCEM_MIN,
+          boxMax: GARAGE_BPCEM_MAX,
+        };
       }
 
-      // 3. Wire Cycles UV2 Baked GI Lightmap + Specular AO on every static mesh carrying uv1!
-      if (hasUv1 && lightMap) {
-        applyGarageBakedGI(mat, lightMap, lightMapIntensity, aoMap, aoMapIntensity);
-      }
+      // 3. Wire unified Cycles UV2 Baked GI Lightmap + Specular AO + Lagarde BPCEM + Specular AA!
+      applyGarageShaderEnhancements(mat, {
+        bakedGI:
+          hasUv1 && lightMap
+            ? { lightMap, lightMapIntensity, aoMap, aoMapIntensity }
+            : undefined,
+        bpcem: bpcemOpts,
+        specularAA: enableSpecularAA,
+      });
 
       processedCache.set(cacheKey, mat);
       return mat;
@@ -556,6 +800,8 @@ export class GarageEnvironment implements EnvironmentSettingModule {
       normalMap: carpetTex.normalMap,
       normalScale: new THREE.Vector2(0.8, 0.8),
       roughnessMap: carpetTex.roughnessMap,
+      aoMap: carpetTex.aoMap,
+      aoMapIntensity: 0.75,
       roughness: 0.94,
       metalness: 0.0,
       envMapIntensity: 0.3,
@@ -633,6 +879,351 @@ export class GarageEnvironment implements EnvironmentSettingModule {
     this.bulbEmissives.push({ mat: bulbMat, baseIntensity: 3.6 });
   }
 
+  /**
+   * 120 GPU-animated floating Man Cave dust motes (`THREE.Points`, zero CPU per-frame loop!):
+   * Warm 2700K tungsten amber drifting through the court, transitioning smoothly to icy-cyan near x > 1.7 by the fridge!
+   */
+  private buildAtmosphericDustMotes(): void {
+    const count = 120;
+    const positions = new Float32Array(count * 3);
+    const phases = new Float32Array(count * 3); // x: phase, y: drift speed, z: base point size
+
+    let seed = 602214;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    for (let i = 0; i < count; i++) {
+      // Distribute across interior play lane, pong/fridge zone, and cozy overhead string-light pools
+      const x = -2.25 + rand() * 5.25; // [-2.25, +3.00]
+      const y = 0.38 + Math.pow(rand(), 0.78) * 2.18; // [0.38, 2.56], weighted slightly richer aloft
+      const z = -3.65 + rand() * 7.3; // [-3.65, +3.65]
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+
+      phases[i * 3] = rand() * Math.PI * 2;
+      phases[i * 3 + 1] = 0.22 + rand() * 0.38;
+      phases[i * 3 + 2] = 2.6 + rand() * 3.4;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 3));
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.dustUniforms,
+      vertexShader: /* glsl */ `
+        attribute vec3 aPhase;
+        uniform float uTime;
+        uniform float uPixelRatio;
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          float t = uTime * aPhase.y + aPhase.x;
+          vec3 p = position;
+          p.x += sin( t * 0.85 + position.z * 0.7 ) * 0.14;
+          p.y += sin( t * 0.55 + position.x * 0.9 ) * 0.11 + cos( t * 0.31 ) * 0.05;
+          p.z += cos( t * 0.72 + position.y * 1.1 ) * 0.14;
+
+          vec4 worldPos = modelMatrix * vec4( p, 1.0 );
+          vec4 mvPos = viewMatrix * worldPos;
+
+          // Warm 2700K amber across the lane transitioning to icy-cyan near x > 1.7 by the beverage fridge
+          float fridgeMix = smoothstep( 1.45, 2.45, worldPos.x ) * ( 1.0 - smoothstep( 0.85, 2.55, abs( worldPos.z + 0.95 ) ) );
+          float arcadeMix = smoothstep( -1.35, -2.25, worldPos.x ) * ( 1.0 - smoothstep( 0.65, 2.0, abs( worldPos.z + 0.22 ) ) );
+          vec3 warmCol = vec3( 1.0, 0.78, 0.48 );
+          vec3 cyanCol = vec3( 0.44, 0.95, 1.0 );
+          vec3 arcadeCol = vec3( 0.52, 0.74, 1.0 );
+          vColor = mix( warmCol, cyanCol, fridgeMix );
+          vColor = mix( vColor, arcadeCol, arcadeMix * 0.55 );
+
+          // Gentle twinkle + soft near-camera & boundary fade so dust never distracts in FPV
+          float viewDist = max( 0.2, -mvPos.z );
+          float nearFade = smoothstep( 0.45, 1.25, viewDist );
+          float farFade = 1.0 - smoothstep( 6.0, 10.0, viewDist );
+          float twinkle = 0.45 + 0.55 * sin( uTime * ( 0.9 + aPhase.y * 1.4 ) + aPhase.x * 3.1 );
+          float poolBoost = mix( 0.72, 1.15, max( smoothstep( 1.35, 2.45, worldPos.y ), fridgeMix ) );
+          vAlpha = 0.24 * twinkle * nearFade * farFade * poolBoost;
+
+          gl_PointSize = clamp( aPhase.z * uPixelRatio * ( 2.2 / viewDist ), 1.4, 8.5 );
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vec2 d = gl_PointCoord - vec2( 0.5 );
+          float r2 = dot( d, d );
+          if ( r2 > 0.25 ) discard;
+          float soft = exp( -r2 * 18.0 );
+          float a = vAlpha * soft;
+          gl_FragColor = vec4( vColor, a );
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    const dustPoints = new THREE.Points(geo, mat);
+    dustPoints.name = 'GarageDustMotes';
+    dustPoints.frustumCulled = false;
+    this.root.add(dustPoints);
+  }
+
+  /**
+   * 5 subtle view-angle-faded additive Volumetric Light Cones spilling gently from:
+   * - 3 hero overhead string-light clusters (North court, South court, Center/Pong table)
+   * - 1 icy-cyan beverage fridge door beam
+   * - 1 South twilight garage-door window shaft
+   */
+  private buildVolumetricLightCones(): void {
+    const createCone = (cfg: {
+      name: string;
+      origin: [number, number, number];
+      target: [number, number, number];
+      topRadius: number;
+      bottomRadius: number;
+      height: number;
+      colorHex: number;
+      opacity: number;
+      scale?: [number, number, number];
+      trackFridgePulse?: boolean;
+    }) => {
+      // Open-ended frustum extending from y = 0 (source) down to y = -height (far end)
+      const geo = new THREE.CylinderGeometry(cfg.topRadius, cfg.bottomRadius, cfg.height, 28, 1, true);
+      geo.translate(0, -cfg.height * 0.5, 0);
+
+      const pulseUniform = { value: 1.0 };
+      if (cfg.trackFridgePulse) {
+        this.fridgeConePulseUniform = pulseUniform;
+      }
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Color(cfg.colorHex) },
+          uOpacity: { value: cfg.opacity },
+          uPulse: pulseUniform,
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          varying vec2 vConeUv;
+          varying float vViewDist;
+
+          void main() {
+            vConeUv = uv;
+            vec4 mvPos = modelViewMatrix * vec4( position, 1.0 );
+            vNormalView = normalize( normalMatrix * normal );
+            vViewDir = normalize( -mvPos.xyz );
+            vViewDist = length( mvPos.xyz );
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 uColor;
+          uniform float uOpacity;
+          uniform float uPulse;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          varying vec2 vConeUv;
+          varying float vViewDist;
+
+          void main() {
+            // Smooth silhouette Fresnel fade so volumetric edges dissolve completely into the room
+            float viewFade = pow( abs( dot( normalize( vNormalView ), normalize( vViewDir ) ) ), 2.6 );
+            // Soft source cap + smooth inverse falloff toward the floor/room
+            float topSoft = smoothstep( 1.0, 0.84, vConeUv.y );
+            float bottomFade = pow( smoothstep( 0.0, 0.88, vConeUv.y ), 1.45 );
+            float nearCamFade = smoothstep( 0.4, 1.15, vViewDist );
+            float alpha = uOpacity * uPulse * viewFade * topSoft * bottomFade * nearCamFade;
+            gl_FragColor = vec4( uColor, alpha );
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.FrontSide,
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = cfg.name;
+      mesh.position.set(cfg.origin[0], cfg.origin[1], cfg.origin[2]);
+
+      const dir = new THREE.Vector3(
+        cfg.target[0] - cfg.origin[0],
+        cfg.target[1] - cfg.origin[1],
+        cfg.target[2] - cfg.origin[2],
+      ).normalize();
+      mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+      if (cfg.scale) {
+        mesh.scale.set(cfg.scale[0], cfg.scale[1], cfg.scale[2]);
+      }
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      this.root.add(mesh);
+    };
+
+    // 1. North HolyBoard overhead string-light cluster
+    createCone({
+      name: 'VolCone_NorthCourt',
+      origin: [0.0, 2.58, -2.35],
+      target: [0.0, 0.2, -2.35],
+      topRadius: 0.22,
+      bottomRadius: 1.24,
+      height: 2.32,
+      colorHex: 0xffc272,
+      opacity: 0.044,
+    });
+
+    // 2. South HolyBoard overhead string-light cluster
+    createCone({
+      name: 'VolCone_SouthCourt',
+      origin: [0.0, 2.58, 2.35],
+      target: [0.0, 0.2, 2.35],
+      topRadius: 0.22,
+      bottomRadius: 1.24,
+      height: 2.32,
+      colorHex: 0xffc272,
+      opacity: 0.042,
+    });
+
+    // 3. Center / Beer Pong overhead string-light cluster
+    createCone({
+      name: 'VolCone_CenterPong',
+      origin: [0.92, 2.58, -0.38],
+      target: [1.15, 0.25, -0.52],
+      topRadius: 0.24,
+      bottomRadius: 1.32,
+      height: 2.3,
+      colorHex: 0xffbe6b,
+      opacity: 0.038,
+    });
+
+    // 4. Icy-cyan beverage fridge door beam spilling -X across the Beer Pong table & court
+    createCone({
+      name: 'VolCone_CyanFridge',
+      origin: [2.92, 0.64, -0.95],
+      target: [1.35, 0.44, -0.95],
+      topRadius: 0.24,
+      bottomRadius: 0.88,
+      height: 1.72,
+      colorHex: 0x38ecff,
+      opacity: 0.044,
+      trackFridgePulse: true,
+    });
+
+    // 5. South twilight garage door windows shaft
+    createCone({
+      name: 'VolCone_SouthTwilight',
+      origin: [0.35, 2.18, 4.18],
+      target: [0.35, 0.85, 2.35],
+      topRadius: 0.44,
+      bottomRadius: 1.12,
+      height: 2.1,
+      colorHex: 0x6ca2e8,
+      opacity: 0.036,
+      scale: [1.35, 1.0, 0.44],
+    });
+  }
+
+  /**
+   * Trilinearly interpolates the baked 3x2x4 Cycles SH irradiance probe grid (`idx = ix + dims[0] * (iy + dims[1] * iz)`)
+   * into `lightProbe.sh` at `focusPos` (zero per-frame allocations; graceful no-op if `shGrid` isn't present).
+   */
+  public updateDynamicProbe(focusPos: THREE.Vector3): void {
+    const grid = this.shGrid;
+    const probe = this.lightProbe;
+    if (!grid || !probe || !this.root.visible) return;
+
+    const [nx, ny, nz] = grid.dims;
+    const [minX, minY, minZ] = grid.min;
+    const [maxX, maxY, maxZ] = grid.max;
+
+    const spanX = Math.max(1e-5, maxX - minX);
+    const spanY = Math.max(1e-5, maxY - minY);
+    const spanZ = Math.max(1e-5, maxZ - minZ);
+
+    const ux = THREE.MathUtils.clamp((focusPos.x - minX) / spanX, 0, 1) * (nx - 1);
+    const uy = THREE.MathUtils.clamp((focusPos.y - minY) / spanY, 0, 1) * (ny - 1);
+    const uz = THREE.MathUtils.clamp((focusPos.z - minZ) / spanZ, 0, 1) * (nz - 1);
+
+    const x0 = Math.floor(ux);
+    const y0 = Math.floor(uy);
+    const z0 = Math.floor(uz);
+    const x1 = Math.min(x0 + 1, nx - 1);
+    const y1 = Math.min(y0 + 1, ny - 1);
+    const z1 = Math.min(z0 + 1, nz - 1);
+
+    const fx = ux - x0;
+    const fy = uy - y0;
+    const fz = uz - z0;
+
+    const w000 = (1 - fx) * (1 - fy) * (1 - fz);
+    const w100 = fx * (1 - fy) * (1 - fz);
+    const w010 = (1 - fx) * fy * (1 - fz);
+    const w110 = fx * fy * (1 - fz);
+    const w001 = (1 - fx) * (1 - fy) * fz;
+    const w101 = fx * (1 - fy) * fz;
+    const w011 = (1 - fx) * fy * fz;
+    const w111 = fx * fy * fz;
+
+    const probes = grid.probes;
+    const p000 = probes[x0 + nx * (y0 + ny * z0)];
+    const p100 = probes[x1 + nx * (y0 + ny * z0)];
+    const p010 = probes[x0 + nx * (y1 + ny * z0)];
+    const p110 = probes[x1 + nx * (y1 + ny * z0)];
+    const p001 = probes[x0 + nx * (y0 + ny * z1)];
+    const p101 = probes[x1 + nx * (y0 + ny * z1)];
+    const p011 = probes[x0 + nx * (y1 + ny * z1)];
+    const p111 = probes[x1 + nx * (y1 + ny * z1)];
+
+    if (!p000 || !p100 || !p010 || !p110 || !p001 || !p101 || !p011 || !p111) return;
+
+    const coeffs = probe.sh.coefficients;
+    for (let c = 0; c < 9; c++) {
+      const c000 = p000[c];
+      const c100 = p100[c];
+      const c010 = p010[c];
+      const c110 = p110[c];
+      const c001 = p001[c];
+      const c101 = p101[c];
+      const c011 = p011[c];
+      const c111 = p111[c];
+      coeffs[c].set(
+        c000[0] * w000 +
+          c100[0] * w100 +
+          c010[0] * w010 +
+          c110[0] * w110 +
+          c001[0] * w001 +
+          c101[0] * w101 +
+          c011[0] * w011 +
+          c111[0] * w111,
+        c000[1] * w000 +
+          c100[1] * w100 +
+          c010[1] * w010 +
+          c110[1] * w110 +
+          c001[1] * w001 +
+          c101[1] * w101 +
+          c011[1] * w011 +
+          c111[1] * w111,
+        c000[2] * w000 +
+          c100[2] * w100 +
+          c010[2] * w010 +
+          c110[2] * w110 +
+          c001[2] * w001 +
+          c101[2] * w101 +
+          c011[2] * w011 +
+          c111[2] * w111,
+      );
+    }
+  }
+
   public activate(_theme: ThemeId, ctx: EnvironmentActivationContext): void {
     this.root.visible = true;
 
@@ -667,10 +1258,10 @@ export class GarageEnvironment implements EnvironmentSettingModule {
     ctx.sunLight.shadow.normalBias = 0.014;
     ctx.sunLight.shadow.camera.updateProjectionMatrix();
 
-    // Moody 2700K indoor ambient lift for dynamic characters/boards/hands
+    // Moody 2700K indoor ambient lift for dynamic characters/boards/hands (dialed back cleanly when 3x2x4 SH LightProbe is active!)
     ctx.hemiLight.color.setHex(0xffd09a);
     ctx.hemiLight.groundColor.setHex(0x22160e);
-    ctx.hemiLight.intensity = this.hasBakedLightMap ? 0.14 : 0.56;
+    ctx.hemiLight.intensity = this.lightProbe ? 0.06 : this.hasBakedLightMap ? 0.14 : 0.56;
 
     // Subtle icy-cyan East-side fill matching the beverage fridge glow across dynamic actors
     ctx.fillLight.color.setHex(0x6ceeff);
@@ -680,29 +1271,45 @@ export class GarageEnvironment implements EnvironmentSettingModule {
     ctx.bonfireLight.intensity = 0;
     ctx.porchLight.intensity = 0;
 
-    this.baseFridgeLightIntensity = this.hasBakedLightMap ? 2.4 : 4.6;
-    this.baseFridgeSpecIntensity = this.hasBakedLightMap ? 5.4 : 6.0;
+    this.baseFridgeLightIntensity = this.hasBakedLightMap ? 1.45 : 3.2;
+    this.baseFridgeRectIntensity = this.hasBakedLightMap ? 2.2 : 3.4;
     this.baseArcadeLightIntensity = this.hasBakedLightMap ? 0.85 : 1.5;
     this.fridgePointLight.intensity = this.baseFridgeLightIntensity;
-    this.fridgeSpecularLight.intensity = this.baseFridgeSpecIntensity;
+    this.fridgeRectLight.intensity = this.baseFridgeRectIntensity;
     this.arcadePointLight.intensity = this.baseArcadeLightIntensity;
+
+    if (this.lightProbe) {
+      this.lightProbe.intensity = 0.85;
+      this.updateDynamicProbe(this.defaultProbeFocus);
+    }
+
+    this.dustUniforms.uPixelRatio.value =
+      typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
   }
 
   public deactivate(): void {
     this.root.visible = false;
     this.fridgePointLight.intensity = 0;
-    this.fridgeSpecularLight.intensity = 0;
+    this.fridgeRectLight.intensity = 0;
     this.arcadePointLight.intensity = 0;
+    if (this.lightProbe) {
+      this.lightProbe.intensity = 0;
+    }
   }
 
   public update(_dt: number, elapsed: number, _theme: ThemeId): void {
     if (!this.root.visible) return;
 
-    // 1. Subtle living icy-cyan beverage fridge hum/pulse (both lower spill & upper tabletop specular kicker!)
+    this.dustUniforms.uTime.value = elapsed;
+
+    // 1. Subtle living icy-cyan beverage fridge hum/pulse (LTC RectAreaLight + subtle floor spill + volumetric cone!)
     const fridgePulse =
       1.0 + Math.sin(elapsed * 1.45) * 0.028 + Math.sin(elapsed * 3.7 + 0.8) * 0.014;
     this.fridgePointLight.intensity = this.baseFridgeLightIntensity * fridgePulse;
-    this.fridgeSpecularLight.intensity = this.baseFridgeSpecIntensity * fridgePulse;
+    this.fridgeRectLight.intensity = this.baseFridgeRectIntensity * fridgePulse;
+    if (this.fridgeConePulseUniform) {
+      this.fridgeConePulseUniform.value = fridgePulse;
+    }
     for (const entry of this.fridgeEmissives) {
       entry.mat.emissiveIntensity = entry.baseIntensity * fridgePulse;
     }

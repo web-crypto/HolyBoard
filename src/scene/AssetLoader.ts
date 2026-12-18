@@ -27,6 +27,13 @@ export interface LoadedHdri {
   envMap: THREE.Texture;
 }
 
+export interface GarageShGrid {
+  dims: [number, number, number];
+  min: [number, number, number];
+  max: [number, number, number];
+  probes: number[][][];
+}
+
 export interface GarageBakeMeta {
   lightMapSoftKneeK?: number;
   lightMapIntensity?: number;
@@ -34,6 +41,7 @@ export interface GarageBakeMeta {
   envIntensity?: number;
   exposure?: number;
   pongEnvFile?: string;
+  shGrid?: GarageShGrid;
   [key: string]: unknown;
 }
 
@@ -86,7 +94,7 @@ function loadTex(
         tex.wrapT = THREE.RepeatWrapping;
         tex.repeat.set(repeatX, repeatY);
         tex.anisotropy = 8;
-        if (isSRGB) tex.colorSpace = THREE.SRGBColorSpace;
+        tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         resolve(tex);
       },
       undefined,
@@ -102,11 +110,19 @@ async function loadPBRSet(
   hasDiffuse = true,
 ): Promise<LoadedPBRSet> {
   const base = `./assets/textures/${folder}`;
-  const [map, normalMap, roughnessMap] = await Promise.all([
+  // Load Poly Haven packed ARM texture (R = AO, G = Roughness, B = Metalness) in place of separate rough.jpg
+  // so download size & VRAM drop while unlocking Three.js micro-AO + Lagarde specular occlusion across all worlds!
+  const [map, normalMap, armTex] = await Promise.all([
     hasDiffuse ? loadTex(`${base}/diff.jpg`, true, repeatX, repeatY) : Promise.resolve(undefined),
     loadTex(`${base}/nor.jpg`, false, repeatX, repeatY),
-    loadTex(`${base}/rough.jpg`, false, repeatX, repeatY),
+    loadTex(`${base}/arm.jpg`, false, repeatX, repeatY),
   ]);
+  if (armTex) {
+    armTex.colorSpace = THREE.NoColorSpace;
+    armTex.channel = 0;
+    return { map, normalMap, roughnessMap: armTex, aoMap: armTex };
+  }
+  const roughnessMap = await loadTex(`${base}/rough.jpg`, false, repeatX, repeatY);
   return { map, normalMap, roughnessMap };
 }
 

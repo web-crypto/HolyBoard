@@ -61,7 +61,7 @@ export interface RoomWallBounds {
   ceilingY: number;
 }
 
-/** Per-setting AgX exposure, selective Bloom, and Vignette tuning preset. */
+/** Per-setting AgX exposure, selective Bloom, Vignette, and color-grading tuning preset. */
 export interface PostProcessingPreset {
   toneMappingExposure: number;
   bloomThreshold: number;
@@ -69,6 +69,12 @@ export interface PostProcessingPreset {
   bloomIntensity: number;
   vignetteOffset: number;
   vignetteDarkness: number;
+  colorTemp?: number;
+  colorTint?: number;
+  contrast?: number;
+  saturation?: number;
+  filmGrain?: number;
+  sharpen?: number;
 }
 
 /**
@@ -112,4 +118,5 @@ export interface EnvironmentSettingModule {
   activate(theme: ThemeId, ctx: EnvironmentActivationContext): void;
   deactivate(): void;
   update(dt: number, elapsed: number, theme: ThemeId): void;
+  updateDynamicProbe?(focusPos: THREE.Vector3): void;
 }

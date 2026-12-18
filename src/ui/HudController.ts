@@ -113,8 +113,10 @@ export class HudController {
   private stepPill3 = document.getElementById('step-pill-3')!;
   private dockPromptEl = document.getElementById('dock-prompt')!;
   private aimBarWrap = document.getElementById('aim-bar-wrap')!;
+  private aimTrack = document.querySelector<HTMLElement>('#aim-bar-wrap .aim-track');
   private aimCursor = document.getElementById('aim-cursor')!;
   private powerWrap = document.getElementById('power-wrap')!;
+  private powerTrack = document.querySelector<HTMLElement>('#power-wrap .power-track');
   private powerArcBadge = document.getElementById('power-arc-badge');
   private powerFill = document.getElementById('power-fill')!;
   private powerKnob = document.getElementById('power-knob')!;
@@ -122,6 +124,15 @@ export class HudController {
   private flatnessWasher = document.getElementById('flatness-washer')!;
   private flatnessZone = document.getElementById('flatness-zone')!;
   private arcSelector = document.getElementById('arc-selector');
+
+  // Cached GPU-composited meter dimensions (measured only on resize/step open -> zero 60fps reflows!)
+  private aimTrackWidth = 0;
+  private powerTrackHeight = 203;
+  private lastThrowStep: ThrowHudStep = 'hidden';
+  private prevDotStates: Record<TeamId, string[]> = {
+    blue: ['', '', ''],
+    red: ['', '', ''],
+  };
 
   // Floating popups
   private calloutEl = document.getElementById('floating-callout')!;
@@ -131,6 +142,14 @@ export class HudController {
   constructor(callbacks: HudCallbacks) {
     this.cb = callbacks;
     this.bindEvents();
+    window.addEventListener('resize', () => this.measureMeterTracks());
+  }
+
+  private measureMeterTracks(): void {
+    const aimW = this.aimTrack?.clientWidth ?? 0;
+    if (aimW > 0) this.aimTrackWidth = aimW;
+    const pwrH = this.powerTrack?.clientHeight ?? 0;
+    if (pwrH > 0) this.powerTrackHeight = pwrH;
   }
 
   private guardPointerDown(el: Element | null): void {
@@ -573,6 +592,8 @@ export class HudController {
       this.calloutTimeout = null;
     }
     this.calloutEl.classList.remove('show');
+    this.prevDotStates.blue = ['', '', ''];
+    this.prevDotStates.red = ['', '', ''];
     this.setThrowStep('hidden');
   }
 
@@ -679,21 +700,48 @@ export class HudController {
     team: TeamId,
     cancelled: boolean[],
   ): void {
+    const prev = this.prevDotStates[team];
+    const next: string[] = ['', '', ''];
+    let changed = false;
+
+    for (let i = 0; i < 3; i++) {
+      if (i < throws.length) {
+        const v = throws[i];
+        next[i] = v > 0 ? (cancelled[i] ? `cancelled-${v}` : `scored-${v}`) : 'missed';
+      } else {
+        next[i] = 'pending';
+      }
+      if (next[i] !== prev[i]) changed = true;
+    }
+
+    if (!changed) return;
+
     let html = '';
     for (let i = 0; i < 3; i++) {
+      const pState = prev[i];
+      const nState = next[i];
+      const justCancelled =
+        nState.startsWith('cancelled-') && pState !== '' && !pState.startsWith('cancelled-');
+      const justFilled =
+        !justCancelled &&
+        nState !== 'pending' &&
+        (pState === 'pending' || (pState !== '' && pState !== nState));
+      const animCls = justCancelled ? ' dot-cancel-pop' : justFilled ? ' dot-pop' : '';
+
       if (i < throws.length) {
         const v = throws[i];
         if (v > 0) {
           const cancelCls = cancelled[i] ? ' cancelled' : '';
           const titleAttr = cancelled[i] ? ' title="Cancelled"' : '';
-          html += `<span class="w-dot scored ${team}${cancelCls}"${titleAttr}>${v}</span>`;
+          html += `<span class="w-dot scored ${team}${cancelCls}${animCls}"${titleAttr}>${v}</span>`;
         } else {
-          html += `<span class="w-dot missed">×</span>`;
+          html += `<span class="w-dot missed${animCls}">×</span>`;
         }
       } else {
         html += `<span class="w-dot pending"></span>`;
       }
     }
+    this.prevDotStates[team] = next;
     container.innerHTML = html;
   }
 
@@ -724,21 +772,33 @@ export class HudController {
   }
 
   public setThrowStep(step: ThrowHudStep): void {
+    const prevStep = this.lastThrowStep;
+    this.lastThrowStep = step;
+
     if (step === 'hidden') {
       this.throwDock.classList.add('hidden');
       this.powerWrap.classList.add('hidden');
       return;
     }
 
+    const locked1 = prevStep === 'aim' && step === 'power';
+    const locked2 = prevStep === 'power' && step === 'flatness';
+    const locked3 = prevStep === 'flatness' && step === 'locked';
+
     this.throwDock.classList.remove('hidden');
-    this.stepPill1.className = `step-pill ${step === 'aim' ? 'active' : 'done'}`;
-    this.stepPill2.className = `step-pill ${step === 'power' ? 'active' : step === 'flatness' || step === 'locked' ? 'done' : ''}`;
-    this.stepPill3.className = `step-pill ${step === 'flatness' ? 'active' : step === 'locked' ? 'done' : ''}`;
+    this.stepPill1.className = `step-pill ${step === 'aim' ? 'active' : 'done'}${locked1 ? ' lock-pop' : ''}`;
+    this.stepPill2.className = `step-pill ${step === 'power' ? 'active' : step === 'flatness' || step === 'locked' ? 'done' : ''}${locked2 ? ' lock-pop' : ''}`;
+    this.stepPill3.className = `step-pill ${step === 'flatness' ? 'active' : step === 'locked' ? 'done' : ''}${locked3 ? ' lock-pop' : ''}`;
 
     this.aimBarWrap.classList.toggle('hidden', step !== 'aim');
     this.powerWrap.classList.toggle('hidden', step !== 'power' && step !== 'flatness');
     this.flatnessWrap.classList.toggle('hidden', step !== 'flatness');
     this.arcSelector?.classList.toggle('hidden', step !== 'aim' && step !== 'power');
+
+    // Measure cached meter pixel spans once upon step activation (zero per-frame layout reads!)
+    if (step === 'aim' || step === 'power') {
+      this.measureMeterTracks();
+    }
 
     if (step === 'aim') {
       this.dockPromptEl.textContent = 'TAP ANYWHERE TO LOCK AIM';
@@ -773,14 +833,18 @@ export class HudController {
   }
 
   public updateAimMeter(aimNormalized: number): void {
-    const pct = (aimNormalized * 0.5 + 0.5) * 100;
-    this.aimCursor.style.left = `${pct.toFixed(1)}%`;
+    if (this.aimTrackWidth <= 0) this.measureMeterTracks();
+    const t = Math.max(0, Math.min(1, aimNormalized * 0.5 + 0.5));
+    const xPx = t * this.aimTrackWidth;
+    this.aimCursor.style.transform = `translate3d(${xPx.toFixed(2)}px, 0, 0)`;
   }
 
   public updatePowerMeter(powerNormalized: number): void {
-    const pct = Math.max(0, Math.min(100, powerNormalized * 100));
-    this.powerFill.style.height = `${pct.toFixed(1)}%`;
-    this.powerKnob.style.bottom = `${pct.toFixed(1)}%`;
+    if (this.powerTrackHeight <= 0) this.measureMeterTracks();
+    const clamped = Math.max(0, Math.min(1, powerNormalized));
+    const yPx = -clamped * this.powerTrackHeight;
+    this.powerFill.style.transform = `scaleY(${clamped.toFixed(4)})`;
+    this.powerKnob.style.transform = `translate3d(0, ${yPx.toFixed(2)}px, 0)`;
   }
 
   public updateFlatnessMeter(flatnessNormalized: number): void {

@@ -5,6 +5,7 @@ import {
   EffectPass,
   RenderPass,
   SMAAEffect,
+  SMAAPreset,
   ToneMappingEffect,
   ToneMappingMode,
   VignetteEffect,
@@ -13,6 +14,8 @@ import { SoundEngine } from '../audio/SoundEngine';
 import { computeAiThrow } from './AiPlayer';
 import {
   BOARD_HEIGHT,
+  BOARD_LENGTH,
+  BOARD_WIDTH,
   NORTH_BOARD_Z,
   SOUTH_BOARD_Z,
   TEAM_COLORS,
@@ -48,11 +51,17 @@ import { AimIndicator } from '../scene/AimIndicator';
 import { loadAllHolyBoardAssets } from '../scene/AssetLoader';
 import { CameraRig } from '../scene/CameraRig';
 import { CharacterRoster } from '../scene/Characters';
+import { CinematicGradeEffect } from '../scene/CinematicGradeEffect';
 import { EnvironmentManager } from '../scene/EnvironmentManager';
 import type { SettingMetadata } from '../scene/environments/types';
 import { createHolyBoardMesh, type HolyBoardBuild } from '../scene/HolyBoardMesh';
 import { FirstPersonHands } from '../scene/FirstPersonHands';
-import { createWasherMesh, setWashersNightGlow } from '../scene/WasherMesh';
+import {
+  createWasherContactShadow,
+  createWasherMesh,
+  setWashersNightGlow,
+  updateWasherContactShadow,
+} from '../scene/WasherMesh';
 import { HudController, computeDoReMiWatch, type DoReMiWatchState } from '../ui/HudController';
 
 type GamePhase =
@@ -80,6 +89,7 @@ interface RemoteWasherVisual {
   targetPos: THREE.Vector3;
   targetQuat: THREE.Quaternion;
   lastPos: THREE.Vector3;
+  vel: THREE.Vector3;
   speed: number;
 }
 
@@ -116,16 +126,38 @@ interface DustPuff {
   maxLife: number;
 }
 
+interface ImpactSpark {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  age: number;
+  maxLife: number;
+  baseLength: number;
+}
+
+interface ShockRing {
+  mesh: THREE.Mesh;
+  startScale: number;
+  endScale: number;
+  baseOpacity: number;
+  billboard: boolean;
+  age: number;
+  maxLife: number;
+}
+
 const MAX_TRAIL_POINTS = 36;
+const TAP_LOCK_DEBOUNCE_MS = 110;
 
 export class HolyBoardGame {
   private container: HTMLElement;
   private renderer!: THREE.WebGLRenderer;
   private composer!: EffectComposer;
   private bloomEffect!: BloomEffect;
+  private cinematicGradeEffect!: CinematicGradeEffect;
   private vignetteEffect!: VignetteEffect;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
+  private contactShadowTex!: THREE.Texture;
+  private washerShadowPool: THREE.Mesh[] = [];
 
   private env!: EnvironmentManager;
   private southBoard!: HolyBoardBuild;
@@ -207,9 +239,12 @@ export class HolyBoardGame {
 
   // Timers / helpers
   private phaseTimer = 0;
+  private hitStopTimer = 0;
+  private lastTapLockMs = 0;
   private aiThrowTimeout: number | null = null;
   private skipAiRequested = false;
   private stats = { fivesSunk: 0, perfectFlats: 0, totalThrows: 0 };
+  private tmpProbeFocus = new THREE.Vector3();
 
   // Flight ribbon trail (high-visibility luminous arc behind thin 5.6mm spinning washer)
   private trailMesh!: THREE.Mesh;
@@ -225,13 +260,19 @@ export class HolyBoardGame {
   private tmpView = new THREE.Vector3();
   private tmpSide = new THREE.Vector3();
 
-  // Impact sand/turf/carpet dust burst FX
+  // Impact sand/turf/carpet dust burst FX + HDR metallic sparks & expanding score/celly rings
   private grainGeo = new THREE.DodecahedronGeometry(1, 0);
   private grainMaterials = new Map<number, THREE.MeshLambertMaterial>();
   private dustTexture!: THREE.CanvasTexture;
   private impactGrains: ImpactGrain[] = [];
   private dustPuffs: DustPuff[] = [];
   private lastDustSpawnMs = 0;
+  private sparkGeo = new THREE.BoxGeometry(0.0032, 0.0032, 0.048);
+  private impactSparks: ImpactSpark[] = [];
+  private lastSparkSpawnMs = 0;
+  private shockRingGeo = new THREE.RingGeometry(0.024, 0.048, 32);
+  private shockRings: ShockRing[] = [];
+  private tmpSparkLook = new THREE.Vector3();
 
   // 3D Celebration Confetti bursts
   private confetti: ConfettiPiece[] = [];
@@ -273,10 +314,15 @@ export class HolyBoardGame {
 
     // 3. Load Real Poly Haven HDRIs, Photoscanned PBR Textures & 9 Sculpted Blender GLBs!
     const assets = await loadAllHolyBoardAssets(this.renderer);
+    this.contactShadowTex = assets.sprites.contactShadow;
 
-    // 4. Post-Processing Pipeline: Selective Mipmap Bloom + AgX Filmic Tone Mapping + Vignette + SMAA!
+    // 4. Post-Processing Pipeline:
+    // WebGL2 MSAA (4x desktop / 2x mobile) + HalfFloat HDR -> Bloom + AgX + Merged Grading/Grain/CAS + Vignette
+    // -> Separate post-AgX SMAA EffectPass (when multisampling < 4) with output dithering so AA NEVER overwrites AgX/Bloom!
+    const msaaSamples = isMobile ? 2 : 4;
     this.composer = new EffectComposer(this.renderer, {
       frameBufferType: THREE.HalfFloatType,
+      multisampling: msaaSamples,
     });
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomEffect = new BloomEffect({
@@ -285,16 +331,29 @@ export class HolyBoardGame {
       luminanceSmoothing: 0.3,
       intensity: 0.54,
     });
+    this.cinematicGradeEffect = new CinematicGradeEffect();
     this.vignetteEffect = new VignetteEffect({ offset: 0.34, darkness: 0.34 });
-    this.composer.addPass(
-      new EffectPass(
-        this.camera,
-        this.bloomEffect,
-        new ToneMappingEffect({ mode: ToneMappingMode.AGX }),
-        this.vignetteEffect,
-        new SMAAEffect(),
-      ),
+
+    const mainPostPass = new EffectPass(
+      this.camera,
+      this.bloomEffect,
+      new ToneMappingEffect({ mode: ToneMappingMode.AGX }),
+      this.cinematicGradeEffect,
+      this.vignetteEffect,
     );
+
+    if (this.composer.multisampling < 4) {
+      this.composer.addPass(mainPostPass);
+      const smaaPass = new EffectPass(
+        this.camera,
+        new SMAAEffect({ preset: SMAAPreset.MEDIUM }),
+      );
+      smaaPass.dithering = true;
+      this.composer.addPass(smaaPass);
+    } else {
+      mainPostPass.dithering = true;
+      this.composer.addPass(mainPostPass);
+    }
 
     // 5. Boards (Real photoscanned plywood + woven royal-blue marine carpet + ground contact shadows!)
     this.southBoard = createHolyBoardMesh('south', assets);
@@ -320,7 +379,27 @@ export class HolyBoardGame {
         this.sound.playImpact(kind, intensity);
         this.cameraRig.triggerImpactPulse(intensity, kind);
 
-        if (
+        if (kind === 'washer' && intensity >= 0.25) {
+          const nowMs = performance.now();
+          if (nowMs - this.lastSparkSpawnMs > 45) {
+            this.lastSparkSpawnMs = nowMs;
+            const hitPos = this.estimateWasherCollisionPos();
+            if (hitPos) {
+              this.spawnWasherSparks(hitPos.x, hitPos.y, hitPos.z, intensity);
+              if (this.phase === 'flight' && this.activeWasher) {
+                this.broadcastOnlineThrowFx({
+                  fx: 'impact',
+                  kind: 'washer',
+                  intensity,
+                  pos: [hitPos.x, hitPos.y, hitPos.z],
+                });
+              }
+            }
+          }
+          if (intensity >= 0.52) {
+            this.triggerHitStop(0.045);
+          }
+        } else if (
           this.phase === 'flight' &&
           this.activeWasher &&
           (kind === 'ground' || kind === 'carpet' || kind === 'wood')
@@ -372,7 +451,15 @@ export class HolyBoardGame {
           );
           const knockInCancelled = !this.pendingDoReMiTeam && nextCancelledPairs > prevCancelledPairs;
 
+          this.triggerHitStop(knockInCancelled ? 0.05 : 0.045);
           board.flashHole(idx, knockInCancelled ? 0xff6a3d : TEAM_COLORS[team].hex);
+          this.spawnScorePopRing(
+            holeX,
+            BOARD_HEIGHT + 0.015,
+            holeZ,
+            knockInCancelled ? 0xff6a3d : holeVal === 5 ? 0xffd447 : TEAM_COLORS[team].hex,
+            true,
+          );
           if (knockInCancelled) {
             this.sound.playCancelSound(holeVal);
             this.hud.showCallout(`🚫 KNOCK-IN · CANCELLED ${holeVal}!`, 'cancel', 1950);
@@ -404,7 +491,17 @@ export class HolyBoardGame {
             this.turnInHalf === 2 &&
             !this.pendingDoReMiTeam &&
             doesThrowCancelOpponent(this.firstThrows, this.secondThrows, holeVal);
+          if (isCancel) {
+            this.triggerHitStop(0.05);
+          }
           board.flashHole(idx, isCancel ? 0xff6a3d : TEAM_COLORS[team].hex);
+          this.spawnScorePopRing(
+            holeX,
+            BOARD_HEIGHT + 0.015,
+            holeZ,
+            isCancel ? 0xff6a3d : holeVal === 5 ? 0xffd447 : TEAM_COLORS[team].hex,
+            holeVal === 5 || isCancel,
+          );
           if (isCancel) {
             this.holeDropCancelFiredThisThrow = true;
             this.sound.playCancelSound(holeVal);
@@ -431,6 +528,7 @@ export class HolyBoardGame {
 
     this.initFlightTrail();
     this.dustTexture = this.createSoftDustTexture();
+    this.initWasherShadowPool(8);
 
     await this.physics.init(
       {
@@ -569,13 +667,28 @@ export class HolyBoardGame {
     });
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Space' || e.code === 'Enter') {
-        if (this.phase === 'aim' || this.phase === 'power' || this.phase === 'flatness') {
+        const canTap =
+          this.phase === 'aim' ||
+          this.phase === 'power' ||
+          this.phase === 'flatness' ||
+          (!this.isOnlineActive() &&
+            (this.phase === 'step_onto_board' ||
+              this.phase === 'zoom_fpv' ||
+              this.phase === 'side_swap'));
+        if (canTap) {
           e.preventDefault();
           this.sound.unlock();
           this.handleActionTap();
         }
       }
     });
+
+    // Pre-compile WebGL2 shader pipelines before revealing canvas to eliminate first-frame jank!
+    try {
+      await this.renderer.compileAsync(this.scene, this.camera);
+    } catch {
+      // Graceful fallback on environments where parallel shader compile is unavailable
+    }
 
     // Hide loading curtain
     document.getElementById('loading-overlay')?.classList.add('hidden');
@@ -591,14 +704,23 @@ export class HolyBoardGame {
     this.physics.setRoomWalls(meta.roomWalls);
     this.sound.setAmbientTheme(meta.ambientAudio);
 
-    // Per-setting AgX exposure, selective Bloom & Vignette tuning
+    // Per-setting AgX exposure, selective Bloom, Vignette & Cinematic Grading/Grain/CAS tuning
     const pp = meta.postProcessing;
+    const isGarage = meta.id === 'garage';
     this.renderer.toneMappingExposure = pp.toneMappingExposure;
     this.bloomEffect.luminanceMaterial.threshold = pp.bloomThreshold;
     this.bloomEffect.luminanceMaterial.smoothing = pp.bloomSmoothing;
     this.bloomEffect.intensity = pp.bloomIntensity;
     this.vignetteEffect.offset = pp.vignetteOffset;
     this.vignetteEffect.darkness = pp.vignetteDarkness;
+    this.cinematicGradeEffect.setGrading({
+      colorTemp: pp.colorTemp ?? (isGarage ? 0.06 : 0.0),
+      colorTint: pp.colorTint ?? (isGarage ? 0.01 : 0.0),
+      contrast: pp.contrast ?? (isGarage ? 1.08 : 1.05),
+      saturation: pp.saturation ?? (isGarage ? 1.04 : 1.05),
+      filmGrain: pp.filmGrain ?? (isGarage ? 0.018 : 0.014),
+      sharpen: pp.sharpen ?? (isGarage ? 0.34 : 0.3),
+    });
 
     // Enhance painted steel washer reflections inside The Man Cave so warm amber & cyan fridge glint crisply!
     const washerEnvIntensity = meta.id === 'garage' ? 1.25 : 1.0;
@@ -760,6 +882,82 @@ export class HolyBoardGame {
     this.waitingForSecondaryWashers = 0;
     this.cellyElapsed = 0;
     this.cellyContactFired = false;
+    this.hitStopTimer = 0;
+  }
+
+  private triggerHitStop(durationSec: number): void {
+    this.hitStopTimer = Math.max(this.hitStopTimer, durationSec);
+  }
+
+  private initWasherShadowPool(count: number): void {
+    for (let i = 0; i < count; i++) {
+      const shadow = createWasherContactShadow(this.contactShadowTex);
+      this.scene.add(shadow);
+      this.washerShadowPool.push(shadow);
+    }
+  }
+
+  private getWasherSurfaceY(x: number, z: number): number {
+    const halfW = BOARD_WIDTH * 0.5 + 0.015;
+    const halfL = BOARD_LENGTH * 0.5 + 0.015;
+    const onSouth = Math.abs(x) <= halfW && Math.abs(z - SOUTH_BOARD_Z) <= halfL;
+    const onNorth = Math.abs(x) <= halfW && Math.abs(z - NORTH_BOARD_Z) <= halfL;
+    if (onSouth || onNorth) {
+      return BOARD_HEIGHT;
+    }
+    return this.env.getGroundHeight(x, z);
+  }
+
+  private updateWasherContactShadows(): void {
+    let idx = 0;
+    const ensureShadow = (): THREE.Mesh => {
+      if (idx >= this.washerShadowPool.length) {
+        const extra = createWasherContactShadow(this.contactShadowTex);
+        this.scene.add(extra);
+        this.washerShadowPool.push(extra);
+      }
+      return this.washerShadowPool[idx++];
+    };
+
+    for (const w of this.physics.washers) {
+      const p = w.mesh.position;
+      const surfaceY = this.getWasherSurfaceY(p.x, p.z);
+      updateWasherContactShadow(ensureShadow(), p.x, p.y, p.z, surfaceY);
+    }
+    for (const rw of this.remoteWashers.values()) {
+      const p = rw.mesh.position;
+      const surfaceY = this.getWasherSurfaceY(p.x, p.z);
+      updateWasherContactShadow(ensureShadow(), p.x, p.y, p.z, surfaceY);
+    }
+    for (let i = idx; i < this.washerShadowPool.length; i++) {
+      this.washerShadowPool[i].visible = false;
+    }
+  }
+
+  /** Finds the closest washer-to-washer contact midpoint for metallic spark spawns. */
+  private estimateWasherCollisionPos(): THREE.Vector3 | null {
+    const list = this.physics.washers;
+    if (list.length === 0) return null;
+    if (list.length === 1) return list[0].mesh.position.clone();
+
+    let bestA = this.activeWasher ?? list[0];
+    let bestB = list[0] === bestA ? list[1] : list[0];
+    let bestDistSq = Number.POSITIVE_INFINITY;
+
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const dSq = list[i].mesh.position.distanceToSquared(list[j].mesh.position);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestA = list[i];
+          bestB = list[j];
+        }
+      }
+    }
+
+    return new THREE.Vector3()
+      .addVectors(bestA.mesh.position, bestB.mesh.position)
+      .multiplyScalar(0.5);
   }
 
   private setSelectedArc(arc: ThrowArc, playFeedback = false): void {
@@ -767,6 +965,7 @@ export class HolyBoardGame {
     this.hud.setSelectedArc(arc);
     this.hud.setPowerTargets(PhysicsWorld.getHolePowerTargets(arc));
     this.aimIndicator.setArc(arc, !playFeedback);
+    this.fpvHands.setSelectedArc(arc);
     if (playFeedback) {
       this.sound.playArcSelect(arc);
     }
@@ -921,9 +1120,38 @@ export class HolyBoardGame {
   }
 
   private handleActionTap(): void {
+    const nowMs = performance.now();
+
+    // Offline animation-cancel fast-forward: tapping canvas during intro transitions skips straight to aiming!
+    if (!this.isOnlineActive() && (this.mode === 'ai' || this.mode === 'pvp')) {
+      if (this.phase === 'step_onto_board' || this.phase === 'zoom_fpv') {
+        if (this.isHumanTurn(this.activeTeam)) {
+          this.lastTapLockMs = nowMs;
+          this.characters.setThrowerHiddenForFPV(this.activeTeam, this.activeSide, true);
+          this.cameraRig.snapToFpvAim(this.activeSide);
+          this.beginAimStep();
+          return;
+        }
+      } else if (this.phase === 'side_swap') {
+        this.lastTapLockMs = nowMs;
+        if (this.mode === 'ai' && this.isHumanTurn(this.activeTeam)) {
+          this.characters.stepThrowerOntoBoard(this.activeTeam, this.activeSide);
+          this.characters.setThrowerHiddenForFPV(this.activeTeam, this.activeSide, true);
+          this.cameraRig.snapToFpvAim(this.activeSide);
+          this.beginAimStep();
+        } else {
+          this.beginPlayerTurn();
+        }
+        return;
+      }
+    }
+
     if (this.phase === 'aim') {
+      if (nowMs - this.lastTapLockMs < TAP_LOCK_DEBOUNCE_MS) return;
+      this.lastTapLockMs = nowMs;
       this.lockedAim = this.currentAim;
       this.aimIndicator.setAim(this.lockedAim, true);
+      this.cameraRig.setFpvAimLookOffset(this.lockedAim);
       this.sound.playTapLock(1);
       this.phase = 'power';
       this.meterClock = 0; // Start power smoothly from bottom so timing is fair & rhythmic!
@@ -932,6 +1160,8 @@ export class HolyBoardGame {
     }
 
     if (this.phase === 'power') {
+      if (nowMs - this.lastTapLockMs < TAP_LOCK_DEBOUNCE_MS) return;
+      this.lastTapLockMs = nowMs;
       this.lockedPower = this.currentPower;
       this.sound.playTapLock(2);
       this.phase = 'flatness';
@@ -941,6 +1171,8 @@ export class HolyBoardGame {
     }
 
     if (this.phase === 'flatness') {
+      if (nowMs - this.lastTapLockMs < TAP_LOCK_DEBOUNCE_MS) return;
+      this.lastTapLockMs = nowMs;
       const flatness = this.currentFlatness;
       const absFlat = Math.abs(flatness);
       const quality: 'perfect' | 'clean' | 'wobble' =
@@ -961,15 +1193,23 @@ export class HolyBoardGame {
       this.hud.setThrowStep('locked');
       this.aimIndicator.configure(this.activeSide, this.activeTeam, false);
 
-      this.fpvHands.playThrowAnimation(() => {
-        if (this.phase !== 'throwing') return;
-        this.launchPhysicsWasher(this.activeTeam, {
-          aimNormalized: this.lockedAim,
-          powerNormalized: this.lockedPower,
-          flatnessNormalized: flatness,
-          arc: this.selectedArc,
-        });
-      });
+      this.fpvHands.playThrowAnimation(
+        () => {
+          if (this.phase !== 'throwing') return;
+          this.launchPhysicsWasher(this.activeTeam, {
+            aimNormalized: this.lockedAim,
+            powerNormalized: this.lockedPower,
+            flatnessNormalized: flatness,
+            arc: this.selectedArc,
+          });
+        },
+        () => {
+          // Keep hands visible for the ~220ms wrist-snap follow-through, then smoothly lower out of frame!
+          if (this.phase === 'flight') {
+            this.fpvHands.setVisible(false);
+          }
+        },
+      );
       return;
     }
 
@@ -1045,7 +1285,12 @@ export class HolyBoardGame {
     this.startFlightTrail(team, body.flatnessError, washerMesh.position);
     this.setCharactersLookAt(washerMesh.position);
     this.sound.playThrowWhoosh(body.flatnessError);
-    this.fpvHands.setVisible(false);
+    if (this.fpvHands.isThrowing()) {
+      // Keep FPV hands visible through their ~220ms wrist-snap follow-through & add a subtle release punch!
+      this.cameraRig.triggerReleasePunch(input.powerNormalized);
+    } else {
+      this.fpvHands.setVisible(false);
+    }
     this.cameraRig.setFlightFollow(this.activeSide, washerMesh.position);
     this.phase = 'flight';
   }
@@ -1717,6 +1962,129 @@ export class HolyBoardGame {
     }
   }
 
+  /** Spawns 6–10 bright HDR additive metallic orange-gold-white micro-sparks on steel washer clacks! */
+  private spawnWasherSparks(cx: number, cy: number, cz: number, intensity: number): void {
+    const power = THREE.MathUtils.clamp(intensity, 0.25, 1.0);
+    const desired = Math.round(6 + power * 4); // 6–10 crisp HDR sparks!
+    const budget = Math.max(0, 36 - this.impactSparks.length);
+    const count = Math.min(desired, budget);
+
+    const hdrPalette: Array<[number, number, number]> = [
+      [3.1, 2.55, 1.65], // white-hot core
+      [2.9, 1.85, 0.55], // bright gold
+      [2.8, 1.12, 0.26], // hot orange
+    ];
+
+    for (let i = 0; i < count; i++) {
+      const [r, g, b] = hdrPalette[i % hdrPalette.length];
+      const mat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(r, g, b),
+        transparent: true,
+        opacity: 1.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(this.sparkGeo, mat);
+      const ang = (i / Math.max(1, count)) * Math.PI * 2 + (Math.random() - 0.5) * 0.55;
+      const radialSpeed = (1.35 + Math.random() * 1.65) * (0.65 + power * 0.55);
+      const upSpeed = (0.95 + Math.random() * 1.45) * (0.65 + power * 0.5);
+      const baseLength = 0.72 + Math.random() * 0.75;
+
+      mesh.position.set(
+        cx + Math.cos(ang) * 0.014,
+        cy + 0.008 + Math.random() * 0.008,
+        cz + Math.sin(ang) * 0.014,
+      );
+      mesh.scale.set(1, 1, baseLength);
+      mesh.renderOrder = 6;
+      this.scene.add(mesh);
+
+      this.impactSparks.push({
+        mesh,
+        vel: new THREE.Vector3(
+          Math.cos(ang) * radialSpeed,
+          upSpeed,
+          Math.sin(ang) * radialSpeed,
+        ),
+        age: 0,
+        maxLife: 0.19 + Math.random() * 0.14,
+        baseLength,
+      });
+    }
+  }
+
+  /** Expanding HDR additive ring + crisp upward spark pop on hole scores, knock-ins & cancellations! */
+  private spawnScorePopRing(
+    cx: number,
+    cy: number,
+    cz: number,
+    colorHex: number,
+    highEnergy = false,
+  ): void {
+    const col = new THREE.Color(colorHex).multiplyScalar(highEnergy ? 1.85 : 1.45);
+    const mat = new THREE.MeshBasicMaterial({
+      color: col,
+      transparent: true,
+      opacity: highEnergy ? 0.96 : 0.82,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(this.shockRingGeo, mat);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(cx, cy, cz);
+    mesh.scale.setScalar(1.0);
+    mesh.renderOrder = 5;
+    this.scene.add(mesh);
+
+    this.shockRings.push({
+      mesh,
+      startScale: 1.05,
+      endScale: highEnergy ? 4.4 : 3.2,
+      baseOpacity: highEnergy ? 0.96 : 0.82,
+      billboard: false,
+      age: 0,
+      maxLife: highEnergy ? 0.42 : 0.34,
+    });
+
+    // Crisp upward spark pop out of the cup
+    this.spawnWasherSparks(cx, cy + 0.01, cz, highEnergy ? 0.85 : 0.4);
+  }
+
+  /** Bright billboarded shockwave ring + golden HDR spark burst on fist-bump knuckle contact! */
+  private spawnFistBumpPop(contactPos: THREE.Vector3, team: TeamId): void {
+    const baseHex = team === 'blue' ? 0x7be6ff : 0xffaa44;
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(baseHex).lerp(new THREE.Color(0xfff0a8), 0.55).multiplyScalar(2.0),
+      transparent: true,
+      opacity: 0.98,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(this.shockRingGeo, mat);
+    mesh.position.copy(contactPos);
+    mesh.quaternion.copy(this.camera.quaternion);
+    mesh.scale.setScalar(1.2);
+    mesh.renderOrder = 6;
+    this.scene.add(mesh);
+
+    this.shockRings.push({
+      mesh,
+      startScale: 1.2,
+      endScale: 8.2,
+      baseOpacity: 0.98,
+      billboard: true,
+      age: 0,
+      maxLife: 0.46,
+    });
+
+    this.spawnWasherSparks(contactPos.x, contactPos.y, contactPos.z, 1.0);
+  }
+
   private updateImpactFx(dt: number): void {
     for (let i = this.impactGrains.length - 1; i >= 0; i--) {
       const g = this.impactGrains[i];
@@ -1761,6 +2129,51 @@ export class HolyBoardGame {
       p.sprite.scale.set(curScale, curScale, 1);
       p.sprite.material.opacity = p.baseOpacity * Math.pow(1 - t, 1.5);
     }
+
+    for (let i = this.impactSparks.length - 1; i >= 0; i--) {
+      const sp = this.impactSparks[i];
+      sp.age += dt;
+      if (sp.age >= sp.maxLife) {
+        this.scene.remove(sp.mesh);
+        (sp.mesh.material as THREE.Material).dispose();
+        this.impactSparks.splice(i, 1);
+        continue;
+      }
+      sp.vel.y -= 9.8 * dt;
+      sp.vel.multiplyScalar(Math.max(0, 1 - 2.6 * dt));
+      sp.mesh.position.addScaledVector(sp.vel, dt);
+      const speed = sp.vel.length();
+      if (speed > 0.05) {
+        this.tmpSparkLook.copy(sp.mesh.position).add(sp.vel);
+        sp.mesh.lookAt(this.tmpSparkLook);
+      }
+      const t = sp.age / sp.maxLife;
+      const fade = Math.pow(1 - t, 1.7);
+      const mat = sp.mesh.material as THREE.MeshBasicMaterial;
+      mat.opacity = fade;
+      const stretch = sp.baseLength * Math.max(0.25, Math.min(1.6, speed * 0.55)) * (1 - t * 0.45);
+      sp.mesh.scale.set(1 - t * 0.35, 1 - t * 0.35, stretch);
+    }
+
+    for (let i = this.shockRings.length - 1; i >= 0; i--) {
+      const ring = this.shockRings[i];
+      ring.age += dt;
+      if (ring.age >= ring.maxLife) {
+        this.scene.remove(ring.mesh);
+        (ring.mesh.material as THREE.Material).dispose();
+        this.shockRings.splice(i, 1);
+        continue;
+      }
+      const t = ring.age / ring.maxLife;
+      const easeOut = 1 - Math.pow(1 - t, 3);
+      const sc = THREE.MathUtils.lerp(ring.startScale, ring.endScale, easeOut);
+      ring.mesh.scale.setScalar(sc);
+      if (ring.billboard) {
+        ring.mesh.quaternion.copy(this.camera.quaternion);
+      }
+      (ring.mesh.material as THREE.MeshBasicMaterial).opacity =
+        ring.baseOpacity * Math.pow(1 - t, 1.65);
+    }
   }
 
   private clearImpactFx(): void {
@@ -1774,6 +2187,18 @@ export class HolyBoardGame {
       p.sprite.material.dispose();
     }
     this.dustPuffs.length = 0;
+
+    for (const sp of this.impactSparks) {
+      this.scene.remove(sp.mesh);
+      (sp.mesh.material as THREE.Material).dispose();
+    }
+    this.impactSparks.length = 0;
+
+    for (const ring of this.shockRings) {
+      this.scene.remove(ring.mesh);
+      (ring.mesh.material as THREE.Material).dispose();
+    }
+    this.shockRings.length = 0;
   }
 
   private spawnConfetti(
@@ -1929,7 +2354,15 @@ export class HolyBoardGame {
     const rampSpeed = targetTimeScale < this.currentTimeScale ? 8.0 : 6.5;
     this.currentTimeScale +=
       (targetTimeScale - this.currentTimeScale) * (1 - Math.exp(-rampSpeed * rawDt));
-    const simDt = rawDt * this.currentTimeScale;
+    let simDt = rawDt * this.currentTimeScale;
+
+    // Tactile micro hit-stop (45ms knock-ins, 50ms cancellations, 55ms fist-bump contact)
+    // freezes physics/celly contact frame cleanly while keeping camera, FX & UI silky smooth!
+    const inHitStop = this.hitStopTimer > 0;
+    if (inHitStop) {
+      this.hitStopTimer = Math.max(0, this.hitStopTimer - rawDt);
+      simDt = 0;
+    }
 
     // 1. Update Phase State Machine
     this.updatePhase(rawDt);
@@ -1937,8 +2370,10 @@ export class HolyBoardGame {
     // 2. Step Physics & World Systems
     this.physics.step(simDt);
     this.updateRemoteWashers(rawDt);
+    this.updateWasherContactShadows();
     this.env.update(rawDt);
-    this.characters.update(rawDt);
+    const charDt = inHitStop && this.phase === 'doremi_celly' ? 0 : rawDt;
+    this.characters.update(charDt);
     this.fpvHands.update(rawDt);
     this.aimIndicator.update(rawDt);
     this.updateFlightTrail(rawDt, simDt);
@@ -1954,20 +2389,43 @@ export class HolyBoardGame {
       }
     }
 
-    // Sync flight camera & opponent head-tracking to live flying washer (local OR remote!)
+    // Sync flight camera (with velocity look-ahead) & opponent head-tracking to live flying washer!
     if (this.phase === 'flight' && this.activeWasher) {
-      this.cameraRig.updateTrackedWasher(this.activeWasher.mesh.position);
+      const lv = this.activeWasher.rigidBody.linvel();
+      this.cameraRig.updateTrackedWasher(this.activeWasher.mesh.position, lv);
       this.setCharactersLookAt(this.activeWasher.mesh.position);
+      this.tmpProbeFocus.copy(this.activeWasher.mesh.position);
     } else if (this.phase === 'online_spectate' && this.remoteActiveWasherId) {
       const rw = this.remoteWashers.get(this.remoteActiveWasherId);
       if (rw) {
-        this.cameraRig.updateTrackedWasher(rw.mesh.position);
+        this.cameraRig.updateTrackedWasher(rw.mesh.position, rw.vel);
         this.setCharactersLookAt(rw.mesh.position);
+        this.tmpProbeFocus.copy(rw.mesh.position);
+      } else {
+        this.tmpProbeFocus.copy(this.camera.position);
       }
+    } else if (this.phase === 'doremi_celly') {
+      this.tmpProbeFocus.copy(this.characters.getFistBumpContactPos(this.activeSide));
+    } else if (
+      this.phase === 'aim' ||
+      this.phase === 'power' ||
+      this.phase === 'flatness' ||
+      this.phase === 'throwing'
+    ) {
+      this.tmpProbeFocus.copy(this.camera.position);
+    } else {
+      const focusZ =
+        this.phase === 'title' || this.phase === 'victory'
+          ? 0
+          : this.activeSide === 'south'
+            ? SOUTH_BOARD_Z
+            : NORTH_BOARD_Z;
+      this.tmpProbeFocus.set(0, 1.0, focusZ);
     }
     this.cameraRig.update(rawDt);
+    this.env.updateDynamicProbe(this.tmpProbeFocus);
 
-    // 3. Render through AgX + Selective Mipmap Bloom + SMAA EffectComposer!
+    // 3. Render through MSAA + Bloom + AgX + CinematicGrade (CAS/Grade/Grain) + Vignette (+ post-AgX SMAA)
     this.composer.render(rawDt);
   }
 
@@ -1996,6 +2454,7 @@ export class HolyBoardGame {
       this.meterClock += dt * 2.15;
       this.currentAim = Math.sin(this.meterClock);
       this.aimIndicator.setAim(this.currentAim, false);
+      this.cameraRig.setFpvAimLookOffset(this.currentAim);
       this.hud.updateAimMeter(this.currentAim);
       this.fpvHands.setLiveInputs(this.currentAim, 0, 0);
       return;
@@ -2005,6 +2464,7 @@ export class HolyBoardGame {
       // Smooth rhythmic triangle-ish sinusoidal power oscillation
       this.meterClock += dt * 2.35;
       this.currentPower = 0.5 - 0.5 * Math.cos(this.meterClock);
+      this.cameraRig.setFpvAimLookOffset(this.lockedAim);
       this.hud.updatePowerMeter(this.currentPower);
       this.fpvHands.setLiveInputs(this.lockedAim, this.currentPower, 0);
       return;
@@ -2014,6 +2474,7 @@ export class HolyBoardGame {
       // Crisp lively wobble so hitting dead-flat feels genuinely skill-based & thrilling!
       this.meterClock += dt * 3.15;
       this.currentFlatness = Math.sin(this.meterClock);
+      this.cameraRig.setFpvAimLookOffset(this.lockedAim);
       this.hud.updateFlatnessMeter(this.currentFlatness);
       this.fpvHands.setLiveInputs(this.lockedAim, this.lockedPower, this.currentFlatness);
       return;
@@ -2049,10 +2510,12 @@ export class HolyBoardGame {
 
       if (!this.cellyContactFired && this.cellyElapsed >= 0.85) {
         this.cellyContactFired = true;
+        this.triggerHitStop(0.055);
         this.sound.playFistBumpCelly();
-        this.cameraRig.triggerImpactPulse(0.85, 'hole');
+        this.cameraRig.triggerImpactPulse(0.95, 'hole');
 
         const contactPos = this.characters.getFistBumpContactPos(this.activeSide);
+        this.spawnFistBumpPop(contactPos, this.cellyTeam);
         this.spawnConfetti(contactPos.x, contactPos.y, contactPos.z, 68, this.cellyTeam, 0.16);
         this.hud.showCallout(
           this.cellyIsCancel ? '🤜🤛 DO-RE-MI CANCEL!!' : '🤜🤛 DO-RE-MI!!',
@@ -2167,6 +2630,7 @@ export class HolyBoardGame {
       targetPos: new THREE.Vector3(pos[0], pos[1], pos[2]),
       targetQuat: new THREE.Quaternion(quat[0], quat[1], quat[2], quat[3]),
       lastPos: new THREE.Vector3(pos[0], pos[1], pos[2]),
+      vel: new THREE.Vector3(),
       speed: 0,
     };
     this.remoteWashers.set(id, entry);
@@ -2188,6 +2652,7 @@ export class HolyBoardGame {
       rw.targetPos.copy(rw.mesh.position);
       rw.targetQuat.copy(rw.mesh.quaternion);
       rw.lastPos.copy(rw.mesh.position);
+      rw.vel.set(0, 0, 0);
       rw.speed = 0;
     }
     this.remoteActiveWasherId = null;
@@ -2219,7 +2684,8 @@ export class HolyBoardGame {
       rw.lastPos.copy(rw.mesh.position);
       rw.mesh.position.lerp(rw.targetPos, alpha);
       rw.mesh.quaternion.slerp(rw.targetQuat, alpha);
-      rw.speed = rw.mesh.position.distanceTo(rw.lastPos) * invDt;
+      rw.vel.subVectors(rw.mesh.position, rw.lastPos).multiplyScalar(invDt);
+      rw.speed = rw.vel.length();
     }
   }
 
@@ -2548,7 +3014,9 @@ export class HolyBoardGame {
     if (event.fx === 'impact') {
       this.sound.playImpact(event.kind, event.intensity);
       this.cameraRig.triggerImpactPulse(event.intensity, event.kind);
-      if (
+      if (event.pos && event.kind === 'washer') {
+        this.spawnWasherSparks(event.pos[0], event.pos[1], event.pos[2], event.intensity);
+      } else if (
         event.pos &&
         (event.kind === 'ground' || event.kind === 'carpet' || event.kind === 'wood')
       ) {
@@ -2566,7 +3034,19 @@ export class HolyBoardGame {
     if (event.fx === 'hole_drop') {
       const board = event.boardSide === 'south' ? this.southBoard : this.northBoard;
       const idx: 0 | 1 | 2 = event.holeVal === 1 ? 0 : event.holeVal === 3 ? 1 : 2;
+      const ringColor = event.isCancel
+        ? 0xff6a3d
+        : event.holeVal === 5
+          ? 0xffd447
+          : TEAM_COLORS[event.team].hex;
       board.flashHole(idx, event.isCancel ? 0xff6a3d : TEAM_COLORS[event.team].hex);
+      this.spawnScorePopRing(
+        event.pos[0],
+        BOARD_HEIGHT + 0.015,
+        event.pos[2],
+        ringColor,
+        event.isKnockIn || event.holeVal === 5 || event.isCancel,
+      );
       if (event.isKnockIn) {
         if (event.isCancel) {
           this.sound.playCancelSound(event.holeVal);
